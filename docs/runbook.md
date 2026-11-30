@@ -52,6 +52,8 @@ Open **Health** in the dashboard navigation. Select a date and a history period 
 
 The page shows the available HRV, resting heart rate, sleep, Body Battery, stress, activity and other wellness measurements from the same private cache as MCP. Trend charts use separate scales for nightly HRV, sleep duration and Garmin's resting-or-minimum heart rate. **Daily readings** provides the underlying dates and values. Dashes indicate unavailable measurements. Today's totals can still change.
 
+For weight, the daily view shows the latest weigh-in synced to Garmin Connect for the selected date. The weight chart uses those daily measurements and leaves gaps on days without a weigh-in.
+
 ## Operation and recovery
 
 - `docker compose logs -f analyzer` follows the worker log. Use `docker compose logs -f dashboard` for the web service.

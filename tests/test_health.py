@@ -11,7 +11,7 @@ import pytest
 from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Activity, Run
 from garmin_run_analyzer.health import HealthReports, calendar_days, partition_day
-from garmin_run_analyzer.health_data import DATASETS, normalize_health
+from garmin_run_analyzer.health_data import DATASETS, HISTORY_DATASETS, normalize_health
 from garmin_run_analyzer.store import open_store
 from garmin_run_analyzer.util import process_lock
 
@@ -22,6 +22,11 @@ ZONE = ZoneInfo("Europe/Amsterdam")
 
 def sample_for(dataset, day):
     iso = day.isoformat()
+    if dataset == "weight":
+        return {
+            "summaryDate": iso,
+            "latestWeight": {"weight": 73.4, "timestampGMT": f"{iso}T06:00:00Z"},
+        }
     if dataset == "daily_summary":
         return {
             "calendarDate": iso,
@@ -137,6 +142,8 @@ class SyntheticHealth:
         rows = [sample_for(dataset, day) for day in calendar_days(start, end)]
         if dataset in {"hrv_night", "heart_rate", "pulse_ox"}:
             rows = rows[0]
+        if dataset == "weight":
+            rows = {"dailyWeightSummaries": rows}
         return normalize_health(dataset, rows, start, end, ZONE)
 
 
@@ -165,6 +172,7 @@ def test_daily_health_preserves_zero_and_source_and_caches_only_allowlisted_data
     assert day["values"]["hrv_baseline_balanced_high"] == 58
     assert day["values"]["vo2_max_generic"] == 53.7
     assert day["values"]["sleep_score"] == 79
+    assert day["values"]["weight_kg"] == 73.4
     assert day["series"]["heart_rate"]["points"][1] == ["2026-11-30T08:59:00+00:00", 132]
     assert day["series"]["body_battery"]["points"][0][1] == 48
     assert day["datasets"]["pulse_ox"]["status"] == "missing"
@@ -189,9 +197,11 @@ def test_history_batches_all_ninety_days_and_refreshes_only_new_dates(tmp_path):
     source, report = setup(tmp_path)
     start = TODAY - timedelta(days=89)
     history = report.get_health_history(start.isoformat(), TODAY.isoformat())
-    assert len(history["days"]) == 90 and len(source.calls) == 12
+    batch_count = len(HISTORY_DATASETS) * 3
+    assert len(history["days"]) == 90 and len(source.calls) == batch_count
     assert all((last - first).days == 29 for _, first, last in source.calls)
     assert history["statistics"]["hrv_nightly_average"]["sample_count"] == 90
+    assert history["statistics"]["weight_kg"]["mean"] == 73.4
     assert history["statistics"]["hrv_nightly_average"]["recent_minus_earlier"] < 0
     assert history["days"][0]["datasets"]["heart_rate"]["status"] == "not_requested"
     assert "series" not in history["days"][0]
@@ -200,11 +210,11 @@ def test_history_batches_all_ninety_days_and_refreshes_only_new_dates(tmp_path):
             (TODAY - timedelta(days=length - 1)).isoformat(), TODAY.isoformat()
         )
         assert len(subset["days"]) == length
-    assert len(source.calls) == 12
+    assert len(source.calls) == batch_count
     source.now += timedelta(minutes=6)
     report.get_health_history(start.isoformat(), TODAY.isoformat())
-    assert len(source.calls) == 16 and all(
-        first == last == TODAY for _, first, last in source.calls[-4:]
+    assert len(source.calls) == batch_count + len(HISTORY_DATASETS) and all(
+        first == last == TODAY for _, first, last in source.calls[batch_count:]
     )
     with pytest.raises(AppError, match="invalid_health_date_range"):
         report.get_health_history((start - timedelta(days=1)).isoformat(), TODAY.isoformat())
@@ -255,6 +265,7 @@ def test_training_context_separates_measurement_and_cache_time(tmp_path):
     day = context["activity_day"]
     assert any(item["values"].get("heart_rate") == 132 for item in day["before_start"])
     assert any(item["values"].get("sleep_score") == 79 for item in day["before_start"])
+    assert any(item["values"].get("weight_kg") == 73.4 for item in day["before_start"])
     assert any(
         item["values"].get("hrv_nightly_average") == 39
         and item["timestamp_basis"] == "hrv_sleep_end"
@@ -287,3 +298,33 @@ def test_backoff_and_failed_refresh_keep_stale_values_and_share_the_worker_lock(
     assert failed["day"]["datasets"]["daily_summary"]["error"] == "garmin_http_429"
     again = report.get_daily_health(None)
     assert again["warnings"] == ["garmin_backoff"] and len(source.calls) == len(DATASETS) + 1
+
+
+def test_weight_uses_latest_daily_measurement_without_filling_gaps():
+    end = TODAY.isoformat()
+    before = (TODAY - timedelta(days=1)).isoformat()
+    earlier = (TODAY - timedelta(days=2)).isoformat()
+    raw = {
+        "dailyWeightSummaries": [
+            {"summaryDate": earlier, "latestWeight": {"weight": 0}},
+            {
+                "summaryDate": before,
+                "allWeightMetrics": [
+                    {"weight": 73450, "timestampGMT": f"{before}T08:00:00Z", "bodyFat": 16},
+                    {"weight": 73400, "timestampGMT": f"{before}T07:00:00Z"},
+                    {"weight": 75, "calendarDate": end, "timestampGMT": f"{end}T10:00:00Z"},
+                ],
+            },
+            {
+                "summaryDate": end,
+                "latestWeight": {"weight": 73.25, "timestampGMT": f"{end}T09:30:00Z", "bmi": 22},
+            },
+        ],
+        "previousDateWeight": {"calendarDate": earlier, "weight": 72},
+        "totalAverage": {"weight": 74},
+    }
+    weights = normalize_health("weight", raw, TODAY - timedelta(days=2), TODAY, ZONE)
+    assert list(weights) == [before, end]
+    assert weights[before]["values"] == {"weight_kg": 73.45}
+    assert weights[end]["values"] == {"weight_kg": 73.25}
+    assert weights[end]["timestamps"] == {"weight_measured_at": f"{end}T09:30:00+00:00"}

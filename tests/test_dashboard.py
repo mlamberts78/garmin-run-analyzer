@@ -15,6 +15,7 @@ from garmin_run_analyzer.config import Config
 from garmin_run_analyzer.dashboard import Dashboard, Handler
 from garmin_run_analyzer.fit import decode
 from garmin_run_analyzer.garmin import Activity, Run
+from garmin_run_analyzer.health_data import DATASETS
 from garmin_run_analyzer.payload import build_activity
 from garmin_run_analyzer.store import open_store
 from garmin_run_analyzer.tunnel_status import LAST_REPORT_FILE, STATUS_FILE
@@ -283,6 +284,7 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
                 "daily_summary": {"steps": 0, "body_battery_latest": 67},
                 "hrv": {"hrv_nightly_average": 46},
                 "sleep": {"sleep_duration": 27300},
+                "weight": {"weight_kg": 73.4},
             }.get(dataset)
             return (
                 {end.isoformat(): {"values": values, "timestamps": {}, "series": {}}}
@@ -322,12 +324,15 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
                 health_source=source.connect,
             )
             worker.process_dashboard_requests()
-        assert not marker.exists() and len(source.calls) == 8
+        assert not marker.exists() and len(source.calls) == len(DATASETS)
         _, headers, page = request(server, "/health")
         assert "Cache-Control: no-store" in headers and "Last check" in page
         assert "46 ms" in page and "0 steps" in page and "7h 35m" in page
+        assert "73.4 kg" in page and "Weight" in page
         assert "data-health-chart" in page and "Daily readings" in page
-        assert len(source.calls) == 8  # Rendering reads SQLite and makes no Garmin calls.
+        assert len(source.calls) == len(
+            DATASETS
+        )  # Rendering reads SQLite and makes no Garmin calls.
 
 
 def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):

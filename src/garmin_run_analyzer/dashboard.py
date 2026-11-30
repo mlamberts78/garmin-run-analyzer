@@ -94,6 +94,7 @@ HEALTH_SECTIONS = {
         ("sleep_spo2_average", "Sleep SpO₂"),
     ),
     "Daily activity and vitals": (
+        ("weight_kg", "Weight"),
         ("steps", "Steps"),
         ("step_goal", "Step goal"),
         ("step_distance", "Step distance"),
@@ -112,6 +113,7 @@ HEALTH_TRENDS = (
     ("hrv_nightly_average", "Nightly HRV", "ms", 1),
     ("resting_or_min_heart_rate", "Resting or minimum heart rate", "bpm", 1),
     ("sleep_duration", "Sleep duration", "h", 3600),
+    ("weight_kg", "Weight", "kg", 1),
 )
 CONDITIONS = {
     "healthy": "Healthy",
@@ -434,13 +436,23 @@ def health_overview(config: Config, end: date, days: int, csrf: str) -> str:
                         "sleep_score",
                         "stress_average",
                         "steps",
+                        "weight_kg",
                     )
                 ),
             )
             for day, row in reversed(history.items())
         ]
         readings = table(
-            ("Date", "HRV", "Resting or minimum HR", "Sleep", "Sleep score", "Stress", "Steps"),
+            (
+                "Date",
+                "HRV",
+                "Resting or minimum HR",
+                "Sleep",
+                "Sleep score",
+                "Stress",
+                "Steps",
+                "Weight",
+            ),
             rows,
         )
         trends = f"""<section class="panel"><h2>Trends</h2><div class="health-charts">{charts}</div>

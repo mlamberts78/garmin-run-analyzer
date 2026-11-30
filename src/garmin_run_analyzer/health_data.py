@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Any, TypeGuard
 from zoneinfo import ZoneInfo
 
 from .config import AppError
@@ -21,13 +21,14 @@ DATASETS = {
     "hrv": Dataset("get_daily_hrv_summaries", 30),
     "sleep": Dataset("get_daily_sleep_summaries", 30),
     "vo2_max": Dataset("get_daily_vo2_max", 30),
+    "weight": Dataset("get_weight_measurements", 30),
     "hrv_night": Dataset("get_daily_hrv", 1),
     "heart_rate": Dataset("get_daily_heart_rate", 1),
     "body_battery": Dataset("get_daily_body_battery", 1),
     "pulse_ox": Dataset("get_daily_spo2", 1),
 }
 SINGLE_DATE_METHODS = {"hrv_night", "heart_rate", "pulse_ox"}
-HISTORY_DATASETS = ("daily_summary", "hrv", "sleep", "vo2_max")
+HISTORY_DATASETS = ("daily_summary", "hrv", "sleep", "vo2_max", "weight")
 DETAIL_DATASETS = tuple(dataset for dataset in DATASETS if dataset not in HISTORY_DATASETS)
 UNSUPPORTED_METRICS = dict.fromkeys(
     ("training_readiness", "training_status", "acute_training_load", "load_focus", "recovery_time"),
@@ -105,6 +106,7 @@ PULSE_OX = {
     "spo2_7_day_average": Metric("lastSevenDaysAvgSpO2", "%", 0, 100),
 }
 VO2_TYPES = ("generic", "cycling", "rowing")
+WEIGHT = Metric("weight", "kg", 1, 650)
 METRIC_GROUPS = {
     "daily_summary": SUMMARY,
     "hrv": HRV,
@@ -112,6 +114,7 @@ METRIC_GROUPS = {
     "heart_rate": HEART_RATE,
     "body_battery": BODY_BATTERY,
     "pulse_ox": PULSE_OX,
+    "weight": {"weight_kg": WEIGHT},
 }
 TIMESTAMPS = {
     "daily_summary": {
@@ -122,6 +125,7 @@ TIMESTAMPS = {
     "hrv": {"hrv_summary_created": "createTimeStamp"},
     "sleep": {"sleep_start": "sleepStartTimestampGMT", "sleep_end": "sleepEndTimestampGMT"},
     "pulse_ox": {"spo2_report_latest": "latestSpO2TimestampGMT"},
+    "weight": {"weight_measured_at": "timestampGMT"},
 }
 SERIES = {
     "heart_rate": (
@@ -196,6 +200,10 @@ def rows_for(dataset: str, raw: object) -> list[object]:
         return []
     if dataset in {"daily_summary", "hrv"} and isinstance(raw, dict):
         raw = raw.get("data" if dataset == "daily_summary" else "hrvSummaries")
+    elif dataset == "weight" and isinstance(raw, dict):
+        raw = raw.get("dailyWeightSummaries")
+        if raw is None:
+            return []
     elif dataset == "sleep" and isinstance(raw, dict):
         raw = raw.get("dailySleepDTO", raw)
     if isinstance(raw, dict) and dataset in {"sleep", "heart_rate", "pulse_ox"}:
@@ -203,6 +211,39 @@ def rows_for(dataset: str, raw: object) -> list[object]:
     if isinstance(raw, list) and len(raw) <= 500:
         return raw
     raise AppError("invalid_health_response")
+
+
+def weight_kg(value: object) -> float | None:
+    kg = number(value, WEIGHT.low, WEIGHT.high)
+    if kg is not None:
+        return kg
+    # Garmin documents kg, but the weigh-in endpoint can also return grams.
+    grams = number(value, WEIGHT.low * 1000, WEIGHT.high * 1000)
+    return grams / 1000 if grams is not None else None
+
+
+def last_weigh_in(summary: dict[str, Any]) -> dict[str, Any]:
+    day = summary.get("summaryDate")
+
+    def valid(row: object) -> TypeGuard[dict[str, Any]]:
+        return (
+            isinstance(row, dict)
+            and row.get("calendarDate") in (None, day)
+            and weight_kg(row.get("weight")) is not None
+        )
+
+    latest = summary.get("latestWeight")
+    if valid(latest):
+        return latest
+    entries = summary.get("allWeightMetrics")
+    if not isinstance(entries, list):
+        return {}
+    dated = [
+        (at, entry)
+        for entry in entries
+        if valid(entry) and (at := timestamp(entry.get("timestampGMT")))
+    ]
+    return max(dated, key=lambda pair: pair[0])[1] if dated else {}
 
 
 def sampled_values(dataset: str, row: dict[str, Any], day: date, zone: ZoneInfo) -> dict[str, Any]:
@@ -277,7 +318,13 @@ def normalize_health(
                 values[f"vo2_max_{sport}"] = rounded(value)
             return
         for name, spec in METRIC_GROUPS[dataset].items():
-            if (value := number(field(row, spec.key), spec.low, spec.high)) is not None:
+            raw_value = field(row, spec.key)
+            value = (
+                weight_kg(raw_value)
+                if dataset == "weight"
+                else number(raw_value, spec.low, spec.high)
+            )
+            if value is not None:
                 values[name] = rounded(value)
         if (
             dataset == "hrv"
@@ -312,6 +359,9 @@ def normalize_health(
             for sport in VO2_TYPES:
                 if isinstance(item := row.get(sport), dict):
                     add(item, item.get("calendarDate"), sport)
+        elif dataset == "weight":
+            if measurement := last_weigh_in(row):
+                add(measurement, row.get("summaryDate"))
         else:
             if (
                 dataset == "daily_summary"

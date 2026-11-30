@@ -145,6 +145,16 @@ def test_health_uses_installed_sdk_wrappers_and_shared_auth_with_allowlisted_fie
                 200, json.dumps({"calendarDate": iso, "sleepScores": {"overall": {"value": 81}}})
             ),
             response(200, json.dumps([{"rowing": {"calendarDate": iso, "vo2MaxValue": 52}}])),
+            response(
+                200,
+                json.dumps(
+                    {
+                        "dailyWeightSummaries": [
+                            {"summaryDate": iso, "latestWeight": {"weight": 74300}}
+                        ]
+                    }
+                ),
+            ),
             response(200, json.dumps({"calendarDate": {"localDate": iso}, "restingHeartRate": 46})),
             response(200, json.dumps([{"date": iso, "charged": 55}])),
             response(200, json.dumps({"calendarDate": iso, "averageSpO2": 99})),
@@ -159,6 +169,7 @@ def test_health_uses_installed_sdk_wrappers_and_shared_auth_with_allowlisted_fie
         },
         "sleep": {"sleep_score": 81},
         "vo2_max": {"vo2_max_rowing": 52},
+        "weight": {"weight_kg": 74.3},
         "heart_rate": {"resting_heart_rate": 46},
         "body_battery": {"body_battery_report_charged": 55},
         "pulse_ox": {"spo2_report_average": 99},
@@ -172,6 +183,7 @@ def test_health_uses_installed_sdk_wrappers_and_shared_auth_with_allowlisted_fie
         f"/hrv-service/hrv/daily/{iso}/{iso}",
         "/sleep-service/sleep/dailySleepSummariesByDate",
         f"/metrics-service/metrics/maxmet/daily/{iso}/{iso}",
+        f"/weight-service/weight/range/{iso}/{iso}",
         "/wellness-service/wellness/dailyHeartRate",
         "/wellness-service/wellness/bodyBattery/reports/daily",
         f"/wellness-service/wellness/daily/spo2acclimation/{iso}",
@@ -180,6 +192,8 @@ def test_health_uses_installed_sdk_wrappers_and_shared_auth_with_allowlisted_fie
         value in caplog.text
         for value in ("ignored-secret-response", "omitted-name", "synthetic-key")
     )
+    weight_call = next(call for call in calls if "/weight-service/" in call.url)
+    assert parse_qs(urlsplit(weight_call.url).query) == {"includeAll": ["true"]}
 
 
 def test_retry_5xx_and_429_cooldown(synthetic_key, monkeypatch):

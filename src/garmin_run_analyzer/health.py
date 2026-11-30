@@ -29,6 +29,7 @@ type Cache = dict[tuple[date, str], tuple[float, dict[str, Any] | None]]
 DAY = timedelta(days=1)
 MAX_HISTORY_DAYS = 90
 TREND_METRICS = (
+    "weight_kg",
     "hrv_nightly_average",
     "resting_heart_rate",
     "resting_or_min_heart_rate",
@@ -530,6 +531,7 @@ def partition_day(day: dict[str, Any], start: datetime, end: datetime | None) ->
         ("respiration_latest", ("respiration_latest",)),
         ("spo2_latest", ("spo2_latest",)),
         ("spo2_report_latest", ("spo2_report_latest",)),
+        ("weight_measured_at", ("weight_kg",)),
     ):
         if at := day["timestamps"].get(stamp):
             place({name: unknown.pop(name) for name in names if name in unknown}, at, stamp)
