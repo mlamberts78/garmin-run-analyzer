@@ -78,6 +78,16 @@ MIGRATIONS = (
     ALTER TABLE other_activities ADD COLUMN import_error TEXT;
     CREATE INDEX other_activities_import ON other_activities(next_attempt) WHERE next_attempt IS NOT NULL;
     """,
+    """
+    CREATE TABLE health_cache (
+        timezone TEXT NOT NULL,
+        day TEXT NOT NULL,
+        dataset TEXT NOT NULL,
+        fetched REAL NOT NULL,
+        payload TEXT,
+        PRIMARY KEY (timezone, day, dataset)
+    );
+    """,
 )
 
 SUMMARY_ONLY = (
@@ -405,8 +415,36 @@ class Store:
         ).fetchone()
         return str(row[0]) if row else None
 
+    def cached_health(self, timezone: str, start: str, end: str) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT * FROM health_cache WHERE timezone=? AND day BETWEEN ? AND ?",
+            (timezone, start, end),
+        ).fetchall()
+
+    def save_health(self, records: list[tuple[str, str, str, float, str | None]]) -> None:
+        self.db.executemany(
+            """INSERT INTO health_cache(timezone, day, dataset, fetched, payload) VALUES (?,?,?,?,?)
+               ON CONFLICT(timezone, day, dataset) DO UPDATE SET
+                   fetched=excluded.fetched, payload=excluded.payload""",
+            records,
+        )
+
+    def training_activities(self, start: float, end: float) -> list[sqlite3.Row]:
+        return self.db.execute(
+            """SELECT json_extract(metrics, '$.timer_s') AS timer_s,
+                      json_extract(metrics, '$.distance_m') AS running_distance_m, 1 AS is_run
+               FROM activities
+               WHERE kind!='pruned' AND started>=? AND started<?
+               UNION ALL
+               SELECT COALESCE(json_extract(payload, '$.metrics.timer_s'), json_extract(metrics, '$.timer_s')),
+                      NULL, 0
+               FROM other_activities WHERE started>=? AND started<?""",
+            (start, end, start, end),
+        ).fetchall()
+
     def prune(self, before: float) -> None:
         with self.db:
+            self.db.execute("DELETE FROM health_cache WHERE fetched<?", (before,))
             self.db.execute("DELETE FROM other_activities WHERE discovered<?", (before,))
         for row in self.db.execute(
             """SELECT id FROM activities WHERE completed<? AND payload IS NOT NULL AND exported=1""",

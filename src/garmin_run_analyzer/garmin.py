@@ -14,6 +14,7 @@ from email.utils import parsedate_to_datetime
 from functools import partial
 from time import monotonic
 from typing import Any, Protocol
+from zoneinfo import ZoneInfo
 
 import requests
 import urllib3
@@ -22,6 +23,7 @@ from garmin_personal_api.constants import DEFAULT_BASE_URL
 from garmin_personal_api.errors import GarminPersonalApiError, HttpError
 
 from .config import AppError, Config
+from .health_data import DATASETS, SINGLE_DATE_METHODS, normalize_health
 from .normalize import Metrics, activity_metrics, number, rest_metrics
 from .util import parse_time, utcnow
 
@@ -60,6 +62,7 @@ class Source(Protocol):
     def list_activities(self, start: datetime, end: datetime) -> list[Run | Activity]: ...
     def details(self, activity_id: int, *, activity_kind: str | None = None) -> Metrics: ...
     def download(self, activity_id: int) -> bytes: ...
+    def health(self, dataset: str, start: date, end: date) -> dict[str, dict[str, Any]]: ...
 
 
 @contextmanager
@@ -307,6 +310,12 @@ class Garmin:
 
     def download(self, activity_id: int) -> bytes:
         return self.call(lambda: self.client.download_activity(activity_id))
+
+    def health(self, dataset: str, start: date, end: date) -> dict[str, dict[str, Any]]:
+        method = getattr(self.client, DATASETS[dataset].method)
+        args = (start,) if dataset in SINGLE_DATE_METHODS else (start, end)
+        raw = self.call(partial(method, *args))
+        return normalize_health(dataset, raw, start, end, ZoneInfo(self.config.timezone))
 
 
 def activity_hierarchy(value: object) -> dict[str, str]:

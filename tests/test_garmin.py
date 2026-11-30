@@ -98,6 +98,90 @@ def test_proactive_refresh_403_and_safe_logging(synthetic_key, monkeypatch, capl
     assert "private-activity-title" not in caplog.text and "synthetic-key" not in caplog.text
 
 
+def test_health_uses_installed_sdk_wrappers_and_shared_auth_with_allowlisted_fields(
+    synthetic_key, monkeypatch, caplog
+):
+    day = START.date()
+    iso = day.isoformat()
+    source, calls = fake_garmin(
+        synthetic_key.parent,
+        monkeypatch,
+        [
+            response(200, jwt(time() + 9000)),
+            response(401, "ignored-secret-response"),
+            response(200, jwt(time() + 10000)),
+            response(
+                200,
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "calendarDate": iso,
+                                "source": "GARMIN",
+                                "displayName": "omitted-name",
+                                "movement": {"steps": {"value": 0}},
+                                "stress": {"avgLevel": -1},
+                            }
+                        ]
+                    }
+                ),
+            ),
+            response(
+                200,
+                json.dumps(
+                    {
+                        "hrvSummaries": [
+                            {
+                                "calendarDate": iso,
+                                "status": "NONE",
+                                "lastNightAvg": 49,
+                                "baseline": {"balancedLow": 35, "balancedUpper": 69},
+                            }
+                        ]
+                    }
+                ),
+            ),
+            response(
+                200, json.dumps({"calendarDate": iso, "sleepScores": {"overall": {"value": 81}}})
+            ),
+            response(200, json.dumps([{"rowing": {"calendarDate": iso, "vo2MaxValue": 52}}])),
+            response(200, json.dumps({"calendarDate": {"localDate": iso}, "restingHeartRate": 46})),
+            response(200, json.dumps([{"date": iso, "charged": 55}])),
+            response(200, json.dumps({"calendarDate": iso, "averageSpO2": 99})),
+        ],
+    )
+    expected = {
+        "daily_summary": {"steps": 0},
+        "hrv": {
+            "hrv_nightly_average": 49,
+            "hrv_baseline_balanced_low": 35,
+            "hrv_baseline_balanced_high": 69,
+        },
+        "sleep": {"sleep_score": 81},
+        "vo2_max": {"vo2_max_rowing": 52},
+        "heart_rate": {"resting_heart_rate": 46},
+        "body_battery": {"body_battery_report_charged": 55},
+        "pulse_ox": {"spo2_report_average": 99},
+    }
+    assert {
+        dataset: source.health(dataset, day, day)[iso]["values"] for dataset in expected
+    } == expected
+    assert [urlsplit(call.url).path for call in calls if call.method == "GET"] == [
+        "/usersummary-service/v2/dailysummaries",
+        "/usersummary-service/v2/dailysummaries",
+        f"/hrv-service/hrv/daily/{iso}/{iso}",
+        "/sleep-service/sleep/dailySleepSummariesByDate",
+        f"/metrics-service/metrics/maxmet/daily/{iso}/{iso}",
+        "/wellness-service/wellness/dailyHeartRate",
+        "/wellness-service/wellness/bodyBattery/reports/daily",
+        f"/wellness-service/wellness/daily/spo2acclimation/{iso}",
+    ]
+    assert not any(
+        value in caplog.text
+        for value in ("ignored-secret-response", "omitted-name", "synthetic-key")
+    )
+
+
 def test_retry_5xx_and_429_cooldown(synthetic_key, monkeypatch):
     source, calls = fake_garmin(
         synthetic_key.parent,

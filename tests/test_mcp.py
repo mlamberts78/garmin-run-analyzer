@@ -16,6 +16,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Activity, Run
+from garmin_run_analyzer.health import calendar_days
 from garmin_run_analyzer.mcp_server import TOKEN_HEADER, RunReports, create_mcp_app
 from garmin_run_analyzer.store import open_store
 from garmin_run_analyzer.tunnel_status import last_mcp_report, probe_tunnel
@@ -49,6 +50,20 @@ class FakeGarmin:
         if self.fit_error:
             raise self.fit_error
         return synthetic_fit(next(run.start for run in self.runs if run.id == activity_id))
+
+    def health(self, dataset, start, end):
+        return (
+            {
+                day.isoformat(): {
+                    "values": {"hrv_nightly_average": 48},
+                    "timestamps": {},
+                    "series": {},
+                }
+                for day in calendar_days(start, end)
+            }
+            if dataset == "hrv"
+            else {}
+        )
 
     @contextmanager
     def connect(self, config, wait):
@@ -201,6 +216,10 @@ def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, mo
                     "list_recent_runs",
                     "list_recent_activities",
                     "get_run",
+                    "get_daily_health",
+                    "get_health_history",
+                    "get_recovery_status",
+                    "get_training_context",
                 }
                 assert all(tool.annotations and tool.annotations.readOnlyHint for tool in tools)
                 invalid = await session.call_tool("list_recent_runs", {"limit": 21})
@@ -226,6 +245,28 @@ def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, mo
                 result = await session.call_tool("get_run", {"activity_id": 123})
                 assert result.structuredContent["source"] == "live_snapshot"
                 assert "position_lat" not in json.dumps(result.structuredContent)
+                invalid = await session.call_tool("get_daily_health", {"date": "today"})
+                assert invalid.isError
+                daily = await session.call_tool("get_daily_health", {})
+                assert daily.structuredContent["day"]["values"]["hrv_nightly_average"] == 48
+                history = await session.call_tool(
+                    "get_health_history",
+                    {
+                        "start_date": "2026-10-19",
+                        "end_date": "2026-10-25",
+                    },
+                )
+                assert len(history.structuredContent["days"]) == 7
+                recovery = await session.call_tool("get_recovery_status", {"baseline_days": 7})
+                assert (
+                    recovery.structuredContent["comparisons"]["hrv_nightly_average"][
+                        "difference_from_baseline"
+                    ]
+                    == 0
+                )
+                context = await session.call_tool("get_training_context", {"activity_id": 988})
+                assert context.structuredContent["activity"]["activity_type"] == "walking"
+                assert len(context.structuredContent["prior_days"]) == 7
 
     def loop_factory():
         # Windows asyncio opens a loopback socket pair during loop creation.

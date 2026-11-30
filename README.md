@@ -23,6 +23,8 @@ On the first start, the analyzer loads 42 days of summaries. Docker keeps the da
 
 For on-demand coaching, ask ChatGPT Work for your latest run. The MCP tool checks Garmin after your watch syncs, including between scheduled polls. [Connect ChatGPT Work to Garmin via MCP](docs/mcp.md)
 
+The same plugin can retrieve daily health, 90-day history, personal recovery baselines, and health measurements around a stored activity. After upgrading, refresh the existing plugin's tools in ChatGPT. [Health tools and availability](docs/mcp.md#daily-health-and-recovery)
+
 1. **Garmin Connect** receives the activity when your watch syncs. The analyzer checks Garmin every 15 minutes by default. It imports each new run and calculates the available measurements, trends, and training comparisons locally. Garmin can take longer to make the FIT file available. The analyzer retries delayed data and can publish a partial report if data is still missing.
 2. **Dashboard** shows the newest discovered run and lets you choose **Sync now** after your watch syncs. **Recent activities** shows runs, walks, rowing sessions and other Garmin activities. Open an activity for its import status and available measurements, laps, and recording charts. Runs also offer pace analysis and JSON download. Choose **Fetch activity details** to retrieve recordings for existing summaries. Virtual runs and treadmill runs are labeled by their Garmin activity type. Choose **Import activities** for more history.
 

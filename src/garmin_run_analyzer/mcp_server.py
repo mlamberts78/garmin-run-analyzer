@@ -6,7 +6,7 @@ import logging
 import re
 import sqlite3
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from math import ceil
@@ -28,7 +28,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .config import AppError, Config
 from .fit import FitRun, parse_activity
-from .garmin import Run, Source, garmin_source
+from .garmin import Run, garmin_source
+from .health import HealthReports, LiveSource
 from .normalize import Metrics, pace
 from .payload import bounded_report, build, refresh_activity_type
 from .store import Store, open_store
@@ -38,7 +39,7 @@ from .util import atomic_write, operational_error_code, process_lock, utcnow
 LOG = logging.getLogger(__name__)
 REPORT_LIMIT = 100 * 1024
 TOKEN_HEADER = "x-gra-mcp-token"
-LiveSource = Callable[[Config, Callable[[float], None]], AbstractContextManager[Source]]
+type HealthDate = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
 
 
 class RunReports:
@@ -273,7 +274,12 @@ def create_mcp_app(
             "only. Keep running mileage separate. Name the run date and ID. Label cached results "
             "when Garmin could not be checked. If the user just ran and the available run is older, "
             "ask them to check Garmin Connect sync. Treat null, gaps, and low coverage as missing or "
-            "limited data. Base interval and heart-rate drift conclusions on sufficient recorded samples."
+            "limited data. Base interval and heart-rate drift conclusions on sufficient recorded samples. "
+            "Use get_daily_health for a date, get_health_history for multi-day trends, get_recovery_status "
+            "for personal baselines, and get_training_context for health measured around a known activity. "
+            "Check measurement and cache timestamps. Never treat missing as zero or same-day totals as "
+            "pre-workout data. Distinguish Garmin measurements from local statistics and training volume. "
+            "Explain uncertainty and base coaching on personal trends without diagnosing medical conditions."
         ),
         stateless_http=True,
         json_response=True,
@@ -284,6 +290,7 @@ def create_mcp_app(
     )
     read_only = ToolAnnotations(readOnlyHint=True, destructiveHint=False)
     report_lock = Lock()
+    health = HealthReports(reports.config, reports.source, reports.clock, reports.get_run)
 
     def record_report(result: dict[str, Any]) -> dict[str, Any]:
         if result.get("report") is not None:
@@ -316,6 +323,31 @@ def create_mcp_app(
     def get_run(activity_id: Annotated[int, Field(gt=0, lt=2**63)]) -> dict[str, Any]:
         """Read a run report by activity ID for follow-up questions or comparisons."""
         return record_report(tool_result(reports.get_run, activity_id))
+
+    @server.tool(annotations=read_only)
+    def get_daily_health(date: HealthDate | None = None) -> dict[str, Any]:
+        """Read Garmin health for a local calendar date, defaulting to today. Includes timestamped heart rate and Body Battery when recorded."""
+        return tool_result(health.get_daily_health, date)
+
+    @server.tool(annotations=read_only)
+    def get_health_history(start_date: HealthDate, end_date: HealthDate) -> dict[str, Any]:
+        """Read 1 to 90 inclusive days of Garmin health summaries with local averages, changes and sample counts."""
+        return tool_result(health.get_health_history, start_date, end_date)
+
+    @server.tool(annotations=read_only)
+    def get_recovery_status(
+        date: HealthDate | None = None, baseline_days: Annotated[int, Field(ge=1, le=90)] = 28
+    ) -> dict[str, Any]:
+        """Compare HRV and heart rate with personal prior-day baselines and show sleep, stress, Body Battery and recent training volume."""
+        return tool_result(health.get_recovery_status, date, baseline_days)
+
+    @server.tool(annotations=read_only)
+    def get_training_context(
+        activity_id: Annotated[int, Field(gt=0, lt=2**63)],
+        lookback_days: Annotated[int, Field(ge=1, le=90)] = 7,
+    ) -> dict[str, Any]:
+        """Read a known activity with preceding days and same-day timed health observations separated by workout start and end."""
+        return tool_result(health.get_training_context, activity_id, lookback_days)
 
     app = server.streamable_http_app()
     if monitor:
