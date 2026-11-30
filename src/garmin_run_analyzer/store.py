@@ -50,6 +50,12 @@ MIGRATIONS = (
     """,
 )
 
+SUMMARY_ONLY = (
+    "EXISTS (SELECT 1 FROM json_each(payload,'$.warnings') WHERE value='bootstrap_summary')"
+)
+ENRICHABLE = f"""exported=1 AND completed IS NOT NULL AND auto_mail=0 AND {SUMMARY_ONLY}
+    AND NOT EXISTS (SELECT 1 FROM outbox WHERE outbox.activity_id=activities.id)"""
+
 
 @contextmanager
 def open_store(data: Path, *, write: bool = False) -> Iterator[Store]:
@@ -119,7 +125,7 @@ class Store:
     def import_due(self, now: float, batch: int) -> list[sqlite3.Row]:
         return self.db.execute(
             """SELECT * FROM activities WHERE completed IS NULL AND next_attempt<=?
-               ORDER BY started,id LIMIT ?""",
+               ORDER BY payload IS NOT NULL,started,id LIMIT ?""",
             (now, batch),
         ).fetchall()
 
@@ -130,7 +136,7 @@ class Store:
             if entry["value"] is not None
         }
         self.db.execute(
-            "UPDATE activities SET completed=?, payload=?, metrics=?, details=NULL WHERE id=?",
+            "UPDATE activities SET completed=?, payload=?, metrics=?, details=NULL, exported=0 WHERE id=?",
             (now, compact(payload), compact(metrics), activity_id),
         )
 
@@ -138,9 +144,8 @@ class Store:
         self.exports.mkdir(mode=0o700, exist_ok=True)
         count = 0
         rows = self.db.execute(
-            """SELECT id, payload, auto_mail FROM activities WHERE payload IS NOT NULL AND exported=0
-               AND (?=0 OR EXISTS (SELECT 1 FROM json_each(payload,'$.warnings')
-                                   WHERE value='bootstrap_summary'))""",
+            f"""SELECT id, payload, auto_mail FROM activities WHERE payload IS NOT NULL AND exported=0
+               AND (?=0 OR {SUMMARY_ONLY})""",
             (bootstrap_only,),
         )
         for row in rows.fetchall():
@@ -161,11 +166,27 @@ class Store:
 
     def recent_runs(self, page_size: int, offset: int) -> list[sqlite3.Row]:
         return self.db.execute(
-            """SELECT id, kind, started, metrics, json_extract(payload, '$.partial') AS partial
+            f"""SELECT id, kind, started, metrics, json_extract(payload, '$.partial') AS partial,
+                      {SUMMARY_ONLY} AS summary_only, completed IS NULL AS enriching
                FROM activities WHERE payload IS NOT NULL AND exported=1
                ORDER BY started DESC,id DESC LIMIT ? OFFSET ?""",
             (page_size, offset),
         ).fetchall()
+
+    def enrichable_count(self) -> int:
+        return int(
+            self.db.execute(f"SELECT count(*) FROM activities WHERE {ENRICHABLE}").fetchone()[0]
+        )
+
+    def queue_enrichment(self, now: float) -> int:
+        # Keep the current export available and give the detail fetch a new retry window.
+        with self.db:
+            cursor = self.db.execute(
+                f"""UPDATE activities SET completed=NULL, discovered=?, attempts=0, next_attempt=0
+                    WHERE {ENRICHABLE}""",
+                (now,),
+            )
+            return cursor.rowcount
 
     def run_payload(self, activity_id: int) -> str | None:
         row = self.db.execute(
@@ -175,11 +196,13 @@ class Store:
 
     def queue_latest(self, now: float) -> tuple[int, bool]:
         row = self.db.execute(
-            """SELECT id FROM activities WHERE exported=1 AND payload IS NOT NULL
+            """SELECT id,completed FROM activities WHERE exported=1 AND payload IS NOT NULL
                ORDER BY started DESC,id DESC LIMIT 1"""
         ).fetchone()
         if row is None:
             raise AppError("no_stored_run")
+        if row["completed"] is None:
+            raise AppError("run_import_in_progress")
         with self.db:
             return row[0], self.queue(row[0], now)
 

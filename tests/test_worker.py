@@ -190,6 +190,60 @@ def test_partial_fit_grace_and_immutable_details(tmp_path, failure):
         assert worker.once() and src.downloads == [1, 1, 1]
 
 
+def test_enrichment_updates_existing_exports_without_mailing(tmp_path):
+    cfg = Config(data=tmp_path, mode="smtp")
+    clock, source, mail = Clock(START), Source(), Mail()
+    source.runs = [
+        Run(1, "running", START - timedelta(days=2), {}),
+        Run(2, "running", START - timedelta(days=1), {}),
+    ]
+
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, source, mail, lambda _: None, clock)
+        assert worker.bootstrap(42) == 2
+        with store.db:
+            store.queue(1, START.timestamp())
+            store.db.execute("UPDATE outbox SET state='sent' WHERE activity_id=1")
+        original = store.run_payload(2)
+        clock.now += timedelta(minutes=1)
+        assert store.enrichable_count() == 1
+        assert store.queue_enrichment(clock.now.timestamp()) == 1
+        assert store.queue_enrichment(clock.now.timestamp()) == 0
+        assert store.run_payload(2) == original
+        with pytest.raises(AppError, match="run_import_in_progress"):
+            store.queue_latest(clock.now.timestamp())
+
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, source, mail, lambda _: None, clock)
+        assert worker.once()
+        result = json.loads((tmp_path / "exports/2.json").read_text())
+        assert result == json.loads(store.run_payload(2))
+        assert not result["partial"] and result["laps"] and result["time_series"]["bins"]
+        assert source.downloads == [2] and not mail.calls
+        assert "bootstrap_summary" in json.loads(store.run_payload(1))["warnings"]
+        assert not store.enrichable_count()
+
+
+def test_failed_enrichment_keeps_summary_during_retry_grace(tmp_path):
+    cfg = Config(data=tmp_path, grace=60)
+    clock, source, mail = Clock(START), Source(), Mail()
+    source.runs = [Run(1, "running", START - timedelta(days=1), {"distance_m": 5000})]
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, source, mail, lambda _: None, clock)
+        worker.bootstrap(42)
+        original = store.run_payload(1)
+        source.bad_file = "missing"
+        assert store.queue_enrichment(clock.now.timestamp()) == 1
+        assert not worker.once()
+        assert store.run_payload(1) == original
+        clock.now += timedelta(minutes=2)
+        assert not worker.once()
+        result = json.loads(store.run_payload(1))
+        assert result["partial"] and "fit_unavailable" in result["warnings"]
+        assert result["metrics"]["distance_m"]["value"] == 5000
+        assert not mail.calls
+
+
 def test_smtp_retry_retention_and_stable_id(tmp_path):
     cfg = Config(data=tmp_path, mode="smtp", retain=1)
     clock, src, mail = Clock(START), Source(), Mail()

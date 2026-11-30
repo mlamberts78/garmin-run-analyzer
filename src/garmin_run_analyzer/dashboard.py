@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 from .config import AppError, Config
 from .normalize import pace
 from .store import open_store
-from .util import atomic_write
+from .util import atomic_write, process_lock, utcnow
 
 PAGE_SIZE = 15
 PROMPT_BYTES = 24 * 1024
@@ -93,12 +93,14 @@ def layout(title: str, body: str, *, on_prompt: bool = False) -> str:
 </body></html>'''
 
 
-def overview(config: Config, status: dict[str, Any], page: int) -> str:
+def overview(config: Config, status: dict[str, Any], page: int, csrf: str, feedback: str) -> str:
     zone = ZoneInfo(config.timezone)
     runs = []
+    summary_count = 0
     if status["initialized"]:
         with open_store(config.data) as store:
             runs = store.recent_runs(PAGE_SIZE + 1, (page - 1) * PAGE_SIZE)
+            summary_count = store.enrichable_count()
     condition = status["worker"] if status["initialized"] else "bootstrap_required"
     tone = "good" if condition == "healthy" else "caution"
     counts, delivery = status["counts"], status["delivery"]
@@ -146,6 +148,13 @@ def overview(config: Config, status: dict[str, Any], page: int) -> str:
         data = json.loads(run["metrics"])
         start = datetime.fromtimestamp(run["started"], UTC).isoformat()
         speed = pace(data.get("speed_mps"))
+        quality = "Full"
+        if run["enriching"]:
+            quality = "Details queued"
+        elif run["summary_only"]:
+            quality = "Summary only"
+        elif run["partial"]:
+            quality = "Partial"
         rows.append(
             (
                 f'<a class="run-link" href="/runs/{run["id"]}">{text(RUN_NAMES.get(run["kind"], "Run"))}</a>',
@@ -153,7 +162,7 @@ def overview(config: Config, status: dict[str, Any], page: int) -> str:
                 distance(data.get("distance_m")),
                 duration(data.get("timer_s")),
                 per_km(speed),
-                '<span class="pill">Partial</span>' if run["partial"] else "Full",
+                f'<span class="pill">{quality}</span>' if quality != "Full" else quality,
             )
         )
     recent = (
@@ -170,11 +179,18 @@ def overview(config: Config, status: dict[str, Any], page: int) -> str:
         if previous or following
         else ""
     )
+    action = ""
+    if summary_count:
+        action = f'''<form method="post" action="/enrich">
+<input type="hidden" name="csrf" value="{text(csrf)}">
+<button type="submit">Fetch run details ({summary_count})</button></form>
+<p class="muted">Retrieve available laps and recording samples for historical summaries. No email is queued.</p>'''
+    message = f'<p class="message" role="status">{text(feedback)}</p>' if feedback else ""
     return layout(
         "Overview",
         f"""<div class="heading"><h1>Run overview</h1><a class="button secondary" href="/">Refresh</a></div>
-<section class="cards" aria-label="Analyzer status">{summary}</section>{problems}
-<section class="panel activity"><h2>Recent runs</h2>{recent}{pagination}</section>""",
+<section class="cards" aria-label="Analyzer status">{summary}</section>{problems}{message}
+<section class="panel activity"><div class="heading"><h2>Recent runs</h2>{action}</div>{recent}{pagination}</section>""",
     )
 
 
@@ -206,9 +222,17 @@ def run_detail(payload: dict[str, Any], zone: ZoneInfo) -> str:
         for label, key, formatter in specifications
     )
     notes = []
-    if payload["partial"]:
+    if "bootstrap_summary" in payload["warnings"]:
+        notes.append(
+            'This historical run was saved as a summary. Use <a href="/">Fetch run details</a> on the overview to request available laps and recording samples.'
+        )
+    elif payload["partial"]:
         notes.append("This run has partial data.")
-    notes.extend(text(warning.replace("_", " ").capitalize()) for warning in payload["warnings"])
+    notes.extend(
+        text(warning.replace("_", " ").capitalize())
+        for warning in payload["warnings"]
+        if warning != "bootstrap_summary"
+    )
     warnings = (
         f'<ul class="message">{"".join(f"<li>{note}</li>" for note in notes)}</ul>' if notes else ""
     )
@@ -386,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
 <input type="hidden" name="csrf" value="{self.server.csrf}">
 <input type="hidden" name="revision" value="{current_revision or revision(value)}">
 <label for="prompt">General coaching instructions</label><textarea id="prompt" name="prompt" required>{text(value)}</textarea>
-<div class="form-actions"><button type="submit">Save prompt</button><a class="button secondary" href="/prompt.txt">Download saved prompt</a></div></form>''',
+<div class="form-actions"><button type="submit">Save prompt</button><a class="button secondary" href="/prompt.txt">Download saved prompt</a><a href="/prompt-example.txt">Dutch coaching prompt</a></div></form>''',
             on_prompt=True,
         )
         self.reply(page, status=status)
@@ -402,18 +426,33 @@ class Handler(BaseHTTPRequestHandler):
             if route.path == "/dashboard.css":
                 self.reply(self.server.css, content_type="text/css; charset=utf-8")
             elif route.path == "/":
-                page = parse_qs(route.query).get("page", ["1"])[0]
+                query = parse_qs(route.query)
+                page = query.get("page", ["1"])[0]
                 if not re.fullmatch(r"[1-9][0-9]{0,4}", page) or int(page) > 10000:
                     self.not_found()
                     return
-                self.reply(overview(self.server.config, self.server.status(), int(page)))
+                feedback = {
+                    "queued": "Details queued. Check again after the next polling cycle.",
+                    "none": "No historical summaries are available to queue.",
+                }.get(query.get("details", [""])[0], "")
+                self.reply(
+                    overview(
+                        self.server.config,
+                        self.server.status(),
+                        int(page),
+                        self.server.csrf,
+                        feedback,
+                    )
+                )
             elif route.path == "/prompt":
                 self.settings(self.server.prompt(), saved=route.query == "saved=1")
-            elif route.path == "/prompt.txt":
+            elif route.path in {"/prompt.txt", "/prompt-example.txt"}:
+                example = route.path == "/prompt-example.txt"
+                filename = "coaching-prompt-nl.txt" if example else "coaching-prompt.txt"
                 self.reply(
-                    self.server.prompt(),
+                    self.server.default_prompt if example else self.server.prompt(),
                     content_type="text/plain; charset=utf-8",
-                    headers={"Content-Disposition": 'attachment; filename="coaching-prompt.txt"'},
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'},
                 )
             elif match := RUN_PATH.fullmatch(route.path):
                 self.show_run(int(match[1]), download=bool(match[2]))
@@ -447,7 +486,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self.permitted():
             return
-        if self.path != "/prompt":
+        if self.path not in {"/prompt", "/enrich"}:
             self.not_found()
             return
         if self.headers.get("Origin") != f"http://{self.headers['Host']}":
@@ -458,14 +497,14 @@ class Handler(BaseHTTPRequestHandler):
             or self.headers.get("Transfer-Encoding")
         ):
             self.reply(
-                "Use the prompt editor to save changes.", status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE
+                "Submit the form from the dashboard.", status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE
             )
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= PROMPT_BYTES * 3 + 1024:
                 self.reply(
-                    "Prompt submission is too large or empty.",
+                    "Form submission is too large or empty.",
                     status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                 )
                 return
@@ -479,7 +518,10 @@ class Handler(BaseHTTPRequestHandler):
             if not hmac.compare_digest(
                 form.get("csrf", [""])[0].encode("utf-8"), self.server.csrf.encode("ascii")
             ):
-                self.reply("Reload the prompt editor before saving.", status=HTTPStatus.FORBIDDEN)
+                self.reply("Reload the page before submitting.", status=HTTPStatus.FORBIDDEN)
+                return
+            if self.path == "/enrich":
+                self.enrich()
                 return
             new_prompt = form["prompt"][0].replace("\r\n", "\n")
             if not new_prompt.endswith("\n"):
@@ -505,9 +547,33 @@ class Handler(BaseHTTPRequestHandler):
                 atomic_write(self.server.prompt_path, new_prompt)
             self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/prompt?saved=1"})
         except (KeyError, UnicodeError, ValueError):
-            self.reply("Invalid prompt submission.", status=HTTPStatus.BAD_REQUEST)
-        except OSError:
+            self.reply("Invalid form submission.", status=HTTPStatus.BAD_REQUEST)
+        except (AppError, OSError, sqlite3.Error):
             self.unavailable()
+
+    def enrich(self) -> None:
+        data = self.server.config.data
+        if not (data / "analyzer.sqlite3").is_file():
+            self.not_found()
+            return
+        try:
+            with process_lock(data / ".worker.lock"), open_store(data, write=True) as store:
+                added = store.queue_enrichment(utcnow().timestamp())
+        except AppError as exc:
+            if exc.code != "worker_lock_busy":
+                raise
+            self.reply(
+                layout(
+                    "Worker busy",
+                    '<h1>The worker is busy</h1><p>Try again after the current poll.</p><a href="/">Return to overview</a>',
+                ),
+                status=HTTPStatus.CONFLICT,
+            )
+            return
+        destination = "queued" if added else "none"
+        self.reply(
+            "", status=HTTPStatus.SEE_OTHER, headers={"Location": f"/?details={destination}"}
+        )
 
     def not_found(self) -> None:
         self.reply(

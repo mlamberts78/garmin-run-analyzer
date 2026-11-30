@@ -30,7 +30,9 @@ The status should show an initialized database and a healthy worker after the fi
 
 Open `http://<server-ip>:2000` from any machine on your local network, or use [127.0.0.1:2000](http://127.0.0.1:2000) on the Docker host. A server hostname also works if your network resolves it. Sign in as `analyzer` with `DASHBOARD_PASSWORD`. Docker publishes port 2000 on the host's interfaces. If the host has a firewall, allow TCP port 2000 from your LAN. Keep the HTTP dashboard on your trusted local network. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
-The dashboard shows worker status, recent activities, individual measurements, training history, and downloadable JSON. Initial bootstrap summaries show as partial. The prompt editor stores text in the Docker volume. Copy the saved prompt into ChatGPT Work to apply it there. To use a different host port, edit the first number in `2000:2000`.
+The dashboard shows worker status, recent activities, individual measurements, training history, and downloadable JSON. Initial bootstrap entries are marked **Summary only**. Their available run totals and averages are shown, while laps and time-series samples require the activity FIT file. Use **Fetch run details** on the overview to queue the available summaries. The worker processes these on upcoming polls and gives new activities priority. Historical enrichment does not queue email and skips runs already in the email outbox. If Garmin has no usable FIT data, the entry stays partial and shows a reason.
+
+The prompt editor stores text in the Docker volume. Its default is in Dutch and can also be downloaded separately. Copy the saved prompt into ChatGPT Work to apply it there. To use a different host port, edit the first number in `2000:2000`.
 
 ## Optional Gmail delivery
 

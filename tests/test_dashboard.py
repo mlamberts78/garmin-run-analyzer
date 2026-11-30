@@ -12,6 +12,7 @@ from garmin_run_analyzer.config import Config
 from garmin_run_analyzer.dashboard import Dashboard, Handler, revision
 from garmin_run_analyzer.garmin import Run
 from garmin_run_analyzer.store import open_store
+from garmin_run_analyzer.util import process_lock
 
 
 class Request:
@@ -89,7 +90,7 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
 def test_prompt_auth_origin_save_stale_edit_and_escaping(tmp_path, monkeypatch):
     with configure(tmp_path, monkeypatch) as server:
         initial = server.default_prompt
-        assert "running coach" in request(server, "/prompt")[2]
+        assert "Je bent mijn hardloopcoach" in request(server, "/prompt")[2]
         value = "Focus on recovery. </textarea><script>alert(1)</script>"
         form = {"csrf": server.csrf, "revision": revision(initial), "prompt": value}
         assert request(server, "/prompt", body=form, origin="http://outside.invalid")[0] == 403
@@ -105,3 +106,31 @@ def test_prompt_auth_origin_save_stale_edit_and_escaping(tmp_path, monkeypatch):
         saved = request(server, "/prompt?saved=1")[2]
         assert "Prompt saved" in saved and "&lt;script&gt;" in saved and "<script>" not in saved
         assert request(server, "/prompt.txt")[2] == value + "\n"
+        assert request(server, "/prompt-example.txt")[2] == server.default_prompt
+
+
+def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypatch):
+    sample = json.loads(Path("docs/examples/run.json").read_text())
+    sample["partial"] = True
+    sample["warnings"].append("bootstrap_summary")
+    run = Run(sample["activity_id"], sample["activity_type"], START, {})
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store:
+            with store.db:
+                store.set_meta("initialized", str(START.timestamp()))
+                store.discover(run, START.timestamp(), False)
+                store.finish(run.id, START.timestamp(), sample)
+            store.export_pending(START.timestamp())
+        page = request(server, "/")[2]
+        assert "Fetch run details (1)" in page and "Summary only" in page
+        form = {"csrf": server.csrf}
+        assert request(server, "/enrich", password=False, body=form)[0] == 401
+        assert request(server, "/enrich", body=form, origin="http://outside.invalid")[0] == 403
+        assert request(server, "/enrich", body={"csrf": "incorrect"})[0] == 403
+        with process_lock(tmp_path / ".worker.lock"):
+            assert request(server, "/enrich", body=form)[0] == 409
+        code, headers, _ = request(server, "/enrich", body=form)
+        assert code == 303 and "Location: /?details=queued" in headers
+        assert "Details queued" in request(server, "/?details=queued")[2]
+        assert json.loads(request(server, f"/runs/{run.id}.json")[2]) == sample
+        assert "Location: /?details=none" in request(server, "/enrich", body=form)[1]

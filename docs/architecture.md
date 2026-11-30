@@ -21,7 +21,7 @@ The outbox key is the activity ID and schema version. The bounded retry schedule
 
 The retention clock starts at payload completion. Normalized payloads and their history measurements expire together, except for pending or failed deliveries. Deduplication IDs and delivery records survive retention. Weekly counts before the available history boundary can be incomplete. Files and SQLite, including its WAL and backups, are private health data.
 
-The dashboard service publishes HTTP port 2000 for local network access and authenticates against its own password. It reads sanitized run payloads and analyzer state through read-only SQLite connections. It saves the coaching prompt atomically in the shared Docker volume. The dashboard checks the shared worker lease and heartbeat across the two container PID namespaces. Prompt changes stay local until the user copies the saved text into ChatGPT Work.
+The dashboard service publishes HTTP port 2000 for local network access and authenticates against its own password. It reads sanitized payloads and state through read-only SQLite connections. The historical detail action takes the shared worker lock and reopens eligible summary-only activities for local import. Their original exports remain available during retries. The worker replaces each export once the fetch succeeds or its retry window ends. Activities with outbox records are excluded from enrichment. The dashboard saves the coaching prompt atomically in the shared volume and checks the worker lease across container PID namespaces. Prompt changes stay local until the user copies the saved text into ChatGPT Work.
 
 ## Payload v1
 
