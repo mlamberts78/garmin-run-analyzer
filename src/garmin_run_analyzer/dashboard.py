@@ -170,7 +170,7 @@ def overview(
             tunnel_label,
             f"Last check {clock_time(tunnel['checked_at'], zone)}"
             if tunnel["checked_at"]
-            else "Start the MCP profile to monitor the tunnel.",
+            else "Waiting for the first tunnel check. Check the MCP service logs if this persists.",
             tunnel_tone,
         ),
     ]

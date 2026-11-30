@@ -22,7 +22,7 @@ jobs:
         run: |
           cp docker-compose.yml.example docker-compose.yml
           docker compose config --quiet
-          docker compose --profile mcp config --quiet
+          test "$(docker compose config --services | sort | paste -sd ' ' -)" = "analyzer dashboard mcp mcp-tunnel"
           docker compose build
       - name: Smoke-test the image offline
         run: |

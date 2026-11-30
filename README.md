@@ -1,6 +1,6 @@
 # Garmin Run Analyzer
 
-Garmin Run Analyzer is a private, single-user Linux worker for running activities. It polls the official Garmin Connect Personal API, enriches runs with FIT data, and saves privacy-filtered JSON. SQLite keeps the history, retry state, and deduplication records. The optional MCP profile provides interactive coaching in ChatGPT Work.
+Garmin Run Analyzer is a private, single-user running dashboard and MCP server for interactive coaching in ChatGPT Work. It polls the official Garmin Connect Personal API, enriches runs with FIT data, and saves privacy-filtered JSON. SQLite keeps the history, retry state, and deduplication records.
 
 ## First run
 
@@ -10,7 +10,7 @@ Clone the repository and work from that directory. Create your local Compose fil
 install -m 600 docker-compose.yml.example docker-compose.yml
 ```
 
-Fill in `GARMIN_API_KEY` and `DASHBOARD_PASSWORD` in `docker-compose.yml`, then start both services.
+Fill in `GARMIN_API_KEY` and `DASHBOARD_PASSWORD` in `docker-compose.yml`. Configure the tunnel credentials in `.env`, then start the analyzer, dashboard, MCP server, and tunnel together. [Tunnel setup](docs/mcp.md#start-on-rocky)
 
 ```sh
 docker compose up -d --build
@@ -21,7 +21,7 @@ On the first start, the analyzer loads 42 days of summaries. Docker keeps the da
 
 ## What happens after a run
 
-For on-demand coaching, enable the optional MCP profile and ask ChatGPT Work for your latest run. The tool checks Garmin after your watch syncs, including between scheduled polls. [Connect ChatGPT Work to Garmin via MCP](docs/mcp.md)
+For on-demand coaching, ask ChatGPT Work for your latest run. The MCP tool checks Garmin after your watch syncs, including between scheduled polls. [Connect ChatGPT Work to Garmin via MCP](docs/mcp.md)
 
 1. **Garmin Connect** receives the activity when your watch syncs. The analyzer checks Garmin every 15 minutes by default. It imports each new run and calculates the available measurements, trends, and training comparisons locally. Garmin can take longer to make the FIT file available. The analyzer retries delayed data and can publish a partial report if data is still missing.
 2. **Dashboard** shows the newest discovered run and lets you choose **Sync now** after your watch syncs. Open a run for its import status, pace, heart rate and power charts, laps, and JSON download. The overview also shows weekly training totals, tunnel readiness and the most recent successful MCP report. Choose **Import runs** for more history. An idle worker checks for dashboard requests every two seconds.

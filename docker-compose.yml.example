@@ -56,7 +56,6 @@ services:
 
   mcp:
     <<: *service
-    profiles: [mcp]
     depends_on: [analyzer]
     command: [mcp, --container]
     environment:
@@ -72,7 +71,6 @@ services:
 
   mcp-tunnel:
     image: ghcr.io/openai/tunnel-client:v0.0.21@sha256:983df88cd56d49ae3863ae52b751d106c95aba8a03783c87ac2304b4e0cd154a
-    profiles: [mcp]
     depends_on: [mcp]
     restart: unless-stopped
     read_only: true

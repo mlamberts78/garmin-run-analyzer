@@ -12,6 +12,8 @@ install -m 600 docker-compose.yml.example docker-compose.yml
 
 Edit `docker-compose.yml`. Put your Garmin Personal API key under `GARMIN_API_KEY` and choose a password for `DASHBOARD_PASSWORD`. The template has empty credential fields and Git ignores the local copy. Keep the local file private. These values are passed to their respective containers and can be read by anyone with Docker administration access. Use `docker compose config --quiet` to validate the file without printing credentials. When entering a literal dollar sign in a Compose value, write it as `$$`. [Garmin Personal API key portal](https://connect.garmin.com/app/settings/personalApiToken) · [Compose interpolation](https://docs.docker.com/reference/compose-file/interpolation/)
 
+Set up the private tunnel and its `.env` credentials before starting the application. [Tunnel setup](mcp.md#start-on-rocky)
+
 ```sh
 docker compose up -d --build
 docker compose logs -f analyzer
@@ -48,7 +50,14 @@ To use a different dashboard host port, edit the first number in `2000:2000`.
 - `fit_timeout` means the local FIT subprocess exceeded its time limit. The worker retries pending imports according to their backoff and may publish a partial report after the import grace period. The dashboard keeps recent errors for reference after a successful retry.
 - `health` checks worker liveness and listing freshness. Docker Compose reports an unhealthy service. The restart policy acts on process exit. Check status and logs if the worker repeatedly fails.
 - To rotate a key or password, update the value in `docker-compose.yml` and run `docker compose up -d`. The token cache is scoped to the Garmin key. Revoke the old credential after verifying the replacement.
-- For an update, keep your local Compose file, pull the new code, and run `docker compose up -d --build` again. Use `docker compose --profile mcp up -d --build` if you run MCP. For existing MCP setups, copy `HEALTH_LISTEN_ADDR: ":8080"` into the `mcp-tunnel` environment. Remove obsolete `DELIVERY_MODE` and `SMTP_*` entries from your local Compose file. The database upgrade runs automatically and retains run reports.
+
+## Update
+
+Run `git pull --ff-only` from the checkout and keep your local `docker-compose.yml` and credentials. If the file still has `profiles: [mcp]`, remove that line under both `mcp` and `mcp-tunnel`. Make sure the `mcp-tunnel` environment includes `HEALTH_LISTEN_ADDR: ":8080"` for the dashboard status card.
+
+For older installations that lack the MCP services, copy them and the top-level `networks` from `docker-compose.yml.example`. Add the `&garmin-api-key` anchor to the analyzer key as shown in the example and configure the tunnel credentials. Remove any obsolete `DELIVERY_MODE` and `SMTP_*` entries. [Tunnel setup](mcp.md#start-on-rocky)
+
+Run `docker compose up -d --build` to start all four services. The database upgrade runs automatically and retains run reports.
 
 ## Backup and restore
 
