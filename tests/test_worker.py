@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from pathlib import Path
+from time import monotonic, sleep
+
+import pytest
+from conftest import START, synthetic_fit
+
+from garmin_run_analyzer.cli import main
+from garmin_run_analyzer.config import AppError, Config
+from garmin_run_analyzer.garmin import Run
+from garmin_run_analyzer.store import open_store
+from garmin_run_analyzer.util import process_lock
+from garmin_run_analyzer.worker import Worker
+
+
+class Source:
+    def __init__(self):
+        self.runs = []
+        self.error = None
+        self.bad_file = None
+        self.downloads = []
+        self.requested = []
+        self.details_count = 0
+
+    def list_runs(self, start, end):
+        self.requested.append((start, end))
+        if self.error:
+            raise self.error
+        return sorted(
+            (run for run in self.runs if start <= run.start <= end), key=lambda r: (r.start, r.id)
+        )
+
+    def details(self, activity_id):
+        self.details_count += 1
+        return {"cadence_spm": 173, "heart_rate_bpm": 140}
+
+    def download(self, activity_id):
+        self.downloads.append(activity_id)
+        if self.bad_file == "missing":
+            raise AppError("garmin_http_404", status=404)
+        if self.bad_file == "corrupt":
+            return b"not a fit file"
+        activity = next(run for run in self.runs if run.id == activity_id)
+        return synthetic_fit(activity.start)
+
+
+class Mail:
+    def __init__(self):
+        self.calls = []
+        self.fail = False
+
+    def send(self, subject, body, message_id):
+        self.calls.append((subject, body, message_id))
+        if self.fail:
+            raise AppError("smtp_delivery_uncertain")
+
+
+@dataclass
+class Clock:
+    now: datetime
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def test_synthetic_ingest_repoll_restart_and_local_to_smtp(tmp_path):
+    cfg = Config(data=tmp_path, secrets=tmp_path)
+    clock, src, mail = Clock(START), Source(), Mail()
+    historic = Run(1, "running", START - timedelta(days=1), {"distance_m": 5000})
+    src.runs = [historic]
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, src, mail, lambda _: None, clock)
+        assert worker.bootstrap(42) == 1
+        assert src.downloads == [] and mail.calls == []
+        clock.now += timedelta(hours=1)
+        src.runs += [
+            Run(2, "running", START + timedelta(minutes=3), {}),
+            Run(3, "treadmill_running", START + timedelta(minutes=10), {}),
+        ]
+        assert worker.once()
+        assert src.downloads == [2, 3]
+        previous_watermark = store.meta("watermark")
+        assert worker.bootstrap(42) == 0 and previous_watermark == store.meta("watermark")
+        assert store.status(clock.now.timestamp())["delivery"]["pending"] == 0
+    with open_store(tmp_path, write=True) as store:
+        clock.now += timedelta(hours=1)
+        worker = Worker(replace(cfg, mode="smtp"), store, src, mail, lambda _: None, clock)
+        src.runs.append(Run(4, "track_running", START - timedelta(days=2), {}))
+        assert worker.once()  # A newly uploaded older run falls inside the overlap.
+        assert src.downloads == [2, 3, 4]
+        assert [call[0] for call in mail.calls] == ["GARMIN-RUN 4"]
+        assert store.queue_latest(clock.now.timestamp()) == (3, True)
+        assert store.queue_latest(clock.now.timestamp()) == (3, False)
+        assert worker.once()
+        assert store.queue_latest(clock.now.timestamp()) == (3, False)
+        assert [call[0] for call in mail.calls] == ["GARMIN-RUN 4", "GARMIN-RUN 3"]
+        latest = json.loads((tmp_path / "exports" / "3.json").read_text())
+        assert latest["history"]["windows"][0]["run_count"] == 2
+
+
+def test_failed_listing_watermark_gap_and_bootstrap_gate(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GRA_DATA_DIR", str(tmp_path))
+    assert main(["once"]) == 1
+    assert "bootstrap_required" in capsys.readouterr().err
+    assert not (tmp_path / "analyzer.sqlite3").exists()
+    clock, src, mail = Clock(START), Source(), Mail()
+    cfg = Config(data=tmp_path)
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, src, mail, lambda _: None, clock)
+        worker.bootstrap(42)
+        old = store.meta("watermark")
+        clock.now += timedelta(days=120)
+        src.error = AppError("unstable_activity_pagination")
+        assert not worker.once()
+        assert store.meta("watermark") == old
+        assert store.status(clock.now.timestamp())["lookback_gap"]
+        assert src.requested[-1][0] == clock.now - timedelta(days=cfg.lookback)
+        src.error = None
+        assert worker.once()
+        assert store.meta("watermark") != old
+
+
+@pytest.mark.parametrize("failure", ["missing", "corrupt"])
+def test_partial_fit_grace_and_immutable_details(tmp_path, failure):
+    cfg = Config(data=tmp_path, grace=120)
+    src, clock, mail = Source(), Clock(START), Mail()
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, src, mail, lambda _: None, clock)
+        worker.bootstrap(42)
+        clock.now += timedelta(minutes=3)
+        src.runs = [Run(1, "running", clock.now, {"distance_m": 2000})]
+        src.bad_file = failure
+        assert not worker.once()
+        assert not (tmp_path / "exports" / "1.json").exists()
+        clock.now += timedelta(seconds=60)
+        assert not worker.once()
+        clock.now += timedelta(seconds=60)
+        assert not worker.once()
+        assert src.details_count == 1
+        record = json.loads((tmp_path / "exports" / "1.json").read_text())
+        assert record["partial"] is True and "fit_unavailable" in record["warnings"]
+        assert worker.once() and src.downloads == [1, 1, 1]
+
+
+def test_smtp_retry_retention_and_stable_id(tmp_path):
+    cfg = Config(data=tmp_path, mode="smtp", retain=1)
+    clock, src, mail = Clock(START), Source(), Mail()
+    with open_store(tmp_path, write=True) as store:
+        Worker(cfg, store, src, mail, lambda _: None, clock).bootstrap(42)
+        clock.now += timedelta(minutes=5)
+        src.runs = [Run(1, "running", clock.now, {})]
+        mail.fail = True
+        worker = Worker(cfg, store, src, mail, lambda _: None, clock)
+        assert not worker.once()
+        for _ in range(7):
+            clock.now += timedelta(hours=12)
+            assert not worker.deliver(clock.now.timestamp())
+        store.prune(clock.now.timestamp() - 86400)
+        assert (tmp_path / "exports" / "1.json").exists()
+        assert store.status(clock.now.timestamp())["delivery"]["failed"] == 1
+        assert store.queue_latest(clock.now.timestamp()) == (1, False)
+        assert len({call[2] for call in mail.calls}) == 1
+        assert worker.deliver(clock.now.timestamp()) and len(mail.calls) == 8
+
+
+def test_export_replay_and_transient_smtp_retry(tmp_path, monkeypatch):
+    cfg = Config(data=tmp_path, mode="smtp")
+    clock, src, mail = Clock(START), Source(), Mail()
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, src, mail, lambda _: None, clock)
+        worker.bootstrap(42)
+        clock.now += timedelta(minutes=5)
+        src.runs = [Run(9, "running", clock.now, {})]
+
+        def interrupted(*_):
+            raise OSError("synthetic export interruption")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("garmin_run_analyzer.store.atomic_write", interrupted)
+            with pytest.raises(OSError, match="synthetic export interruption"):
+                worker.once()
+        status = store.status(clock.now.timestamp())
+        assert status["counts"]["awaiting_export"] == 1 and status["delivery"]["pending"] == 0
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, src, mail, lambda _: None, clock)
+        mail.fail = True
+        assert not worker.once() and src.downloads == [9]
+        assert (tmp_path / "exports" / "9.json").is_file()
+        assert worker.deliver(clock.now.timestamp()) and len(mail.calls) == 1
+        clock.now += timedelta(minutes=2)
+        mail.fail = False
+        assert worker.deliver(clock.now.timestamp())
+        assert mail.calls[0][2] == mail.calls[1][2]
+        assert store.status(clock.now.timestamp())["delivery"]["sent"] == 1
+
+
+def test_fit_arrives_during_grace_period(tmp_path):
+    cfg = Config(data=tmp_path, grace=3600)
+    src, clock, mail = Source(), Clock(START), Mail()
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, src, mail, lambda _: None, clock)
+        worker.bootstrap(42)
+        clock.now += timedelta(minutes=3)
+        src.runs = [Run(1, "running", clock.now, {})]
+        src.bad_file = "missing"
+        assert not worker.once()
+        src.bad_file = None
+        clock.now += timedelta(minutes=2)
+        assert worker.once()
+        payload = json.loads((tmp_path / "exports" / "1.json").read_text())
+        assert not payload["partial"] and src.details_count == 1
+
+
+def test_shared_process_lock(tmp_path):
+    lock = tmp_path / "worker.lock"
+    with process_lock(lock), pytest.raises(AppError, match="worker_lock_busy"), process_lock(lock):
+        pytest.fail("a second worker acquired the lock")
+    with process_lock(lock):
+        assert lock.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM handler semantics")
+def test_watch_sigterm(tmp_path: Path):
+    with open_store(tmp_path, write=True) as store, store.db:
+        store.set_meta("initialized", str(START.timestamp()))
+        store.set_meta("watermark", str(START.timestamp()))
+    env = {
+        **os.environ,
+        "GRA_DATA_DIR": str(tmp_path),
+        "GRA_SECRETS_DIR": str(tmp_path),
+        "TZ": "UTC",
+    }
+    child = subprocess.Popen([sys.executable, "-m", "garmin_run_analyzer", "watch"], env=env)
+    try:
+        deadline = monotonic() + 10
+        while (
+            not (tmp_path / "heartbeat.json").exists()
+            and monotonic() < deadline
+            and child.poll() is None
+        ):
+            sleep(0.05)
+        child.send_signal(signal.SIGTERM)
+        assert child.wait(timeout=5) == 0
+        assert json.loads((tmp_path / "heartbeat.json").read_text())["phase"] == "stopped"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()

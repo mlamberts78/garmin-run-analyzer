@@ -1,0 +1,2100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Garmin Run Analyzer payload v1",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "attribution": {
+      "const": "Data provided by Garmin. Derived values calculated locally."
+    },
+    "activity_id": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "activity_type": {
+      "enum": [
+        "running",
+        "road_running",
+        "track_running",
+        "trail_running",
+        "treadmill_running"
+      ]
+    },
+    "start_time": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2}(:[0-9]{2})?)$",
+      "maxLength": 28
+    },
+    "start_source": {
+      "const": "garmin_rest"
+    },
+    "partial": {
+      "type": "boolean"
+    },
+    "metrics": {
+      "$ref": "#/$defs/measurement"
+    },
+    "average_pace_s_per_km": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 10000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "oneOf": [
+            {
+              "const": "local"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "value",
+        "source"
+      ],
+      "if": {
+        "properties": {
+          "value": {
+            "type": "null"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "source": {
+            "const": "local"
+          }
+        }
+      }
+    },
+    "weather": {
+      "type": "null"
+    },
+    "device_model": {
+      "type": "null"
+    },
+    "laps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/lap"
+      },
+      "maxItems": 2000
+    },
+    "time_series": {
+      "type": "object",
+      "properties": {
+        "bin_s": {
+          "type": "integer",
+          "minimum": 15,
+          "maximum": 3600
+        },
+        "source": {
+          "const": "local"
+        },
+        "input": {
+          "const": "garmin_fit"
+        },
+        "coverage": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/coverage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/bin"
+          },
+          "maxItems": 40321
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "bin_s",
+        "source",
+        "input",
+        "coverage",
+        "bins"
+      ]
+    },
+    "trend": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "local"
+            },
+            "first_half": {
+              "$ref": "#/$defs/half"
+            },
+            "second_half": {
+              "$ref": "#/$defs/half"
+            },
+            "speed_hr_decoupling_pct": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "maximum": 100
+            },
+            "power_hr_decoupling_pct": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "maximum": 100
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "first_half",
+            "second_half",
+            "speed_hr_decoupling_pct",
+            "power_hr_decoupling_pct"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "history": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "const": "local"
+        },
+        "windows": {
+          "type": "array",
+          "prefixItems": [
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/window"
+                },
+                {
+                  "properties": {
+                    "days": {
+                      "const": 7
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/window"
+                },
+                {
+                  "properties": {
+                    "days": {
+                      "const": 28
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/window"
+                },
+                {
+                  "properties": {
+                    "days": {
+                      "const": 42
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "comparison": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/comparison"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "windows",
+        "comparison"
+      ]
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "bootstrap_summary",
+          "details_unavailable",
+          "fit_unavailable",
+          "core_measurements_missing",
+          "duration_inconsistent",
+          "no_fit_records",
+          "timer_events_missing",
+          "limited_record_coverage",
+          "decoupling_ineligible"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "truncation": {
+      "type": "object",
+      "properties": {
+        "time_series_bins_omitted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "laps_omitted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "comparison_omitted": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "time_series_bins_omitted",
+        "laps_omitted",
+        "comparison_omitted"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "attribution",
+    "activity_id",
+    "activity_type",
+    "start_time",
+    "start_source",
+    "partial",
+    "metrics",
+    "average_pace_s_per_km",
+    "weather",
+    "device_model",
+    "laps",
+    "time_series",
+    "trend",
+    "history",
+    "warnings",
+    "truncation"
+  ],
+  "$defs": {
+    "measurement": {
+      "type": "object",
+      "properties": {
+        "distance_m": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 2000000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "moving_s": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 604800
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "timer_s": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 604800
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "elapsed_s": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 604800
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "speed_mps": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 20
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "elevation_gain_m": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 30000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "elevation_loss_m": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 30000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "heart_rate_bpm": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 1,
+                  "maximum": 255
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "max_heart_rate_bpm": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 1,
+                  "maximum": 255
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "power_w": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 5000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "max_power_w": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 5000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "cadence_spm": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 350
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "max_cadence_spm": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 350
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "step_length_m": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 10
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "ground_contact_ms": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 2000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "vertical_oscillation_mm": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "vertical_ratio_pct": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "aerobic_training_effect": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 5
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        },
+        "anaerobic_training_effect": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 5
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "garmin_rest",
+                    "garmin_fit",
+                    "local"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "if": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source": {
+                "enum": [
+                  "garmin_rest",
+                  "garmin_fit",
+                  "local"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "distance_m",
+        "moving_s",
+        "timer_s",
+        "elapsed_s",
+        "speed_mps",
+        "elevation_gain_m",
+        "elevation_loss_m",
+        "heart_rate_bpm",
+        "max_heart_rate_bpm",
+        "power_w",
+        "max_power_w",
+        "cadence_spm",
+        "max_cadence_spm",
+        "step_length_m",
+        "ground_contact_ms",
+        "vertical_oscillation_mm",
+        "vertical_ratio_pct",
+        "aerobic_training_effect",
+        "anaerobic_training_effect"
+      ]
+    },
+    "sampleValues": {
+      "type": "object",
+      "properties": {
+        "speed_mps": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 20
+        },
+        "heart_rate_bpm": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 255
+        },
+        "power_w": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5000
+        },
+        "step_length_m": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "ground_contact_ms": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2000
+        },
+        "vertical_oscillation_mm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "vertical_ratio_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "cadence_spm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 350
+        }
+      },
+      "additionalProperties": false
+    },
+    "coverage": {
+      "type": "object",
+      "properties": {
+        "speed_mps": {
+          "type": "object",
+          "properties": {
+            "samples": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000
+            },
+            "covered_s": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 604800
+            },
+            "timer_fraction": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "samples",
+            "covered_s",
+            "timer_fraction"
+          ]
+        },
+        "heart_rate_bpm": {
+          "type": "object",
+          "properties": {
+            "samples": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000
+            },
+            "covered_s": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 604800
+            },
+            "timer_fraction": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "samples",
+            "covered_s",
+            "timer_fraction"
+          ]
+        },
+        "power_w": {
+          "type": "object",
+          "properties": {
+            "samples": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000
+            },
+            "covered_s": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 604800
+            },
+            "timer_fraction": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "samples",
+            "covered_s",
+            "timer_fraction"
+          ]
+        },
+        "step_length_m": {
+          "type": "object",
+          "properties": {
+            "samples": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000
+            },
+            "covered_s": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 604800
+            },
+            "timer_fraction": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "samples",
+            "covered_s",
+            "timer_fraction"
+          ]
+        },
+        "ground_contact_ms": {
+          "type": "object",
+          "properties": {
+            "samples": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000
+            },
+            "covered_s": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 604800
+            },
+            "timer_fraction": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "samples",
+            "covered_s",
+            "timer_fraction"
+          ]
+        },
+        "vertical_oscillation_mm": {
+          "type": "object",
+          "properties": {
+            "samples": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000
+            },
+            "covered_s": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 604800
+            },
+            "timer_fraction": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "samples",
+            "covered_s",
+            "timer_fraction"
+          ]
+        },
+        "vertical_ratio_pct": {
+          "type": "object",
+          "properties": {
+            "samples": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000
+            },
+            "covered_s": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 604800
+            },
+            "timer_fraction": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "samples",
+            "covered_s",
+            "timer_fraction"
+          ]
+        },
+        "cadence_spm": {
+          "type": "object",
+          "properties": {
+            "samples": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000
+            },
+            "covered_s": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 604800
+            },
+            "timer_fraction": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "samples",
+            "covered_s",
+            "timer_fraction"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "speed_mps",
+        "heart_rate_bpm",
+        "power_w",
+        "step_length_m",
+        "ground_contact_ms",
+        "vertical_oscillation_mm",
+        "vertical_ratio_pct",
+        "cadence_spm"
+      ]
+    },
+    "lap": {
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000
+        },
+        "offset_s": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 604800
+        },
+        "metrics": {
+          "type": "object",
+          "properties": {
+            "distance_m": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 2000000
+            },
+            "moving_s": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 604800
+            },
+            "timer_s": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 604800
+            },
+            "elapsed_s": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 604800
+            },
+            "speed_mps": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 20
+            },
+            "elevation_gain_m": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 30000
+            },
+            "elevation_loss_m": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 30000
+            },
+            "heart_rate_bpm": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 255
+            },
+            "max_heart_rate_bpm": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 255
+            },
+            "power_w": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 5000
+            },
+            "max_power_w": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 5000
+            },
+            "cadence_spm": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 350
+            },
+            "max_cadence_spm": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 350
+            },
+            "step_length_m": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 10
+            },
+            "ground_contact_ms": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 2000
+            },
+            "vertical_oscillation_mm": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "vertical_ratio_pct": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "aerobic_training_effect": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 5
+            },
+            "anaerobic_training_effect": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 5
+            }
+          },
+          "additionalProperties": false
+        },
+        "source": {
+          "const": "garmin_fit"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "index",
+        "offset_s",
+        "metrics",
+        "source"
+      ]
+    },
+    "bin": {
+      "type": "object",
+      "properties": {
+        "offset_s": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 604800
+        },
+        "values": {
+          "$ref": "#/$defs/sampleValues"
+        },
+        "covered_s": {
+          "type": "object",
+          "properties": {
+            "speed_mps": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3600
+            },
+            "heart_rate_bpm": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3600
+            },
+            "power_w": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3600
+            },
+            "step_length_m": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3600
+            },
+            "ground_contact_ms": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3600
+            },
+            "vertical_oscillation_mm": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3600
+            },
+            "vertical_ratio_pct": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3600
+            },
+            "cadence_spm": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3600
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "offset_s",
+        "values",
+        "covered_s"
+      ]
+    },
+    "half": {
+      "type": "object",
+      "properties": {
+        "pace_s_per_km": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "heart_rate_bpm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 255
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pace_s_per_km",
+        "heart_rate_bpm"
+      ]
+    },
+    "window": {
+      "type": "object",
+      "properties": {
+        "days": {
+          "enum": [
+            7,
+            28,
+            42
+          ]
+        },
+        "run_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "distance_run_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timer_run_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "distance_m": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "timer_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "days",
+        "run_count",
+        "distance_run_count",
+        "timer_run_count",
+        "distance_m",
+        "timer_s"
+      ]
+    },
+    "comparison": {
+      "type": "object",
+      "properties": {
+        "sample_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "median_pace_s_per_km": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "median_hr_bpm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 255
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "sample_count",
+        "median_pace_s_per_km",
+        "median_hr_bpm"
+      ]
+    }
+  }
+}

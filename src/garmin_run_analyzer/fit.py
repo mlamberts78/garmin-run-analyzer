@@ -1,0 +1,201 @@
+from __future__ import annotations
+
+import io
+import json
+import stat
+import subprocess
+import sys
+import zipfile
+import zlib
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import PurePosixPath
+from time import monotonic
+from typing import Any
+
+from .config import AppError, Config
+from .normalize import Metrics, fit_metrics
+
+MAX_MESSAGES = 100_000
+MAX_LAPS = 2000
+MAX_MEMBERS = 8
+
+
+@dataclass(frozen=True)
+class FitRun:
+    start: float
+    summary: Metrics
+    laps: list[tuple[float, Metrics]]
+    records: list[tuple[float, Metrics]]
+    events: list[tuple[float, bool]]
+    interval_workout: bool
+
+
+def unpack(data: bytes, limit: int) -> bytes:
+    if not data.startswith(b"PK\x03\x04"):
+        if len(data) > limit or data[8:12] != b".FIT":
+            raise AppError("fit_invalid")
+        return data
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            infos = archive.infolist()
+            if len(infos) > MAX_MEMBERS or sum(info.file_size for info in infos) > limit:
+                raise AppError("fit_zip_limit")
+            candidates = []
+            for info in infos:
+                raw = info.filename
+                path = PurePosixPath(raw)
+                if (
+                    path.is_absolute()
+                    or ".." in path.parts
+                    or "\\" in raw
+                    or ":" in raw
+                    or stat.S_ISLNK(info.external_attr >> 16)
+                    or info.flag_bits & 1
+                ):
+                    raise AppError("fit_zip_unsafe")
+                if not info.is_dir() and path.suffix.lower() == ".fit":
+                    candidates.append(info)
+            if len(candidates) != 1:
+                raise AppError("fit_zip_member_count")
+            with archive.open(candidates[0]) as member:
+                result = member.read(limit + 1)
+            if len(result) > limit:
+                raise AppError("fit_zip_limit")
+            return result
+    except (OSError, EOFError, RuntimeError, NotImplementedError, zipfile.BadZipFile, zlib.error):
+        raise AppError("fit_zip_invalid") from None
+
+
+def parse(data: bytes, config: Config, wait: Callable[[float], None]) -> FitRun:
+    if len(data) > config.max_download:
+        raise AppError("fit_download_limit")
+    # Pipe input/output to an isolated process. It is killed on timeout or shutdown.
+    deadline = monotonic() + config.fit_timeout
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "garmin_run_analyzer.fit",
+            str(config.max_fit),
+            str(config.fit_timeout),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as child:
+        try:
+            pending: bytes | None = data
+            while True:
+                wait(0)
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise AppError("fit_timeout")
+                try:
+                    output, _ = child.communicate(pending, timeout=min(0.25, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    pending = None
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate()
+    if child.returncode != 0:
+        allowed = {
+            b"fit_invalid",
+            b"fit_zip_limit",
+            b"fit_zip_unsafe",
+            b"fit_zip_member_count",
+            b"fit_zip_invalid",
+            b"fit_unsupported_session",
+            b"fit_resource_limit",
+        }
+        raise AppError(output.decode("ascii") if output in allowed else "fit_worker_failed")
+    # The subprocess emits only normalized metrics and bounded collections.
+    return FitRun(**json.loads(output))
+
+
+def timestamp(value: object) -> float | None:
+    if not isinstance(value, datetime):
+        return None
+    return value.replace(tzinfo=UTC).timestamp()
+
+
+def decode(data: bytes) -> FitRun:
+    from garmin_fit_sdk import Decoder, Stream
+
+    stream = Stream.from_byte_array(bytearray(data))
+    decoder = Decoder(stream)
+    if not decoder.check_integrity():
+        raise AppError("fit_invalid")
+    stream.seek(0)
+    sessions: list[tuple[float, Metrics, bool]] = []
+    laps: list[tuple[float, Metrics]] = []
+    records: list[tuple[float, Metrics]] = []
+    events: list[tuple[float, bool]] = []
+    workout = False
+    count = 0
+
+    def listen(kind: int, message: dict[str, Any]) -> None:
+        nonlocal count, workout
+        count += 1
+        if count > MAX_MESSAGES or len(laps) >= MAX_LAPS:
+            raise AppError("fit_resource_limit")
+        if kind == 18 and (start := timestamp(message.get("start_time"))) is not None:
+            sessions.append(
+                (start, fit_metrics(message, summary=True), message.get("sport") == "running")
+            )
+        elif kind == 19 and (start := timestamp(message.get("start_time"))) is not None:
+            laps.append((start, fit_metrics(message, summary=True)))
+        elif kind == 20 and (when := timestamp(message.get("timestamp"))) is not None:
+            records.append((when, fit_metrics(message, summary=False)))
+        elif kind == 21:
+            when = timestamp(message.get("timestamp"))
+            event = message.get("event_type")
+            if when is not None and message.get("event") == "timer":
+                if event == "start":
+                    events.append((when, True))
+                elif event in {"stop", "stop_all", "stop_disable", "stop_disable_all"}:
+                    events.append((when, False))
+        elif kind in {26, 27}:
+            workout = True
+        message.clear()
+
+    _, errors = decoder.read(mesg_listener=listen, merge_heart_rates=False)
+    if errors:
+        if any(
+            isinstance(error, AppError) and error.code == "fit_resource_limit" for error in errors
+        ):
+            raise AppError("fit_resource_limit")
+        raise AppError("fit_invalid")
+    if len(sessions) != 1 or not sessions[0][2]:
+        raise AppError("fit_unsupported_session")
+    start, summary, _ = sessions[0]
+    if not all(key in summary for key in ("elapsed_s", "timer_s")):
+        raise AppError("fit_invalid")
+    return FitRun(start, summary, laps, records, events, workout)
+
+
+if __name__ == "__main__":
+    from dataclasses import asdict
+
+    limit, timeout = map(int, sys.argv[1:])
+    if sys.platform.startswith("linux"):
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2, 512 * 1024**2))
+        resource.setrlimit(resource.RLIMIT_CPU, (timeout, timeout + 1))
+    try:
+        raw = sys.stdin.buffer.read(64 * 1024**2 + 1)
+        if len(raw) > 64 * 1024**2:
+            raise AppError("fit_resource_limit")
+        print(
+            json.dumps(asdict(decode(unpack(raw, limit))), separators=(",", ":"), allow_nan=False)
+        )
+    except AppError as exc:
+        sys.stdout.write(exc.code)
+        raise SystemExit(1) from None
+    except MemoryError:
+        sys.stdout.write("fit_resource_limit")
+        raise SystemExit(1) from None

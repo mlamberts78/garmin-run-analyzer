@@ -1,0 +1,63 @@
+name: garmin-run-analyzer
+services:
+  analyzer:
+    build: .
+    image: garmin-run-analyzer:1.0.0
+    command: [watch]
+    user: "${APP_UID:-10001}:${APP_GID:-10001}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    init: true
+    pids_limit: 64
+    mem_limit: 768m
+    restart: unless-stopped
+    stop_grace_period: 90s
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    environment:
+      TZ: "${TZ:-Europe/Amsterdam}"
+      POLL_SECONDS: "${POLL_SECONDS:-900}"
+      HISTORY_DAYS: "${HISTORY_DAYS:-42}"
+      OVERLAP_DAYS: "${OVERLAP_DAYS:-7}"
+      MAX_LOOKBACK_DAYS: "${MAX_LOOKBACK_DAYS:-90}"
+      RETENTION_DAYS: "${RETENTION_DAYS:-180}"
+      DELIVERY_MODE: "${DELIVERY_MODE:-local}"
+      REQUEST_TIMEOUT_SECONDS: "${REQUEST_TIMEOUT_SECONDS:-15}"
+      REQUEST_INTERVAL_MS: "${REQUEST_INTERVAL_MS:-1000}"
+      MAX_DOWNLOAD_BYTES: "${MAX_DOWNLOAD_BYTES:-16777216}"
+      MAX_FIT_BYTES: "${MAX_FIT_BYTES:-25165824}"
+      FIT_TIMEOUT_SECONDS: "${FIT_TIMEOUT_SECONDS:-25}"
+      IMPORT_GRACE_SECONDS: "${IMPORT_GRACE_SECONDS:-21600}"
+      BATCH_SIZE: "${BATCH_SIZE:-8}"
+      BIN_SECONDS: "${BIN_SECONDS:-60}"
+      MAX_EMAIL_BYTES: "${MAX_EMAIL_BYTES:-102400}"
+      SMTP_HOST: "${SMTP_HOST:-smtp.gmail.com}"
+      SMTP_PORT: "${SMTP_PORT:-465}"
+      SMTP_TLS_MODE: "${SMTP_TLS_MODE:-implicit}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_FROM: "${SMTP_FROM:-}"
+      SMTP_TO: "${SMTP_TO:-}"
+    volumes:
+      - type: bind
+        source: "${GRA_RUNTIME_DIR:?Set GRA_RUNTIME_DIR to the absolute runtime directory}/data"
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${GRA_RUNTIME_DIR:?Set GRA_RUNTIME_DIR to the absolute runtime directory}/secrets"
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: [CMD, garmin-run-analyzer, health]
+      interval: 60s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

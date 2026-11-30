@@ -1,0 +1,166 @@
+from __future__ import annotations
+
+import json
+import smtplib
+import ssl
+from datetime import timedelta
+
+import pytest
+from conftest import START, synthetic_fit
+
+from garmin_run_analyzer import cli
+from garmin_run_analyzer.config import AppError, Config
+from garmin_run_analyzer.garmin import Run
+from garmin_run_analyzer.mail import SMTPTransport
+from garmin_run_analyzer.util import process_lock
+
+
+@pytest.mark.parametrize("mode,port", [("implicit", 465), ("starttls", 587)])
+def test_smtp_tls_envelope_and_ambiguous_delivery(tmp_path, monkeypatch, mode, port):
+    password = tmp_path / "smtp_app_password"
+    password.write_text("test-password", encoding="utf-8")
+    password.chmod(0o600)
+    cfg = Config(
+        secrets=tmp_path,
+        mode="smtp",
+        smtp_tls=mode,
+        smtp_port=port,
+        smtp_user="self@example.invalid",
+        smtp_from="self@example.invalid",
+        smtp_to="recipient@example.invalid",
+    )
+    events = []
+
+    def verify(context):
+        assert context.check_hostname
+        assert context.verify_mode == ssl.CERT_REQUIRED
+
+    class Connection:
+        def __init__(self, host, port, *, timeout, context=None):
+            assert host == "smtp.gmail.com" and port == cfg.smtp_port and timeout == cfg.timeout
+            if context:
+                verify(context)
+            events.append("connect_tls" if context else "connect")
+
+        def ehlo(self):
+            events.append("ehlo")
+
+        def starttls(self, *, context):
+            verify(context)
+            events.append("starttls")
+
+        def login(self, user, value):
+            assert user == cfg.smtp_user and value == "test-password"
+            events.append("login")
+
+        def send_message(self, message, *, from_addr, to_addrs):
+            assert message.get_content_type() == "text/plain"
+            assert message.get_content_charset() == "utf-8"
+            assert from_addr == cfg.smtp_from and to_addrs == [cfg.smtp_to]
+            assert message["Subject"] == "GARMIN-RUN 12"
+            assert message["Message-ID"] == "<same@example.invalid>"
+            assert message.get_content() == '{"activity_id":12}'
+            events.append("send")
+            raise smtplib.SMTPServerDisconnected("private synthetic details")
+
+        def close(self):
+            events.append("close")
+
+    monkeypatch.setattr(smtplib, "SMTP", Connection)
+    monkeypatch.setattr(smtplib, "SMTP_SSL", Connection)
+    with pytest.raises(AppError, match="^smtp_delivery_uncertain$"):
+        SMTPTransport(cfg).send("GARMIN-RUN 12", '{"activity_id":12}', "<same@example.invalid>")
+    assert events == (
+        ["connect_tls"] if mode == "implicit" else ["connect", "ehlo", "starttls", "ehlo"]
+    ) + ["login", "send", "close"]
+
+
+def test_cli_doctor_status_and_preview(synthetic_key, monkeypatch, capsys):
+    path = synthetic_key.parent
+    monkeypatch.setenv("GRA_DATA_DIR", str(path))
+    monkeypatch.setenv("GRA_SECRETS_DIR", str(path))
+    monkeypatch.setattr(cli, "utcnow", lambda: START + timedelta(hours=1))
+    seen = []
+
+    class Garmin:
+        def __init__(self, *_):
+            self.session = self
+
+        def check(self, day):
+            seen.append(day)
+
+        def list_runs(self, start, end):
+            return [Run(42, "running", START, {})]
+
+        def details(self, activity_id):
+            return {}
+
+        def download(self, activity_id):
+            return synthetic_fit()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "Garmin", Garmin)
+    assert cli.main(["doctor"]) == 0
+    assert json.loads(capsys.readouterr().out)["garmin"] == "offline" and not seen
+    assert cli.main(["doctor", "--online"]) == 0
+    assert json.loads(capsys.readouterr().out)["garmin"] == "ok" and len(seen) == 1
+    assert cli.main(["preview", "--latest"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["activity_id"] == 42 and not captured.err
+    assert not (path / "analyzer.sqlite3").exists()
+    assert cli.main(["status"]) == 0
+    assert json.loads(capsys.readouterr().out)["initialized"] is False
+
+
+def test_test_mail_subject_and_local_mode_guard(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GRA_DATA_DIR", str(tmp_path))
+    assert cli.main(["test-mail"]) == 1
+    assert "missing_smtp_settings" in capsys.readouterr().err
+    sent = []
+
+    monkeypatch.setattr(Config, "check_smtp", lambda self, *, require_mode: "test-password")
+
+    def send(self, subject, body, message_id, password):
+        assert self.config.mode == "local" and password == "test-password"
+        sent.append((subject, json.loads(body)))
+
+    monkeypatch.setattr(SMTPTransport, "_send", send)
+    assert cli.main(["test-mail"]) == 0
+    assert sent == [("GARMIN-RUN-TEST", {"test": True})]
+
+
+def test_real_transport_requires_smtp_mode():
+    with pytest.raises(AppError, match="smtp_mode_required"):
+        SMTPTransport(Config()).send("GARMIN-RUN 1", "{}", "<id@example.invalid>")
+
+
+def test_health_distinguishes_worker_failure_upstream_and_stale(tmp_path):
+    cfg = Config(data=tmp_path)
+    value = {
+        "initialized": True,
+        "last_successful_poll": START.isoformat(),
+        "last_listing_error": None,
+    }
+    path = tmp_path / "heartbeat.json"
+    assert cli.health(cfg, value) == "worker_stalled_or_stopped"
+    with process_lock(tmp_path / ".watch.lock"):
+        cli.heartbeat(path, "working")
+        assert cli.health(cfg, value) == "stale_listing"
+        assert (
+            cli.health(cfg, {**value, "last_listing_error": "garmin_http_403"})
+            == "upstream_degraded"
+        )
+        assert (
+            cli.health(cfg, {**value, "last_successful_poll": cli.utcnow().isoformat()})
+            == "healthy"
+        )
+        cli.heartbeat(path, "cycle_error")
+        assert cli.health(cfg, value) == "worker_cycle_failed"
+        path.write_text(json.dumps({"at": START.timestamp(), "phase": "working", "pid": 1}))
+        assert (
+            cli.health(cfg, {**value, "last_successful_poll": cli.utcnow().isoformat()})
+            == "worker_stalled_or_stopped"
+        )
+    assert cli.health(cfg, value) == "worker_stalled_or_stopped"

@@ -1,0 +1,256 @@
+{
+  "schema_version": 1,
+  "attribution": "Data provided by Garmin. Derived values calculated locally.",
+  "activity_id": 123456789,
+  "activity_type": "road_running",
+  "start_time": "2026-10-25T02:15:00+01:00",
+  "start_source": "garmin_rest",
+  "partial": false,
+  "metrics": {
+    "distance_m": {
+      "value": 360.0,
+      "source": "garmin_rest"
+    },
+    "moving_s": {
+      "value": 119.0,
+      "source": "garmin_rest"
+    },
+    "timer_s": {
+      "value": 120.0,
+      "source": "garmin_fit"
+    },
+    "elapsed_s": {
+      "value": 120.0,
+      "source": "garmin_fit"
+    },
+    "speed_mps": {
+      "value": 3.0,
+      "source": "garmin_fit"
+    },
+    "elevation_gain_m": {
+      "value": 2.0,
+      "source": "garmin_fit"
+    },
+    "elevation_loss_m": {
+      "value": 2.0,
+      "source": "garmin_fit"
+    },
+    "heart_rate_bpm": {
+      "value": 145.0,
+      "source": "garmin_rest"
+    },
+    "max_heart_rate_bpm": {
+      "value": null,
+      "source": null
+    },
+    "power_w": {
+      "value": 220.0,
+      "source": "garmin_rest"
+    },
+    "max_power_w": {
+      "value": null,
+      "source": null
+    },
+    "cadence_spm": {
+      "value": 172.0,
+      "source": "garmin_rest"
+    },
+    "max_cadence_spm": {
+      "value": null,
+      "source": null
+    },
+    "step_length_m": {
+      "value": 1.06,
+      "source": "garmin_fit"
+    },
+    "ground_contact_ms": {
+      "value": 250.0,
+      "source": "garmin_rest"
+    },
+    "vertical_oscillation_mm": {
+      "value": 82.5,
+      "source": "garmin_rest"
+    },
+    "vertical_ratio_pct": {
+      "value": null,
+      "source": null
+    },
+    "aerobic_training_effect": {
+      "value": null,
+      "source": null
+    },
+    "anaerobic_training_effect": {
+      "value": null,
+      "source": null
+    }
+  },
+  "average_pace_s_per_km": {
+    "value": 333.33,
+    "source": "local"
+  },
+  "weather": null,
+  "device_model": null,
+  "laps": [
+    {
+      "index": 1,
+      "offset_s": 0.0,
+      "metrics": {
+        "distance_m": 360.0,
+        "timer_s": 120.0,
+        "elapsed_s": 120.0,
+        "speed_mps": 3.0,
+        "elevation_gain_m": 2.0,
+        "elevation_loss_m": 2.0,
+        "step_length_m": 1.06,
+        "cadence_spm": 171.0
+      },
+      "source": "garmin_fit"
+    }
+  ],
+  "time_series": {
+    "bin_s": 60,
+    "source": "local",
+    "input": "garmin_fit",
+    "coverage": {
+      "speed_mps": {
+        "samples": 61,
+        "covered_s": 120.0,
+        "timer_fraction": 1
+      },
+      "heart_rate_bpm": {
+        "samples": 61,
+        "covered_s": 120.0,
+        "timer_fraction": 1
+      },
+      "power_w": {
+        "samples": 61,
+        "covered_s": 120.0,
+        "timer_fraction": 1
+      },
+      "step_length_m": {
+        "samples": 61,
+        "covered_s": 120.0,
+        "timer_fraction": 1
+      },
+      "ground_contact_ms": {
+        "samples": 61,
+        "covered_s": 120.0,
+        "timer_fraction": 1
+      },
+      "vertical_oscillation_mm": {
+        "samples": 61,
+        "covered_s": 120.0,
+        "timer_fraction": 1
+      },
+      "vertical_ratio_pct": {
+        "samples": 0,
+        "covered_s": 0,
+        "timer_fraction": 0.0
+      },
+      "cadence_spm": {
+        "samples": 61,
+        "covered_s": 120.0,
+        "timer_fraction": 1
+      }
+    },
+    "bins": [
+      {
+        "offset_s": 0,
+        "values": {
+          "speed_mps": 3.0,
+          "heart_rate_bpm": 140.0,
+          "power_w": 220.0,
+          "step_length_m": 1.06,
+          "ground_contact_ms": 250.0,
+          "vertical_oscillation_mm": 82.5,
+          "cadence_spm": 171.0
+        },
+        "covered_s": {
+          "speed_mps": 60.0,
+          "heart_rate_bpm": 60.0,
+          "power_w": 60.0,
+          "step_length_m": 60.0,
+          "ground_contact_ms": 60.0,
+          "vertical_oscillation_mm": 60.0,
+          "cadence_spm": 60.0
+        }
+      },
+      {
+        "offset_s": 60,
+        "values": {
+          "speed_mps": 3.0,
+          "heart_rate_bpm": 150.0,
+          "power_w": 220.0,
+          "step_length_m": 1.06,
+          "ground_contact_ms": 250.0,
+          "vertical_oscillation_mm": 82.5,
+          "cadence_spm": 171.0
+        },
+        "covered_s": {
+          "speed_mps": 60.0,
+          "heart_rate_bpm": 60.0,
+          "power_w": 60.0,
+          "step_length_m": 60.0,
+          "ground_contact_ms": 60.0,
+          "vertical_oscillation_mm": 60.0,
+          "cadence_spm": 60.0
+        }
+      }
+    ]
+  },
+  "trend": {
+    "source": "local",
+    "first_half": {
+      "pace_s_per_km": 333.33,
+      "heart_rate_bpm": 140.0
+    },
+    "second_half": {
+      "pace_s_per_km": 333.33,
+      "heart_rate_bpm": 150.0
+    },
+    "speed_hr_decoupling_pct": null,
+    "power_hr_decoupling_pct": null
+  },
+  "history": {
+    "source": "local",
+    "windows": [
+      {
+        "days": 7,
+        "run_count": 1,
+        "distance_run_count": 1,
+        "timer_run_count": 1,
+        "distance_m": 360.0,
+        "timer_s": 126.0
+      },
+      {
+        "days": 28,
+        "run_count": 1,
+        "distance_run_count": 1,
+        "timer_run_count": 1,
+        "distance_m": 360.0,
+        "timer_s": 126.0
+      },
+      {
+        "days": 42,
+        "run_count": 1,
+        "distance_run_count": 1,
+        "timer_run_count": 1,
+        "distance_m": 360.0,
+        "timer_s": 126.0
+      }
+    ],
+    "comparison": {
+      "sample_count": 1,
+      "median_pace_s_per_km": 350.02,
+      "median_hr_bpm": 145.0
+    }
+  },
+  "warnings": [
+    "decoupling_ineligible"
+  ],
+  "truncation": {
+    "time_series_bins_omitted": 0,
+    "laps_omitted": 0,
+    "comparison_omitted": false
+  }
+}

@@ -1,0 +1,302 @@
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import signal
+import sqlite3
+import sys
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
+from time import monotonic
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from .config import AppError, Config
+from .fit import parse as parse_fit
+from .garmin import Garmin
+from .mail import LocalTransport, SMTPTransport
+from .payload import build
+from .store import open_store
+from .util import compact, parse_time, process_lock, utcnow
+from .worker import Worker, heartbeat
+
+LOG = logging.getLogger(__name__)
+
+
+class Stopped(Exception):
+    pass
+
+
+class Stop:
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.progress: Path | None = None
+        self.last = 0.0
+
+    def request(self, *_: object) -> None:
+        self.event.set()
+
+    def wait(self, seconds: float) -> None:
+        if self.progress is not None and monotonic() - self.last >= 5:
+            heartbeat(self.progress, "working")
+            self.last = monotonic()
+        if self.event.wait(seconds):
+            raise Stopped()
+
+
+def arguments(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="garmin-run-analyzer")
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("doctor").add_argument("--online", action="store_true")
+    commands.add_parser("preview").add_argument("--latest", action="store_true", required=True)
+    commands.add_parser("bootstrap").add_argument("--days", type=int)
+    commands.add_parser("enqueue").add_argument("--latest", action="store_true", required=True)
+    commands.add_parser("retry-failed").add_argument("activity_id", type=int)
+    for name in ("once", "watch", "status", "test-mail", "health"):
+        commands.add_parser(name)
+    return parser.parse_args(argv)
+
+
+def check_directory(path: Path) -> None:
+    if not path.is_dir() or not os.access(path, os.R_OK | os.W_OK | os.X_OK):
+        raise AppError("data_directory_unwritable")
+    if os.name == "posix" and path.stat().st_mode & 0o077:
+        raise AppError("data_directory_not_private")
+
+
+@contextmanager
+def garmin_client(cfg: Config, stop: Stop) -> Iterator[Garmin]:
+    client = Garmin(cfg, stop.wait)
+    try:
+        yield client
+    finally:
+        client.session.close()
+
+
+def read_status(cfg: Config) -> dict[str, Any]:
+    if not (cfg.data / "analyzer.sqlite3").exists():
+        return {
+            "initialized": False,
+            "last_successful_poll": None,
+            "last_listing_error": None,
+            "lookback_gap": None,
+            "counts": dict.fromkeys(
+                ("seen", "awaiting_import", "awaiting_export", "stored", "pruned"), 0
+            ),
+            "delivery": {
+                "pending": 0,
+                "failed": 0,
+                "sent": 0,
+                "oldest_pending_seconds": None,
+                "recent_failed": [],
+            },
+            "recent_errors": [],
+        }
+    with open_store(cfg.data) as store:
+        return store.status(utcnow().timestamp())
+
+
+def health(cfg: Config, status: dict[str, Any]) -> str:
+    try:
+        worker = json.loads((cfg.data / "heartbeat.json").read_text(encoding="utf-8"))
+        age = utcnow().timestamp() - worker["at"]
+        if worker["phase"] not in {"working", "sleeping", "cycle_error"} or not 0 <= age <= (
+            cfg.poll + 60
+            if worker["phase"] in {"sleeping", "cycle_error"}
+            else max(60, cfg.timeout * 6 + 30, cfg.fit_timeout + 30)
+        ):
+            return "worker_stalled_or_stopped"
+        if not isinstance(worker["pid"], int) or worker["pid"] < 1:
+            return "worker_stalled_or_stopped"
+        if sys.platform.startswith("linux") and not Path(f"/proc/{worker['pid']}").exists():
+            return "worker_stalled_or_stopped"
+        # A stale working-phase heartbeat cannot be made healthy by a recent successful listing.
+        lease = cfg.data / ".watch.lock"
+        if not lease.is_file():
+            return "worker_stalled_or_stopped"
+        with process_lock(lease):
+            return "worker_stalled_or_stopped"
+    except AppError as exc:
+        if exc.code != "worker_lock_busy":
+            return "worker_stalled_or_stopped"
+    except (OSError, ValueError, KeyError, TypeError):
+        return "worker_stalled_or_stopped"
+    if worker["phase"] == "cycle_error":
+        return "worker_cycle_failed"
+    if not status["initialized"] or not status["last_successful_poll"]:
+        return "bootstrap_required"
+    if status["last_listing_error"]:
+        return "upstream_degraded"
+    if utcnow() - parse_time(status["last_successful_poll"]) > timedelta(seconds=2 * cfg.poll + 60):
+        return "stale_listing"
+    return "healthy"
+
+
+def doctor(cfg: Config, stop: Stop, online: bool) -> None:
+    check_directory(cfg.data)
+    exports = cfg.data / "exports"
+    if exports.exists():
+        check_directory(exports)
+    cfg.secret("garmin_api_key")
+    if cfg.mode == "smtp":
+        cfg.check_smtp()
+    status = read_status(cfg)
+    if (cfg.data / "analyzer.sqlite3").exists():
+        with open_store(cfg.data) as store:
+            if store.db.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
+                raise AppError("database_integrity_error")
+    if online:
+        with process_lock(cfg.data / ".worker.lock"), garmin_client(cfg, stop) as source:
+            source.check(utcnow().astimezone(ZoneInfo(cfg.timezone)).date())
+    print(
+        compact(
+            {
+                "configuration": "ok",
+                "database": "initialized" if status["initialized"] else "uninitialized",
+                "garmin": "ok" if online else "offline",
+                "worker": health(cfg, status),
+            }
+        )
+    )
+
+
+def preview(cfg: Config, stop: Stop) -> None:
+    check_directory(cfg.data)
+    now = utcnow()
+    with process_lock(cfg.data / ".worker.lock"), garmin_client(cfg, stop) as source:
+        runs = source.list_runs(now - timedelta(days=cfg.lookback), now)
+        if not runs:
+            raise AppError("no_qualifying_run")
+        run = runs[-1]
+        information = source.details(run.id)
+        fit = parse_fit(source.download(run.id), cfg, stop.wait)
+        if abs(fit.start - run.start.timestamp()) > 120:
+            raise AppError("fit_activity_mismatch")
+        print(compact(build(run, information, fit, cfg, warnings=[], history=[])))
+
+
+def watch(cfg: Config, stop: Stop) -> None:
+    if not read_status(cfg)["initialized"]:
+        raise AppError("bootstrap_required")
+    path = cfg.data / "heartbeat.json"
+    transport = SMTPTransport(cfg) if cfg.mode == "smtp" else LocalTransport()
+    with process_lock(cfg.data / ".watch.lock"), garmin_client(cfg, stop) as source:
+        try:
+            while True:
+                stop.progress, stop.last = path, 0
+                stop.wait(0)
+                sleep_phase = "sleeping"
+                try:
+                    with (
+                        process_lock(cfg.data / ".worker.lock"),
+                        open_store(cfg.data, write=True) as store,
+                    ):
+                        Worker(cfg, store, source, transport, stop.wait).once()
+                except AppError as exc:
+                    LOG.warning("cycle %s", exc.code)
+                    sleep_phase = "cycle_error"
+                except sqlite3.Error:
+                    LOG.error("cycle database_error")
+                    sleep_phase = "cycle_error"
+                except OSError:
+                    LOG.error("cycle filesystem_error")
+                    sleep_phase = "cycle_error"
+                heartbeat(path, sleep_phase)
+                stop.progress = None
+                stop.wait(cfg.poll)
+        finally:
+            heartbeat(path, "stopped")
+
+
+def write_command(cfg: Config, args: argparse.Namespace, stop: Stop, command: str) -> int:
+    check_directory(cfg.data)
+    if command != "bootstrap" and not read_status(cfg)["initialized"]:
+        raise AppError("bootstrap_required")
+    with process_lock(cfg.data / ".worker.lock"), open_store(cfg.data, write=True) as store:
+        if command == "enqueue":
+            cfg.check_smtp()
+            activity_id, added = store.queue_latest(utcnow().timestamp())
+            print(compact({"activity_id": activity_id, "queued": added}))
+        elif command == "retry-failed":
+            cfg.check_smtp()
+            with store.db:
+                result = store.db.execute(
+                    "UPDATE outbox SET state='pending',attempts=0,next_attempt=0,error=NULL "
+                    "WHERE state='failed' AND activity_id=?",
+                    (args.activity_id,),
+                )
+            if not result.rowcount:
+                raise AppError("no_failed_delivery")
+            print(compact({"activity_id": args.activity_id, "queued": True}))
+        else:
+            transport = SMTPTransport(cfg) if cfg.mode == "smtp" else LocalTransport()
+            with garmin_client(cfg, stop) as source:
+                worker = Worker(cfg, store, source, transport, stop.wait)
+                if command == "bootstrap":
+                    days = cfg.history if args.days is None else args.days
+                    if not 1 <= days <= 365:
+                        raise AppError("invalid_bootstrap_days")
+                    print(compact({"added": worker.bootstrap(days)}))
+                else:
+                    return 0 if worker.once() else 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = arguments(argv)
+    logging.basicConfig(
+        level=logging.WARNING, format="%(levelname)s %(message)s", stream=sys.stderr
+    )
+    if os.name == "posix":
+        os.umask(0o077)
+    stop = Stop()
+    signals = (
+        (signal.SIGINT, signal.SIGTERM)
+        if threading.current_thread() is threading.main_thread()
+        else ()
+    )
+    handlers = {sig: signal.signal(sig, stop.request) for sig in signals}
+    command = args.command or "watch"
+    try:
+        cfg = Config.load()
+        if command == "status":
+            value = read_status(cfg)
+            print(compact({**value, "worker": health(cfg, value)}))
+        elif command == "health":
+            condition = health(cfg, read_status(cfg))
+            print(condition)
+            return 0 if condition == "healthy" else 1
+        elif command == "doctor":
+            doctor(cfg, stop, args.online)
+        elif command == "preview":
+            preview(cfg, stop)
+        elif command == "test-mail":
+            check_directory(cfg.data)
+            with process_lock(cfg.data / ".worker.lock"):
+                SMTPTransport(cfg).send_test()
+            print('{"test_mail_accepted":true}')
+        elif command == "watch":
+            check_directory(cfg.data)
+            watch(cfg, stop)
+        else:
+            return write_command(cfg, args, stop, command)
+    except Stopped:
+        return 0 if command == "watch" else 130
+    except AppError as exc:
+        print(exc.code, file=sys.stderr)
+        return 3 if exc.code in {"no_qualifying_run", "no_stored_run", "no_failed_delivery"} else 1
+    except sqlite3.Error:
+        print("database_error", file=sys.stderr)
+        return 1
+    except OSError:
+        print("filesystem_error", file=sys.stderr)
+        return 1
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    return 0
