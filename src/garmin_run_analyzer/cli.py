@@ -11,6 +11,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
+from itertools import chain
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -22,10 +23,20 @@ from .garmin import Garmin
 from .mail import LocalTransport, SMTPTransport
 from .payload import build
 from .store import open_store
-from .util import compact, operational_error_code, parse_time, process_lock, utcnow
+from .util import (
+    ENRICHMENT_CLAIM,
+    ENRICHMENT_REQUEST,
+    coaching_request_files,
+    compact,
+    operational_error_code,
+    parse_time,
+    process_lock,
+    utcnow,
+)
 from .worker import Worker, heartbeat
 
 LOG = logging.getLogger(__name__)
+REQUEST_CHECK_SECONDS = 2
 
 
 class Stopped(Exception):
@@ -83,15 +94,30 @@ def garmin_client(cfg: Config, stop: Stop) -> Iterator[Garmin]:
 
 
 def read_status(cfg: Config) -> dict[str, Any]:
+    requests = {
+        "details": any(
+            (cfg.data / name).is_file() for name in (ENRICHMENT_REQUEST, ENRICHMENT_CLAIM)
+        ),
+        "coaching": sum(1 for _ in coaching_request_files(cfg.data)),
+    }
     if not (cfg.data / "analyzer.sqlite3").exists():
         return {
             "initialized": False,
             "delivery_mode": None,
+            "requests": requests,
             "last_successful_poll": None,
             "last_listing_error": None,
             "lookback_gap": None,
             "counts": dict.fromkeys(
-                ("seen", "awaiting_import", "awaiting_export", "stored", "pruned"), 0
+                (
+                    "seen",
+                    "awaiting_import",
+                    "awaiting_export",
+                    "stored",
+                    "pruned",
+                    "awaiting_details",
+                ),
+                0,
             ),
             "delivery": {
                 "pending": 0,
@@ -103,7 +129,7 @@ def read_status(cfg: Config) -> dict[str, Any]:
             "recent_errors": [],
         }
     with open_store(cfg.data) as store:
-        return store.status(utcnow().timestamp())
+        return {**store.status(utcnow().timestamp()), "requests": requests}
 
 
 def health(cfg: Config, status: dict[str, Any], *, same_pid_namespace: bool = True) -> str:
@@ -193,14 +219,35 @@ def preview(cfg: Config, stop: Stop) -> None:
         print(compact(build(run, information, fit, cfg, warnings=[], history=history)))
 
 
+def dashboard_requests(data: Path) -> set[tuple[Path, int]]:
+    requests = set()
+    for path in chain(
+        (data / ENRICHMENT_REQUEST,), (path for _, path in coaching_request_files(data))
+    ):
+        try:
+            requests.add((path, path.stat().st_mtime_ns))
+        except FileNotFoundError:
+            continue
+    return requests
+
+
 def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None:
     if not bootstrap_if_needed and not read_status(cfg)["initialized"]:
         raise AppError("bootstrap_required")
     path = cfg.data / "heartbeat.json"
     transport = SMTPTransport(cfg) if cfg.mode == "smtp" else LocalTransport()
+    next_poll = monotonic()
+    seen_requests: set[tuple[Path, int]] = set()
     with process_lock(cfg.data / ".watch.lock"), garmin_client(cfg, stop) as source:
         try:
             while True:
+                requests = dashboard_requests(cfg.data)
+                until_poll = next_poll - monotonic()
+                scheduled = until_poll <= 0
+                if not scheduled and not requests.difference(seen_requests):
+                    stop.wait(min(REQUEST_CHECK_SECONDS, until_poll))
+                    continue
+                seen_requests = requests
                 stop.progress, stop.last = path, 0
                 stop.wait(0)
                 sleep_phase = "sleeping"
@@ -210,7 +257,10 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                         open_store(cfg.data, write=True) as store,
                     ):
                         worker = Worker(cfg, store, source, transport, stop.wait)
-                        if bootstrap_if_needed and store.meta("initialized") is None:
+                        if not scheduled:
+                            if store.meta("initialized") is not None:
+                                worker.process_dashboard_requests()
+                        elif bootstrap_if_needed and store.meta("initialized") is None:
                             try:
                                 added = worker.bootstrap(cfg.history)
                             except AppError as exc:
@@ -230,7 +280,8 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                     sleep_phase = "cycle_error"
                 heartbeat(path, sleep_phase)
                 stop.progress = None
-                stop.wait(cfg.poll)
+                if scheduled:
+                    next_poll = monotonic() + cfg.poll
         finally:
             heartbeat(path, "stopped")
 

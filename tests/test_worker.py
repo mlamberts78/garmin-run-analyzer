@@ -174,6 +174,67 @@ def test_compose_watch_bootstraps_only_empty_state_without_queueing(tmp_path, mo
     assert mail.calls == [] and source.downloads == []
 
 
+def test_watch_processes_dashboard_requests_during_poll_sleep(tmp_path, monkeypatch):
+    cfg = Config(data=tmp_path, mode="smtp", poll=900, batch=2)
+    clock, source, mail = Clock(START), Source(), Mail()
+    source.runs = [Run(i, "running", START - timedelta(days=4 - i), {}) for i in (1, 2, 3)]
+    with open_store(tmp_path, write=True) as store:
+        Worker(cfg, store, source, mail, lambda _: None, clock).bootstrap(42)
+    clock.now += timedelta(minutes=1)
+
+    @contextmanager
+    def client(*_):
+        yield source
+
+    waits = []
+
+    def wait(_, seconds):
+        if seconds <= 0:
+            return
+        waits.append(seconds)
+        clock.now += timedelta(seconds=seconds)
+        if len(waits) == 1:
+            (tmp_path / ENRICHMENT_REQUEST).touch()
+            for activity_id in (2, 3):
+                (tmp_path / f"{COACHING_REQUEST_PREFIX}{activity_id}").touch()
+        else:
+            raise cli.Stopped()
+
+    monkeypatch.setattr(cli, "garmin_client", client)
+    monkeypatch.setattr(cli, "SMTPTransport", lambda _: mail)
+    monkeypatch.setattr(cli, "Worker", lambda *args: Worker(*args, clock=clock))
+    monkeypatch.setattr(cli, "monotonic", lambda: (clock.now - START).total_seconds())
+    monkeypatch.setattr(cli.Stop, "wait", wait)
+    with pytest.raises(cli.Stopped):
+        cli.watch(cfg, cli.Stop())
+
+    assert waits == [cli.REQUEST_CHECK_SECONDS, cli.REQUEST_CHECK_SECONDS]
+    assert len(source.requested) == 2  # Bootstrap and one scheduled listing.
+    assert source.downloads == [3, 2]
+    assert [entry[0] for entry in mail.calls] == ["GARMIN-RUN 2", "GARMIN-RUN 3"]
+    status = cli.read_status(cfg)
+    assert status["requests"] == {"details": False, "coaching": 0}
+    assert status["counts"]["awaiting_details"] == 1
+    assert status["delivery"]["sent"] == 2
+
+
+def test_dashboard_coaching_sends_stored_report_during_garmin_outage(tmp_path):
+    cfg = Config(data=tmp_path, mode="smtp")
+    clock, source, mail = Clock(START), Source(), Mail()
+    source.runs = [Run(1, "running", START - timedelta(days=1), {})]
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, source, mail, lambda _: None, clock)
+        worker.bootstrap(42)
+        with store.db:
+            store.set_meta("listing_error", "garmin_http_403")
+        request = tmp_path / f"{COACHING_REQUEST_PREFIX}1"
+        request.touch()
+        worker.process_dashboard_requests()
+        assert [call[0] for call in mail.calls] == ["GARMIN-RUN 1"]
+        assert len(source.requested) == 1 and source.downloads == []
+        assert not request.exists() and store.run_export(1)["state"] == "sent"
+
+
 @pytest.mark.parametrize("failure", ["missing", "corrupt"])
 def test_partial_fit_grace_and_immutable_details(tmp_path, failure):
     cfg = Config(data=tmp_path, grace=120)
@@ -209,7 +270,7 @@ def test_enrichment_updates_existing_exports_without_mailing(tmp_path):
         assert worker.bootstrap(42) == 2
         with store.db:
             store.queue(1, START.timestamp())
-            store.db.execute("UPDATE outbox SET state='sent' WHERE activity_id=1")
+            store.db.execute("UPDATE outbox SET state='failed' WHERE activity_id=1")
         original = store.run_payload(2)
         clock.now += timedelta(minutes=1)
         assert store.enrichable_count() == 1
@@ -228,6 +289,12 @@ def test_enrichment_updates_existing_exports_without_mailing(tmp_path):
         assert source.downloads == [2] and not mail.calls
         assert "bootstrap_summary" in json.loads(store.run_payload(1))["warnings"]
         assert not store.enrichable_count()
+        with store.db:
+            store.db.execute("UPDATE outbox SET state='sent' WHERE activity_id=1")
+        (tmp_path / ENRICHMENT_REQUEST).touch()
+        worker.process_dashboard_requests()
+        assert source.downloads == [2, 1] and not mail.calls
+        assert not json.loads(store.run_payload(1))["partial"]
 
 
 def test_failed_enrichment_keeps_summary_during_retry_grace(tmp_path):

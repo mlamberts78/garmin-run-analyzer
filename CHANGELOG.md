@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Process dashboard requests between Garmin polls and show outstanding details, mail errors, and retry times.
 - Let the worker queue historical details from a durable dashboard request and expose safe dashboard error codes.
 - Added per-run coaching email requests, delivery status, and Garmin-to-ChatGPT setup instructions.
 

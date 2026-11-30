@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+from datetime import timedelta
 from errno import EACCES
 from pathlib import Path
 from urllib.parse import urlencode
@@ -13,7 +14,12 @@ from garmin_run_analyzer.config import Config
 from garmin_run_analyzer.dashboard import Dashboard, Handler, revision
 from garmin_run_analyzer.garmin import Run
 from garmin_run_analyzer.store import open_store
-from garmin_run_analyzer.util import COACHING_REQUEST_PREFIX, ENRICHMENT_REQUEST, process_lock
+from garmin_run_analyzer.util import (
+    COACHING_REQUEST_PREFIX,
+    ENRICHMENT_REQUEST,
+    process_lock,
+    utcnow,
+)
 
 
 class Request:
@@ -142,6 +148,17 @@ def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypat
         assert (tmp_path / ENRICHMENT_REQUEST).is_file()
         with open_store(tmp_path) as store:
             assert store.enrichable_count() == 1
+        (tmp_path / ENRICHMENT_REQUEST).unlink()
+        with open_store(tmp_path, write=True) as store:
+            store.queue_enrichment(START.timestamp())
+            with store.db:
+                store.set_meta("listing_error", "garmin_http_429")
+                retry = utcnow() + timedelta(hours=1)
+                store.db.execute("UPDATE activities SET next_attempt=?", (retry.timestamp(),))
+        assert "Historical runs awaiting details: 1" in request(server, "/")[2]
+        page = request(server, f"/runs/{run.id}")[2]
+        assert "Historical details queued" in page and "Next attempt after" in page
+        assert "garmin_http_429" in page
 
 
 def test_dashboard_exposes_safe_error_code_for_failed_request(tmp_path, monkeypatch, caplog):
@@ -190,11 +207,19 @@ def test_dashboard_requests_coaching_only_for_a_stored_run_in_smtp_mode(tmp_path
             code, headers, _ = request(server, action, body=form)
         assert code == 303 and f"Location: {location}" in headers
         assert marker.is_file() and "Coaching requested" in request(server, location)[2]
+        assert read_status(server.config)["requests"]["coaching"] == 1
         with open_store(tmp_path, write=True) as store, store.db:
             assert store.run_export(run.id)["state"] is None
             store.queue(run.id, now)
+            retry = utcnow() + timedelta(hours=1)
+            store.db.execute(
+                "UPDATE outbox SET error='smtp_connection_timeout',next_attempt=?",
+                (retry.timestamp(),),
+            )
         marker.unlink()
-        assert "Email queued" in request(server, location)[2]
+        page = request(server, location)[2]
+        assert "Email queued" in page and "Next attempt after" in page
+        assert "smtp_connection_timeout" in page
         assert request(server, action, body=form)[0] == 303 and not marker.exists()
         with open_store(tmp_path, write=True) as store, store.db:
             store.db.execute("UPDATE outbox SET state='failed',error='smtp_status_534'")

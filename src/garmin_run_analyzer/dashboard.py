@@ -82,6 +82,12 @@ def clock_time(value: str | None, zone: ZoneInfo) -> str:
     return datetime.fromisoformat(value).astimezone(zone).strftime("%d %b %Y, %H:%M %Z")
 
 
+def retry_time(timestamp: float, zone: ZoneInfo) -> str:
+    if timestamp <= datetime.now(UTC).timestamp():
+        return ""
+    return clock_time(datetime.fromtimestamp(timestamp, UTC).isoformat(), zone)
+
+
 def table(headers: tuple[str, ...], rows: Sequence[tuple[str, ...]]) -> str:
     headings = "".join(f'<th scope="col">{text(label)}</th>' for label in headers)
     body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows)
@@ -111,7 +117,7 @@ def overview(config: Config, status: dict[str, Any], page: int, csrf: str, feedb
             summary_count = store.enrichable_count()
     condition = status["worker"] if status["initialized"] else "bootstrap_required"
     tone = "good" if condition == "healthy" else "caution"
-    counts, delivery = status["counts"], status["delivery"]
+    counts, delivery, requests = status["counts"], status["delivery"], status["requests"]
     cards = [
         (
             "Worker",
@@ -126,7 +132,7 @@ def overview(config: Config, status: dict[str, Any], page: int, csrf: str, feedb
         (
             "Email queue",
             delivery["pending"],
-            f"{delivery['sent']} sent · {delivery['failed']} failed",
+            f"{requests['coaching']} requested · {delivery['sent']} sent · {delivery['failed']} failed",
         ),
     ]
     summary = "".join(
@@ -188,13 +194,15 @@ def overview(config: Config, status: dict[str, Any], page: int, csrf: str, feedb
         else ""
     )
     action = ""
-    if any((config.data / name).is_file() for name in (ENRICHMENT_REQUEST, ENRICHMENT_CLAIM)):
-        action = '<p class="muted">Historical details requested. The worker will pick up the request on a poll.</p>'
+    if requests["details"]:
+        action = '<p class="muted" role="status">Historical details requested. Waiting for the worker to start.</p>'
     elif summary_count:
         action = f'''<form method="post" action="/enrich">
 <input type="hidden" name="csrf" value="{text(csrf)}">
 <button type="submit">Fetch run details ({summary_count})</button></form>
 <p class="muted">Retrieve available laps and recording samples for historical summaries. No email is queued.</p>'''
+    if counts["awaiting_details"]:
+        action += f'<p class="muted" role="status">Historical runs awaiting details: {counts["awaiting_details"]}. Open a run for its status.</p>'
     message = f'<p class="message" role="status">{text(feedback)}</p>' if feedback else ""
     delivery_note = {
         "local": "Local mode keeps the reports in this dashboard. Download a run’s JSON and use the saved coaching prompt in ChatGPT for feedback.",
@@ -217,6 +225,7 @@ def coaching_panel(
     mode: str | None,
     requested: bool,
     csrf: str,
+    zone: ZoneInfo,
 ) -> str:
     state = run["state"]
     action = ""
@@ -228,11 +237,17 @@ def coaching_panel(
             status += " Delivery is paused in local mode."
         if run["error"]:
             status += f" Last delivery error {run['error']}."
+        if (
+            state == "pending"
+            and mode == "smtp"
+            and (retry := retry_time(run["delivery_retry_at"], zone))
+        ):
+            status += f" Next attempt after {retry}."
     elif mode == "smtp":
-        if requested:
-            status = (
-                "Coaching requested. The worker will queue the email when the run report is ready."
-            )
+        if requested and run["completed"] is None:
+            status = "Coaching requested. Email is waiting for the Garmin detail import."
+        elif requested:
+            status = "Coaching requested. Waiting for the worker to queue the email."
         elif run["completed"] is None:
             status = (
                 "Run details are being fetched. Request coaching when the updated report is ready."
@@ -249,7 +264,7 @@ def coaching_panel(
 <p class="muted">You can also download this run’s JSON and give it to ChatGPT with your <a href="/prompt">saved coaching prompt</a>. Coaching feedback stays in ChatGPT.</p></section>"""
 
 
-def run_detail(payload: dict[str, Any], zone: ZoneInfo, coaching: str) -> str:
+def run_detail(payload: dict[str, Any], zone: ZoneInfo, coaching: str, details: str) -> str:
     run_id = payload["activity_id"]
     title = RUN_NAMES.get(payload["activity_type"], "Run")
     metrics = payload["metrics"]
@@ -277,7 +292,9 @@ def run_detail(payload: dict[str, Any], zone: ZoneInfo, coaching: str) -> str:
         for label, key, formatter in specifications
     )
     notes = []
-    if "bootstrap_summary" in payload["warnings"]:
+    if details:
+        notes.append(text(details))
+    elif "bootstrap_summary" in payload["warnings"]:
         notes.append(
             'This historical run was saved as a summary. Use <a href="/">Fetch run details</a> on the overview to request available laps and recording samples.'
         )
@@ -354,7 +371,8 @@ def run_detail(payload: dict[str, Any], zone: ZoneInfo, coaching: str) -> str:
         title,
         f"""<a class="back" href="/">All runs</a><div class="heading"><div><h1>{text(title)}</h1>
 <p class="muted">{text(clock_time(payload["start_time"], zone))} · Activity {text(run_id)}</p></div>
-<a class="button secondary" href="/runs/{run_id}.json">Download JSON</a></div>{warnings}{coaching}
+<div class="form-actions"><a class="button secondary" href="/runs/{run_id}">Refresh</a>
+<a class="button secondary" href="/runs/{run_id}.json">Download JSON</a></div></div>{warnings}{coaching}
 <section class="panel"><h2>Measurements</h2><dl class="metrics">{summary}</dl></section>
 {trend_view}<section class="panel"><h2>Previous training volume</h2>{table(("Days", "Runs", "Distance", "Timer"), history)}{comparison_view}</section>
 <details class="panel"><summary>Laps ({len(laps)})</summary>{lap_view}</details>
@@ -488,7 +506,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.not_found()
                     return
                 feedback = (
-                    "Details queued. Check again after the next polling cycle."
+                    "Details queued. Refresh to check progress."
                     if query.get("details") == ["queued"]
                     else ""
                 )
@@ -526,6 +544,7 @@ class Handler(BaseHTTPRequestHandler):
         with open_store(data) as store:
             run = store.run_export(activity_id)
             mode = store.meta("delivery_mode") if not download else None
+            listing_error = store.meta("listing_error") if not download else None
         if run is None:
             self.not_found()
             return
@@ -539,14 +558,28 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
         else:
+            zone = ZoneInfo(self.server.config.timezone)
             coaching = coaching_panel(
                 activity_id,
                 run,
                 mode,
                 (data / f"{COACHING_REQUEST_PREFIX}{activity_id}").is_file(),
                 self.server.csrf,
+                zone,
             )
-            self.reply(run_detail(payload, ZoneInfo(self.server.config.timezone), coaching))
+            details = ""
+            if run["completed"] is None:
+                details = "Historical details queued. The summary remains available during import."
+                if retry := retry_time(run["details_retry_at"], zone):
+                    details += f" Next attempt after {retry}."
+                if listing_error:
+                    details += f" Last Garmin listing error {listing_error}."
+            elif "bootstrap_summary" in payload["warnings"] and run["state"] in {
+                "pending",
+                "failed",
+            }:
+                details = "This run has summary data. Details can be requested after its queued email is accepted."
+            self.reply(run_detail(payload, zone, coaching, details))
 
     def do_POST(self) -> None:
         if not self.permitted():
@@ -627,7 +660,8 @@ class Handler(BaseHTTPRequestHandler):
         if not (data / "analyzer.sqlite3").is_file():
             self.not_found()
             return
-        atomic_write(data / ENRICHMENT_REQUEST, "")
+        if not any((data / name).is_file() for name in (ENRICHMENT_REQUEST, ENRICHMENT_CLAIM)):
+            atomic_write(data / ENRICHMENT_REQUEST, "")
         self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/?details=queued"})
 
     def request_coaching(self, activity_id: int) -> None:
@@ -652,7 +686,9 @@ class Handler(BaseHTTPRequestHandler):
                     status=HTTPStatus.CONFLICT,
                 )
                 return
-            atomic_write(data / f"{COACHING_REQUEST_PREFIX}{activity_id}", "")
+            marker = data / f"{COACHING_REQUEST_PREFIX}{activity_id}"
+            if not marker.is_file():
+                atomic_write(marker, "")
         self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": location})
 
     def not_found(self) -> None:

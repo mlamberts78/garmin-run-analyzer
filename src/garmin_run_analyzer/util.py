@@ -17,6 +17,15 @@ ENRICHMENT_CLAIM = ".enrichment-request.processing"
 COACHING_REQUEST_PREFIX = ".coaching-request-"
 
 
+def coaching_request_files(data: Path) -> Iterator[tuple[int, Path]]:
+    for path in data.glob(f"{COACHING_REQUEST_PREFIX}*"):
+        suffix = path.name.removeprefix(COACHING_REQUEST_PREFIX)
+        if suffix.isascii() and suffix.isdecimal() and len(suffix) <= 19:
+            activity_id = int(suffix)
+            if 0 < activity_id < 2**63:
+                yield activity_id, path
+
+
 def operational_error_code(error: Exception) -> str:
     if isinstance(error, AppError):
         return error.code

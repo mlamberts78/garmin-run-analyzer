@@ -17,16 +17,22 @@ from .normalize import Metrics
 from .payload import VERSION, build, email_body
 from .store import Store
 from .util import (
-    COACHING_REQUEST_PREFIX,
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
     atomic_write,
+    coaching_request_files,
     compact,
     utcnow,
 )
 
 LOG = logging.getLogger(__name__)
 DELIVERY_ATTEMPTS = 8
+GARMIN_IMPORT_BLOCKERS = {
+    "garmin_http_401",
+    "garmin_http_403",
+    "garmin_http_429",
+    "garmin_token_expired",
+}
 
 
 class Worker:
@@ -253,15 +259,16 @@ class Worker:
                     )
         return successful
 
-    def queue_requested_enrichment(self, now: float) -> None:
+    def queue_requested_enrichment(self, now: float) -> int:
         claim = self.cfg.data / ENRICHMENT_CLAIM
         if not claim.is_file():
             try:
                 (self.cfg.data / ENRICHMENT_REQUEST).replace(claim)
             except FileNotFoundError:
-                return
-        self.store.queue_enrichment(now)
+                return 0
+        count = self.store.queue_enrichment(now)
         claim.unlink()
+        return count
 
     def publish_delivery_mode(self) -> None:
         if self.store.meta("delivery_mode") != self.cfg.mode:
@@ -269,16 +276,27 @@ class Worker:
                 self.store.set_meta("delivery_mode", self.cfg.mode)
 
     def queue_requested_coaching(self, now: float) -> None:
-        for path in self.cfg.data.glob(f"{COACHING_REQUEST_PREFIX}*"):
-            suffix = path.name.removeprefix(COACHING_REQUEST_PREFIX)
-            if not (suffix.isascii() and suffix.isdecimal() and len(suffix) <= 19):
-                continue
-            activity_id = int(suffix)
-            if not 0 < activity_id < 2**63:
-                continue
+        for activity_id, path in coaching_request_files(self.cfg.data):
             self.wait(0)
             if self.cfg.mode == "local" or self.store.handle_coaching_request(activity_id, now):
                 path.unlink(missing_ok=True)
+
+    def export_and_deliver(self) -> bool:
+        now = self.clock().timestamp()
+        self.store.export_pending(now)
+        self.queue_requested_coaching(now)
+        return self.deliver(self.clock().timestamp())
+
+    def process_dashboard_requests(self) -> None:
+        now = self.clock().timestamp()
+        self.publish_delivery_mode()
+        historical = self.queue_requested_enrichment(now)
+        # Deliver stored reports before making any Garmin requests.
+        self.queue_requested_coaching(now)
+        self.deliver(self.clock().timestamp())
+        if historical and self.store.meta("listing_error") not in GARMIN_IMPORT_BLOCKERS:
+            self.imports(self.clock().timestamp())
+            self.export_and_deliver()
 
     def once(self) -> bool:
         now = self.clock()
@@ -288,15 +306,10 @@ class Worker:
         upstream = self.store.meta("listing_error")
         imported = (
             self.imports(self.clock().timestamp())
-            if listed
-            or upstream
-            not in {"garmin_http_401", "garmin_http_403", "garmin_http_429", "garmin_token_expired"}
+            if listed or upstream not in GARMIN_IMPORT_BLOCKERS
             else False
         )
-        ready_at = self.clock().timestamp()
-        self.store.export_pending(ready_at)
-        self.queue_requested_coaching(ready_at)
-        delivered = self.deliver(self.clock().timestamp())
+        delivered = self.export_and_deliver()
         self.store.prune(now.timestamp() - self.cfg.retain * 86400)
         return listed and imported and delivered
 

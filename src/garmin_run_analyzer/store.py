@@ -54,7 +54,8 @@ SUMMARY_ONLY = (
     "EXISTS (SELECT 1 FROM json_each(payload,'$.warnings') WHERE value='bootstrap_summary')"
 )
 ENRICHABLE = f"""exported=1 AND completed IS NOT NULL AND auto_mail=0 AND {SUMMARY_ONLY}
-    AND NOT EXISTS (SELECT 1 FROM outbox WHERE outbox.activity_id=activities.id)"""
+    AND NOT EXISTS (SELECT 1 FROM outbox WHERE outbox.activity_id=activities.id
+                    AND outbox.state IN ('pending','failed'))"""
 
 
 @contextmanager
@@ -125,7 +126,8 @@ class Store:
     def import_due(self, now: float, batch: int) -> list[sqlite3.Row]:
         return self.db.execute(
             """SELECT * FROM activities WHERE completed IS NULL AND next_attempt<=?
-               ORDER BY payload IS NOT NULL,started,id LIMIT ?""",
+               ORDER BY payload IS NOT NULL, CASE WHEN payload IS NULL THEN started ELSE -started END,id
+               LIMIT ?""",
             (now, batch),
         ).fetchall()
 
@@ -190,7 +192,8 @@ class Store:
 
     def run_export(self, activity_id: int) -> sqlite3.Row | None:
         row: sqlite3.Row | None = self.db.execute(
-            """SELECT activities.payload, activities.completed, outbox.state, outbox.error
+            """SELECT activities.payload, activities.completed, activities.next_attempt AS details_retry_at,
+                      outbox.state, outbox.error, outbox.next_attempt AS delivery_retry_at
                FROM activities LEFT JOIN outbox
                  ON outbox.activity_id=activities.id AND outbox.version=?
                WHERE activities.id=? AND activities.exported=1 AND activities.payload IS NOT NULL""",
@@ -258,10 +261,12 @@ class Store:
             0
         ]
         counts = self.db.execute(
-            """SELECT count(*), count(*) FILTER (WHERE completed IS NULL),
+            f"""SELECT count(*), count(*) FILTER (WHERE completed IS NULL),
                count(*) FILTER (WHERE payload IS NOT NULL AND exported=0),
                count(*) FILTER (WHERE payload IS NOT NULL AND exported=1),
-               count(*) FILTER (WHERE completed IS NOT NULL AND payload IS NULL) FROM activities"""
+               count(*) FILTER (WHERE completed IS NOT NULL AND payload IS NULL),
+               count(*) FILTER (WHERE completed IS NULL AND exported=1 AND {SUMMARY_ONLY})
+               FROM activities"""
         ).fetchone()
         states = {key: 0 for key in ("pending", "failed", "sent")}
         states.update(self.db.execute("SELECT state,count(*) FROM outbox GROUP BY state"))
@@ -272,7 +277,17 @@ class Store:
             "last_listing_error": self.meta("listing_error"),
             "lookback_gap": json.loads(self.meta("lookback_gap") or "null"),
             "counts": dict(
-                zip(("seen", "awaiting_import", "awaiting_export", "stored", "pruned"), counts)
+                zip(
+                    (
+                        "seen",
+                        "awaiting_import",
+                        "awaiting_export",
+                        "stored",
+                        "pruned",
+                        "awaiting_details",
+                    ),
+                    counts,
+                )
             ),
             "delivery": {
                 **states,
