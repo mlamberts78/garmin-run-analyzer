@@ -49,7 +49,7 @@ def atomic_write(path: Path, content: str) -> None:
 
 
 @contextmanager
-def process_lock(path: Path) -> Iterator[None]:
+def process_lock(path: Path, *, busy_code: str = "worker_lock_busy") -> Iterator[None]:
     with path.open("a+b") as handle:
         try:
             if sys.platform == "win32":
@@ -62,5 +62,5 @@ def process_lock(path: Path) -> Iterator[None]:
 
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise AppError("worker_lock_busy") from None
+            raise AppError(busy_code) from None
         yield

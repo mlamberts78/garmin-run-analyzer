@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Allowed synthetic test mail during Garmin polling and reported specific SMTP connection failures.
+
 - Added a Dutch coaching prompt and on-demand FIT details for historical run summaries.
 
 - Simplified installation to one ignored Compose file in the checkout, with automatic local-only bootstrap and a Docker-managed data volume.

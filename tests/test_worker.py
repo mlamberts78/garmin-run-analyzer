@@ -265,6 +265,28 @@ def test_smtp_retry_retention_and_stable_id(tmp_path):
         assert worker.deliver(clock.now.timestamp()) and len(mail.calls) == 8
 
 
+def test_smtp_contention_defers_without_consuming_delivery_attempt(tmp_path, monkeypatch):
+    cfg = Config(data=tmp_path, mode="smtp")
+    clock, src, mail = Clock(START), Source(), Mail()
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, src, mail, lambda _: None, clock)
+        worker.bootstrap(42)
+        clock.now += timedelta(minutes=1)
+        src.runs = [Run(1, "running", clock.now, {})]
+
+        def locked(*_):
+            raise AppError("smtp_lock_busy")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mail, "send", locked)
+            assert not worker.once()
+        row = store.db.execute("SELECT attempts,state,error FROM outbox").fetchone()
+        assert tuple(row) == (0, "pending", "smtp_lock_busy")
+        assert worker.deliver(clock.now.timestamp()) and not mail.calls
+        clock.now += timedelta(minutes=1)
+        assert worker.deliver(clock.now.timestamp()) and len(mail.calls) == 1
+
+
 def test_export_replay_and_transient_smtp_retry(tmp_path, monkeypatch):
     cfg = Config(data=tmp_path, mode="smtp")
     clock, src, mail = Clock(START), Source(), Mail()

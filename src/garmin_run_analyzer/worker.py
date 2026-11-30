@@ -212,11 +212,18 @@ class Worker:
                 )
             except AppError as exc:
                 successful = False
-                failed = attempt >= DELIVERY_ATTEMPTS or exc.code in {
-                    "email_payload_exceeds_limit",
-                    "invalid_payload_schema",
-                    "unsupported_outbox_payload",
-                }
+                busy = exc.code == "smtp_lock_busy"
+                attempts = row["attempts"] if busy else min(attempt, DELIVERY_ATTEMPTS)
+                retry_delay = 60 if busy else delay
+                failed = not busy and (
+                    attempt >= DELIVERY_ATTEMPTS
+                    or exc.code
+                    in {
+                        "email_payload_exceeds_limit",
+                        "invalid_payload_schema",
+                        "unsupported_outbox_payload",
+                    }
+                )
                 with self.store.db:
                     self.store.db.execute(
                         """UPDATE outbox SET state=?,error=?,attempts=?,next_attempt=?
@@ -224,8 +231,8 @@ class Worker:
                         (
                             "failed" if failed else "pending",
                             exc.code,
-                            min(attempt, DELIVERY_ATTEMPTS),
-                            self.clock().timestamp() + delay,
+                            attempts,
+                            self.clock().timestamp() + retry_delay,
                             *key,
                         ),
                     )

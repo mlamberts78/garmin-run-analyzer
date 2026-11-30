@@ -42,6 +42,10 @@ Review Garmin's terms and the data transfer to Gmail and ChatGPT. Enable Google 
 docker compose run --rm analyzer test-mail
 ```
 
+`test-mail` can run during a Garmin poll. If it reports `smtp_lock_busy`, another SMTP send is in progress. Retry after that send completes. DNS, timeout, refused connection, and TLS problems have separate `smtp_*` codes. A certificate error can indicate a trust-store or certificate problem. `smtp_status_535` means the server rejected authentication. Check the Gmail address and app password in that case.
+
+If port 465 times out or refuses the connection, check outbound SMTP access from the Docker host. Gmail also supports STARTTLS. To try it, set both `SMTP_PORT: "587"` and `SMTP_TLS_MODE: starttls` in the analyzer environment in `docker-compose.yml` and rerun `test-mail`. [Gmail server settings](https://support.google.com/mail/answer/7104828)
+
 Confirm the synthetic test arrives. Set `DELIVERY_MODE: smtp` in `docker-compose.yml`, then apply the change and explicitly queue the latest stored activity if desired. Earlier local runs stay local unless queued explicitly. [ChatGPT Work trigger and coaching prompt](chatgpt.md)
 
 ```sh

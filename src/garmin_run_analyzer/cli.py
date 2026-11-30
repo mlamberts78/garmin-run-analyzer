@@ -311,8 +311,7 @@ def main(argv: list[str] | None = None) -> int:
             serve(cfg, args.port, args.container, stop.event, dashboard_status)
         elif command == "test-mail":
             check_directory(cfg.data)
-            with process_lock(cfg.data / ".worker.lock"):
-                SMTPTransport(cfg).send_test()
+            SMTPTransport(cfg).send_test()
             print('{"test_mail_accepted":true}')
         elif command == "watch":
             check_directory(cfg.data)

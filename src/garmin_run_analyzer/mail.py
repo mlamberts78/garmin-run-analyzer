@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import errno
 import smtplib
+import socket
 import ssl
 import uuid
 from email.message import EmailMessage
@@ -8,6 +10,7 @@ from email.utils import formatdate
 from typing import Protocol
 
 from .config import AppError, Config
+from .util import process_lock
 
 
 class Transport(Protocol):
@@ -35,6 +38,10 @@ class SMTPTransport:
         )
 
     def _send(self, subject: str, body: str, message_id: str, password: str) -> None:
+        with process_lock(self.config.data / ".smtp.lock", busy_code="smtp_lock_busy"):
+            self._transmit(subject, body, message_id, password)
+
+    def _transmit(self, subject: str, body: str, message_id: str, password: str) -> None:
         cfg = self.config
         context = ssl.create_default_context()
         context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -51,7 +58,7 @@ class SMTPTransport:
         )
 
         client: smtplib.SMTP | None = None
-        transmitting = False
+        stage = "connect"
         try:
             if cfg.smtp_tls == "implicit":
                 client = smtplib.SMTP_SSL(
@@ -59,11 +66,13 @@ class SMTPTransport:
                 )
             else:
                 client = smtplib.SMTP(cfg.smtp_host, cfg.smtp_port, timeout=cfg.timeout)
+                stage = "starttls"
                 client.ehlo()
                 client.starttls(context=context)
                 client.ehlo()
+            stage = "authenticate"
             client.login(cfg.smtp_user, password)
-            transmitting = True
+            stage = "send"
             refused = client.send_message(message, from_addr=cfg.smtp_from, to_addrs=[cfg.smtp_to])
             if refused:
                 raise AppError("smtp_recipient_refused")
@@ -71,10 +80,9 @@ class SMTPTransport:
             raise AppError(f"smtp_status_{exc.smtp_code}", status=exc.smtp_code) from None
         except smtplib.SMTPRecipientsRefused:
             raise AppError("smtp_recipient_refused") from None
-        except (OSError, smtplib.SMTPException, ValueError):
-            raise AppError(
-                "smtp_delivery_uncertain" if transmitting else "smtp_connection_error"
-            ) from None
+        except (OSError, ValueError) as exc:
+            code = "smtp_delivery_uncertain" if stage == "send" else smtp_failure(exc, stage)
+            raise AppError(code) from None
         finally:
             if client is not None:
                 try:
@@ -82,3 +90,27 @@ class SMTPTransport:
                 except OSError:
                     # Closing a socket after DATA acceptance cannot invalidate that acceptance.
                     pass
+
+
+def smtp_failure(error: OSError | ValueError, stage: str) -> str:
+    if isinstance(error, smtplib.SMTPNotSupportedError):
+        return "smtp_starttls_unavailable" if stage == "starttls" else "smtp_auth_unavailable"
+    if isinstance(error, smtplib.SMTPServerDisconnected) and isinstance(error.__context__, OSError):
+        error = error.__context__
+    if isinstance(error, socket.gaierror):
+        return "smtp_dns_error"
+    if isinstance(error, TimeoutError):
+        return "smtp_connection_timeout"
+    if isinstance(error, ConnectionRefusedError):
+        return "smtp_connection_refused"
+    if isinstance(error, OSError) and error.errno in {errno.ENETUNREACH, errno.EHOSTUNREACH}:
+        return "smtp_network_unreachable"
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return "smtp_certificate_error"
+    if isinstance(error, ssl.SSLError):
+        return "smtp_tls_error"
+    if isinstance(error, (smtplib.SMTPServerDisconnected, ConnectionError)):
+        return "smtp_disconnected"
+    if stage == "authenticate":
+        return "smtp_auth_error"
+    return "smtp_connection_error"

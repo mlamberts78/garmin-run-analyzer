@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import smtplib
+import socket
 import ssl
 from datetime import timedelta
 
@@ -22,6 +23,7 @@ def test_smtp_tls_envelope_and_ambiguous_delivery(tmp_path, monkeypatch, mode, p
     password.write_text("test-password", encoding="utf-8")
     password.chmod(0o600)
     cfg = Config(
+        data=tmp_path,
         secrets=tmp_path,
         mode="smtp",
         smtp_tls=mode,
@@ -69,6 +71,9 @@ def test_smtp_tls_envelope_and_ambiguous_delivery(tmp_path, monkeypatch, mode, p
 
     monkeypatch.setattr(smtplib, "SMTP", Connection)
     monkeypatch.setattr(smtplib, "SMTP_SSL", Connection)
+    with process_lock(tmp_path / ".smtp.lock"), pytest.raises(AppError, match="^smtp_lock_busy$"):
+        SMTPTransport(cfg).send_test()
+    assert not events
     with pytest.raises(AppError, match="^smtp_delivery_uncertain$"):
         SMTPTransport(cfg).send("GARMIN-RUN 12", '{"activity_id":12}', "<same@example.invalid>")
     assert events == (
@@ -133,8 +138,38 @@ def test_test_mail_subject_and_local_mode_guard(tmp_path, monkeypatch, capsys):
         sent.append((subject, json.loads(body)))
 
     monkeypatch.setattr(SMTPTransport, "_send", send)
-    assert cli.main(["test-mail"]) == 0
+    with process_lock(tmp_path / ".worker.lock"):
+        assert cli.main(["test-mail"]) == 0
     assert sent == [("GARMIN-RUN-TEST", {"test": True})]
+
+
+@pytest.mark.parametrize(
+    "error,code",
+    [
+        (socket.gaierror("private DNS error"), "smtp_dns_error"),
+        (TimeoutError("private timeout"), "smtp_connection_timeout"),
+        (ConnectionRefusedError("private connection error"), "smtp_connection_refused"),
+        (ssl.SSLCertVerificationError("private certificate"), "smtp_certificate_error"),
+        (ssl.SSLError("private TLS detail"), "smtp_tls_error"),
+        (smtplib.SMTPAuthenticationError(535, b"private server reply"), "smtp_status_535"),
+    ],
+)
+def test_test_mail_reports_specific_error_without_server_details(
+    tmp_path, monkeypatch, capsys, error, code
+):
+    monkeypatch.setenv("GRA_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SMTP_USER", "sender@example.invalid")
+    monkeypatch.setenv("SMTP_FROM", "sender@example.invalid")
+    monkeypatch.setenv("SMTP_TO", "recipient@example.invalid")
+    monkeypatch.setenv("SMTP_APP_PASSWORD", "synthetic-password")
+
+    def connection(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(smtplib, "SMTP_SSL", connection)
+    assert cli.main(["test-mail"]) == 1
+    captured = capsys.readouterr()
+    assert not captured.out and captured.err == code + "\n"
 
 
 def test_real_transport_requires_smtp_mode():

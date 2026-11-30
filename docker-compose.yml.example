@@ -36,6 +36,9 @@ services:
       SMTP_FROM: ""
       SMTP_TO: ""
       SMTP_APP_PASSWORD: ""
+      # For STARTTLS instead of implicit TLS on port 465, uncomment both lines.
+      # SMTP_PORT: "587"
+      # SMTP_TLS_MODE: starttls
     pids_limit: 64
     mem_limit: 768m
     stop_grace_period: 90s
