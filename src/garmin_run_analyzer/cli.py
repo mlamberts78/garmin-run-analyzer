@@ -31,6 +31,7 @@ from .util import (
     compact,
     history_request_path,
     history_requests,
+    next_health_request,
     operational_error_code,
     parse_time,
     process_lock,
@@ -228,6 +229,8 @@ def dashboard_requests(data: Path) -> set[tuple[Path, int]]:
         *(history_request_path(data, days) for days in HISTORY_WINDOWS),
         *(path for _, path in run_retry_requests(data)),
     ]
+    if health := next_health_request(data):
+        paths.append(health[0])
     for path in paths:
         try:
             requests.add((path, path.stat().st_mtime_ns))

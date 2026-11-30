@@ -7,7 +7,7 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from errno import errorcode
 from pathlib import Path
 
@@ -19,6 +19,7 @@ SYNC_REQUEST = ".sync-request"
 SYNC_CLAIM = ".sync-request.processing"
 RUN_RETRY_PREFIX = ".run-retry-"
 HISTORY_WINDOWS = (42, 90, 180, 365)
+HEALTH_WINDOWS = (7, 14, 28, 90)
 
 
 def history_request_path(data: Path, days: int) -> Path:
@@ -27,6 +28,23 @@ def history_request_path(data: Path, days: int) -> Path:
 
 def history_requests(data: Path) -> list[int]:
     return [days for days in HISTORY_WINDOWS if history_request_path(data, days).is_file()]
+
+
+def health_request_path(data: Path, day: date, days: int) -> Path:
+    return data / f".health-request-{day.isoformat()}-{days}"
+
+
+def next_health_request(data: Path) -> tuple[Path, date, int] | None:
+    for path in sorted(data.glob(".health-request-*")):
+        match = re.fullmatch(
+            r"\.health-request-([0-9]{4}-[0-9]{2}-[0-9]{2})-([0-9]{1,2})", path.name
+        )
+        if match and int(match[2]) in HEALTH_WINDOWS and path.is_file():
+            try:
+                return path, date.fromisoformat(match[1]), int(match[2])
+            except ValueError:
+                continue
+    return None
 
 
 def run_retry_path(data: Path, activity_id: int) -> Path:

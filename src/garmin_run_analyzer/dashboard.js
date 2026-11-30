@@ -135,3 +135,59 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
   timeline.hidden = false;
   new ResizeObserver(() => tracks.forEach(draw)).observe(timeline);
 }
+
+for (const chart of document.querySelectorAll("[data-health-chart]")) {
+  const { points, start, end } = JSON.parse(chart.dataset.healthChart);
+  const canvas = chart.querySelector("canvas");
+  const context = canvas?.getContext("2d");
+  if (!context) continue;
+  const readings = points.filter((point) => point !== null);
+  const low = Math.min(...readings);
+  const high = Math.max(...readings);
+  const padding = Math.max(0.1, (high - low) * 0.1);
+
+  function draw() {
+    const { width, height } = canvas.getBoundingClientRect();
+    const scale = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(height * scale);
+    context.scale(scale, scale);
+    const left = 34;
+    const bottom = height - 24;
+    const right = width - 10;
+    const x = (index) => left + (right - left) * index / Math.max(1, points.length - 1);
+    const y = (value) => bottom - (bottom - 10) * (value - low + padding) / (high - low + 2 * padding);
+    context.font = "11px system-ui, sans-serif";
+    context.fillStyle = "#aebfcb";
+    context.strokeStyle = "#34434f";
+    context.textAlign = "right";
+    for (const tick of new Set([low, high])) {
+      context.fillText(String(tick), left - 5, y(tick) + 4);
+      context.beginPath();
+      context.moveTo(left, y(tick));
+      context.lineTo(right, y(tick));
+      context.stroke();
+    }
+    context.textAlign = "left";
+    context.fillText(start.slice(5), left, height - 6);
+    context.textAlign = "right";
+    context.fillText(end.slice(5), right, height - 6);
+    context.fillStyle = "#74efbf";
+    context.strokeStyle = "#74efbf";
+    context.lineWidth = 1.5;
+    points.forEach((value, index) => {
+      if (value === null) return;
+      if (index > 0 && points[index - 1] !== null) {
+        context.beginPath();
+        context.moveTo(x(index - 1), y(points[index - 1]));
+        context.lineTo(x(index), y(value));
+        context.stroke();
+      }
+      context.fillRect(x(index) - 1.5, y(value) - 1.5, 3, 3);
+    });
+  }
+
+  chart.hidden = false;
+  draw();
+  new ResizeObserver(draw).observe(chart);
+}

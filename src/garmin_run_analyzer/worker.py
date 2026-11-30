@@ -9,7 +9,9 @@ from pathlib import Path
 
 from .config import AppError, Config
 from .fit import FitRun, parse_activity
-from .garmin import Activity, Run, Source
+from .garmin import Activity, Run, Source, garmin_source
+from .health import HealthReports, LiveSource, previous_date
+from .health_data import DETAIL_DATASETS
 from .normalize import Metrics
 from .payload import build, build_activity
 from .store import Store
@@ -22,6 +24,7 @@ from .util import (
     compact,
     history_request_path,
     history_requests,
+    next_health_request,
     run_retry_requests,
     utcnow,
 )
@@ -43,12 +46,15 @@ class Worker:
         source: Source,
         wait: Callable[[float], None],
         clock: Callable[[], datetime] = utcnow,
+        *,
+        health_source: LiveSource = garmin_source,
     ):
         self.cfg = config
         self.store = store
         self.source = source
         self.wait = wait
         self.clock = clock
+        self.health_source = health_source
 
     def report(self, stage: str, code: str) -> None:
         now = self.clock().timestamp()
@@ -244,6 +250,7 @@ class Worker:
         ):
             self.imports(self.clock().timestamp(), priority)
         self.store.export_pending()
+        self.process_health_request()
 
     def queue_run_retries(self, now: float) -> tuple[int, ...]:
         queued: list[int] = []
@@ -306,6 +313,34 @@ class Worker:
                 history_request_path(self.cfg.data, period).unlink(missing_ok=True)
         return error is None
 
+    def process_health_request(self) -> None:
+        request = next_health_request(self.cfg.data)
+        if request is None:
+            return
+        marker, end, days = request
+        reports = HealthReports(self.cfg, self.health_source, self.clock)
+        if end > self.clock().astimezone(reports.zone).date():
+            marker.unlink(missing_ok=True)
+            return
+        result = reports.query(
+            previous_date(end, days - 1), end, extra=DETAIL_DATASETS, worker_wait=self.wait
+        )
+        warnings = result["warnings"]
+        with self.store.db:
+            self.store.set_meta(
+                "health_sync_result",
+                compact(
+                    {
+                        "date": end.isoformat(),
+                        "days": days,
+                        "at": result["as_of"],
+                        "warnings": warnings,
+                    }
+                ),
+            )
+        if not result["retry_after_seconds"] and "health_refresh_time_budget" not in warnings:
+            marker.unlink(missing_ok=True)
+
     def once(self) -> bool:
         now = self.clock()
         listed = self.poll_for_sync(now, scheduled=True) is True
@@ -320,6 +355,7 @@ class Worker:
             else False
         )
         self.store.export_pending()
+        self.process_health_request()
         self.store.prune(now.timestamp() - self.cfg.retain * 86400)
         return listed and imported and history_ok
 

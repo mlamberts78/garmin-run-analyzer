@@ -9,7 +9,7 @@ import secrets
 import sqlite3
 import threading
 from collections.abc import Callable, Iterable, Sequence
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,16 +19,20 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 from .config import AppError, Config
+from .health import Cache, calendar_days, fresh, previous_date, read_health_cache
+from .health_data import DATASETS, UNSUPPORTED_METRICS, metric_definitions
 from .normalize import pace
 from .store import Store, open_store
 from .util import (
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
+    HEALTH_WINDOWS,
     HISTORY_WINDOWS,
     SYNC_CLAIM,
     SYNC_REQUEST,
     atomic_write,
     compact,
+    health_request_path,
     history_request_path,
     operational_error_code,
     parse_time,
@@ -65,6 +69,50 @@ RUN_NAMES = {
     "track_running": "Track run",
     "virtual_run": "Virtual run",
 }
+HEALTH_SECTIONS = {
+    "Recovery": (
+        ("hrv_nightly_average", "Nightly HRV"),
+        ("hrv_7_day_average", "7-day HRV"),
+        ("hrv_baseline_balanced_low", "Garmin HRV baseline low"),
+        ("hrv_baseline_balanced_high", "Garmin HRV baseline high"),
+        ("hrv_status", "Garmin HRV status"),
+        ("resting_heart_rate", "Resting heart rate"),
+        ("resting_or_min_heart_rate", "Resting or minimum heart rate"),
+        ("resting_heart_rate_7_day_average", "7-day resting heart rate"),
+        ("body_battery_latest", "Latest Body Battery"),
+        ("stress_average", "Average stress"),
+    ),
+    "Sleep": (
+        ("sleep_duration", "Sleep duration"),
+        ("sleep_score", "Sleep score"),
+        ("sleep_deep", "Deep sleep"),
+        ("sleep_light", "Light sleep"),
+        ("sleep_rem", "REM sleep"),
+        ("sleep_awake", "Awake"),
+        ("nap_duration", "Naps"),
+        ("sleep_respiration_average", "Sleep respiration"),
+        ("sleep_spo2_average", "Sleep SpO₂"),
+    ),
+    "Daily activity and vitals": (
+        ("steps", "Steps"),
+        ("step_goal", "Step goal"),
+        ("step_distance", "Step distance"),
+        ("moderate_intensity", "Moderate intensity"),
+        ("vigorous_intensity", "Vigorous intensity"),
+        ("min_heart_rate", "Minimum heart rate"),
+        ("max_heart_rate", "Maximum heart rate"),
+        ("respiration_average", "Average respiration"),
+        ("spo2_average", "Average SpO₂"),
+        ("vo2_max_generic", "VO₂max"),
+        ("vo2_max_cycling", "Cycling VO₂max"),
+        ("vo2_max_rowing", "Rowing VO₂max"),
+    ),
+}
+HEALTH_TRENDS = (
+    ("hrv_nightly_average", "Nightly HRV", "ms", 1),
+    ("resting_or_min_heart_rate", "Resting or minimum heart rate", "bpm", 1),
+    ("sleep_duration", "Sleep duration", "h", 3600),
+)
 CONDITIONS = {
     "healthy": "Healthy",
     "upstream_degraded": "Garmin connection degraded",
@@ -123,6 +171,8 @@ def layout(title: str, body: str) -> str:
 <title>{text(title)} · Garmin Run Analyzer</title><link rel="stylesheet" href="/dashboard.css"></head>
 <body><a class="skip" href="#main">Skip to content</a><header class="top"><div class="shell">
 <a class="brand" href="/"><span class="mark" aria-hidden="true">G</span> Garmin Run Analyzer</a>
+<nav aria-label="Main navigation"><a href="/"{' aria-current="page"' if title == "Overview" else ""}>Activities</a>
+<a href="/health"{' aria-current="page"' if title == "Health" else ""}>Health</a></nav>
 </div></header>
 <main id="main" class="shell">{body}</main><footer class="shell">Data provided by Garmin. Derived values calculated locally.</footer>
 </body></html>"""
@@ -272,6 +322,147 @@ def select_options(choices: Iterable[tuple[str | int, str]], selected: str | int
     return "".join(
         f'<option value="{text(value)}"{" selected" if value == selected else ""}>{text(label)}</option>'
         for value, label in choices
+    )
+
+
+def health_window(value: str, period: str, today: date) -> tuple[date, int]:
+    end = date.fromisoformat(value)
+    if (
+        value != end.isoformat()
+        or end > today
+        or period not in {str(days) for days in HEALTH_WINDOWS}
+    ):
+        raise ValueError("invalid_health_window")
+    return end, int(period)
+
+
+def health_value(value: object, unit: str) -> str:
+    if isinstance(value, str):
+        return text(value.capitalize())
+    if not isinstance(value, int | float):
+        return "—"
+    if unit == "s":
+        hours, minutes = divmod(round(value / 60), 60)
+        return f"{hours}h {minutes:02d}m"
+    if unit == "m":
+        return distance(value)
+    if unit == "score_0_100":
+        return f"{value:.0f} / 100"
+    return measure(value, unit, 0 if value == int(value) else 1)
+
+
+def health_overview(config: Config, end: date, days: int, csrf: str) -> str:
+    zone = ZoneInfo(config.timezone)
+    now = utcnow()
+    today = now.astimezone(zone).date()
+    start = previous_date(end, days - 1)
+    cache: Cache = {}
+    summary = None
+    backoff = ""
+    ready = False
+    if (config.data / "analyzer.sqlite3").is_file():
+        with open_store(config.data) as store:
+            ready = store.meta("initialized") is not None
+            cache = read_health_cache(store, config.timezone, start, end)
+            summary = json.loads(store.meta("health_sync_result") or "null")
+            backoff = retry_time(store.garmin_retry_at(), zone)
+
+    history: dict[date, dict[str, Any]] = {day: {} for day in calendar_days(start, end)}
+    for (day, _dataset), (_, recorded) in cache.items():
+        if recorded:
+            history[day].update(recorded["values"])
+    values = history[end]
+    definitions = metric_definitions(tuple(DATASETS))
+    notes = []
+    pending = health_request_path(config.data, end, days).is_file()
+    if pending:
+        notes.append("Health sync queued. Refresh this page to check progress.")
+        if backoff:
+            notes.append(f"Garmin requests resume after {backoff}.")
+    if summary and summary["date"] == end.isoformat() and summary["days"] == days:
+        notes.append(f"Last check {clock_time(summary['at'], zone)}.")
+        if summary["warnings"]:
+            notes.append("Garmin sync returned " + ", ".join(summary["warnings"]) + ".")
+    elif last_fetch := max(
+        (entry[0] for (day, _), entry in cache.items() if day == end), default=0
+    ):
+        notes.append(
+            f"Last check {clock_time(datetime.fromtimestamp(last_fetch, UTC).isoformat(), zone)}."
+        )
+    if any(
+        day == end and entry[1] and not fresh(entry, end, today, now.timestamp())
+        for (day, _), entry in cache.items()
+    ):
+        notes.append("Some measurements are from an older sync.")
+    if end == today:
+        notes.append("Today's totals can still change.")
+    status = (
+        f'<p class="muted health-status" role="status">{text(" ".join(notes))}</p>' if notes else ""
+    )
+
+    panels = ""
+    if values:
+        for title, fields in HEALTH_SECTIONS.items():
+            items = "".join(
+                f"<div><dt>{text(label)}</dt><dd>{health_value(values.get(key), definitions[key]['unit'])}</dd></div>"
+                for key, label in fields
+            )
+            panels += f'<section class="panel"><h2>{text(title)}</h2><dl class="metrics">{items}</dl></section>'
+    else:
+        message = "No Garmin measurements are saved for this date."
+        if not ready:
+            message = "Health sync is available after the initial Garmin import."
+        panels = f'<div class="panel empty"><p>{message}</p></div>'
+
+    charts = ""
+    for key, label, unit, divisor in HEALTH_TRENDS:
+        points = [round(row[key] / divisor, 2) if key in row else None for row in history.values()]
+        if any(value is not None for value in points):
+            chart = compact({"points": points, "start": start.isoformat(), "end": end.isoformat()})
+            charts += f'<div class="chart" data-health-chart="{text(chart)}" hidden><h3>{text(label)} <span class="muted">{unit}</span></h3><canvas aria-hidden="true"></canvas></div>'
+    trends = ""
+    if any(history.values()):
+        rows = [
+            (
+                f'<a href="/health?date={day.isoformat()}&amp;days={days}">{day.isoformat()}</a>',
+                *(
+                    health_value(row.get(key), definitions[key]["unit"])
+                    for key in (
+                        "hrv_nightly_average",
+                        "resting_or_min_heart_rate",
+                        "sleep_duration",
+                        "sleep_score",
+                        "stress_average",
+                        "steps",
+                    )
+                ),
+            )
+            for day, row in reversed(history.items())
+        ]
+        readings = table(
+            ("Date", "HRV", "Resting or minimum HR", "Sleep", "Sleep score", "Stress", "Steps"),
+            rows,
+        )
+        trends = f"""<section class="panel"><h2>Trends</h2><div class="health-charts">{charts}</div>
+<details{" open" if not charts else ""}><summary>Daily readings</summary>{readings}</details></section>
+<script src="/dashboard.js" defer></script>"""
+
+    options = select_options(((period, f"{period} days") for period in HEALTH_WINDOWS), days)
+    sync = (
+        f'''<form method="post" action="/health/sync"><input type="hidden" name="csrf" value="{text(csrf)}">
+<input type="hidden" name="date" value="{end.isoformat()}"><input type="hidden" name="days" value="{days}">
+<button type="submit"{" disabled" if pending else ""}>Sync health</button></form>'''
+        if ready
+        else ""
+    )
+    unsupported = ", ".join(name.replace("_", " ") for name in UNSUPPORTED_METRICS)
+    return layout(
+        "Health",
+        f'''<div class="heading"><h1>Health &amp; recovery</h1><a class="button secondary" href="/health?date={end.isoformat()}&amp;days={days}">Refresh</a></div>
+<section class="panel"><div class="heading health-controls"><form class="controls" action="/health">
+<label>Date <input type="date" name="date" value="{end.isoformat()}" max="{today.isoformat()}" required></label>
+<label>History <select name="days">{options}</select></label><button class="secondary" type="submit">View</button></form>{sync}</div>{status}</section>
+{panels}{trends}<p class="muted">The Garmin Personal API does not expose {text(unsupported)}.</p>''',
     )
 
 
@@ -711,6 +902,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(self.server.css, content_type="text/css; charset=utf-8")
             elif route.path == "/dashboard.js":
                 self.reply(self.server.script, content_type="text/javascript; charset=utf-8")
+            elif route.path == "/health":
+                query = parse_qs(route.query, keep_blank_values=True)
+                config = self.server.config
+                today = utcnow().astimezone(ZoneInfo(config.timezone)).date()
+                try:
+                    day, period = health_window(
+                        query.get("date", [today.isoformat()])[0],
+                        query.get("days", ["14"])[0],
+                        today,
+                    )
+                except ValueError:
+                    self.reply(
+                        "Choose a valid date and history period.", status=HTTPStatus.BAD_REQUEST
+                    )
+                    return
+                self.reply(health_overview(config, day, period, self.server.csrf))
             elif route.path == "/":
                 query = parse_qs(route.query)
                 page = query.get("page", ["1"])[0]
@@ -826,7 +1033,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.permitted():
             return
         retry = RETRY_PATH.fullmatch(self.path)
-        if self.path not in {"/sync", "/enrich", "/history"} and retry is None:
+        if self.path not in {"/sync", "/enrich", "/history", "/health/sync"} and retry is None:
             self.not_found()
             return
         if self.headers.get("Origin") != f"http://{self.headers['Host']}":
@@ -851,7 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
             form = parse_qs(
                 self.rfile.read(length).decode("ascii"),
                 strict_parsing=True,
-                max_num_fields=2,
+                max_num_fields=3 if self.path == "/health/sync" else 2,
                 errors="strict",
                 keep_blank_values=True,
             )
@@ -865,6 +1072,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == "/history":
                 self.request_history(form.get("days", [""])[0])
+                return
+            if self.path == "/health/sync":
+                self.request_health(form.get("date", [""])[0], form.get("days", [""])[0])
                 return
             if retry:
                 self.request_retry(int(retry[2]), running=retry[1] == "runs")
@@ -913,6 +1123,26 @@ class Handler(BaseHTTPRequestHandler):
         if not any((data / name).is_file() for name in (SYNC_REQUEST, SYNC_CLAIM)):
             atomic_write(data / SYNC_REQUEST, "")
         self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/?sync=queued"})
+
+    def request_health(self, day: str, period: str) -> None:
+        config = self.server.config
+        today = utcnow().astimezone(ZoneInfo(config.timezone)).date()
+        end, days = health_window(day, period, today)
+        if not (config.data / "analyzer.sqlite3").is_file():
+            self.not_found()
+            return
+        with open_store(config.data) as store:
+            if store.meta("initialized") is None:
+                self.reply("Wait for the initial import.", status=HTTPStatus.CONFLICT)
+                return
+        marker = health_request_path(config.data, end, days)
+        if not marker.is_file():
+            atomic_write(marker, "")
+        self.reply(
+            "",
+            status=HTTPStatus.SEE_OTHER,
+            headers={"Location": f"/health?date={end.isoformat()}&days={days}"},
+        )
 
     def request_retry(self, activity_id: int, *, running: bool) -> None:
         data = self.server.config.data

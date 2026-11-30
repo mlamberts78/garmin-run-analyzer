@@ -53,6 +53,16 @@ def previous_date(day: date, count: int) -> date:
     return date.fromordinal(max(1, day.toordinal() - count))
 
 
+def read_health_cache(store: Store, timezone: str, start: date, end: date) -> Cache:
+    return {
+        (date.fromisoformat(row["day"]), row["dataset"]): (
+            row["fetched"],
+            json.loads(row["payload"]) if row["payload"] else None,
+        )
+        for row in store.cached_health(timezone, start.isoformat(), end.isoformat())
+    }
+
+
 def fresh(entry: tuple[float, dict[str, Any] | None], day: date, today: date, now: float) -> bool:
     fetched, result = entry
     age = (today - day).days
@@ -143,7 +153,7 @@ class HealthReports:
         config: Config,
         source: LiveSource,
         clock: Callable[[], datetime],
-        get_run: Callable[[int], dict[str, Any]],
+        get_run: Callable[[int], dict[str, Any]] | None = None,
     ):
         self.config = config
         self.source = source
@@ -171,18 +181,7 @@ class HealthReports:
 
     def load_cache(self, start: date, end: date) -> Cache:
         with self.stored() as store:
-            rows = (
-                store.cached_health(self.config.timezone, start.isoformat(), end.isoformat())
-                if store
-                else []
-            )
-        return {
-            (date.fromisoformat(row["day"]), row["dataset"]): (
-                row["fetched"],
-                json.loads(row["payload"]) if row["payload"] else None,
-            )
-            for row in rows
-        }
+            return read_health_cache(store, self.config.timezone, start, end) if store else {}
 
     def query(
         self,
@@ -192,6 +191,7 @@ class HealthReports:
         extra: tuple[str, ...] = (),
         include_series: bool = False,
         historical_resting_heart_rate: bool = False,
+        worker_wait: Callable[[float], None] | None = None,
     ) -> dict[str, Any]:
         now = self.clock()
         today = now.astimezone(self.zone).date()
@@ -225,7 +225,10 @@ class HealthReports:
         failures: dict[tuple[date, str], str] = {}
         warnings: set[str] = set()
         retry = None
-        if jobs():
+        if worker_wait is not None:
+            # Dashboard requests are already running inside the worker lock.
+            failures, warnings, retry = self.refresh(cache, jobs(), worker_wait)
+        elif jobs():
             try:
                 with process_lock(self.config.data / ".worker.lock"):
                     cache = self.load_cache(start, end)
@@ -288,7 +291,10 @@ class HealthReports:
         }
 
     def refresh(
-        self, cache: Cache, jobs: list[tuple[str, date, date]]
+        self,
+        cache: Cache,
+        jobs: list[tuple[str, date, date]],
+        worker_wait: Callable[[float], None] | None = None,
     ) -> tuple[dict[tuple[date, str], str], set[str], int | None]:
         failures: dict[tuple[date, str], str] = {}
         warnings: set[str] = set()
@@ -303,7 +309,9 @@ class HealthReports:
         def wait(seconds: float) -> None:
             if monotonic() + seconds >= deadline:
                 raise AppError("health_refresh_time_budget")
-            if seconds:
+            if worker_wait is not None:
+                worker_wait(seconds)
+            elif seconds:
                 sleep(seconds)
 
         config = replace(self.config, timeout=min(self.config.timeout, 5))
@@ -411,7 +419,9 @@ class HealthReports:
         return result
 
     def get_training_context(self, activity_id: int, lookback_days: int) -> dict[str, Any]:
-        run_result = self.get_run(activity_id)
+        run_result: dict[str, Any] = (
+            self.get_run(activity_id) if self.get_run else {"source": "unavailable"}
+        )
         report = run_result.get("report")
         source = run_result["source"]
         running = report is not None

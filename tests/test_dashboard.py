@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from errno import EACCES
 from pathlib import Path
@@ -9,7 +10,7 @@ from urllib.parse import urlencode
 
 from conftest import START, synthetic_fit
 
-from garmin_run_analyzer.cli import read_status
+from garmin_run_analyzer.cli import dashboard_requests, read_status
 from garmin_run_analyzer.config import Config
 from garmin_run_analyzer.dashboard import Dashboard, Handler
 from garmin_run_analyzer.fit import decode
@@ -20,11 +21,13 @@ from garmin_run_analyzer.tunnel_status import LAST_REPORT_FILE, STATUS_FILE
 from garmin_run_analyzer.util import (
     ENRICHMENT_REQUEST,
     SYNC_REQUEST,
+    health_request_path,
     history_request_path,
     process_lock,
     run_retry_path,
     utcnow,
 )
+from garmin_run_analyzer.worker import Worker
 
 
 class Request:
@@ -260,6 +263,71 @@ def test_dashboard_labels_run_types_and_shows_other_activities(tmp_path, monkeyp
         detail = request(server, "/activities/4")[2]
         assert "Full report" in detail and "Activity timeline" in detail and "27 spm" in detail
         assert "/activities/4" in request(server, "/?quality=full")[2]
+
+
+def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_path, monkeypatch):
+    now = datetime(2026, 11, 30, 23, 30, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+
+    class SyntheticGarmin:
+        def __init__(self):
+            self.calls = []
+
+        @contextmanager
+        def connect(self, _config, _wait):
+            yield self
+
+        def health(self, dataset, _start, end):
+            self.calls.append(dataset)
+            values = {
+                "daily_summary": {"steps": 0, "body_battery_latest": 67},
+                "hrv": {"hrv_nightly_average": 46},
+                "sleep": {"sleep_duration": 27300},
+            }.get(dataset)
+            return (
+                {end.isoformat(): {"values": values, "timestamps": {}, "series": {}}}
+                if values
+                else {}
+            )
+
+    source = SyntheticGarmin()
+    with configure(tmp_path, monkeypatch) as server:
+        assert request(server, "/health", password=False)[0] == 401
+        assert "initial Garmin import" in request(server, "/health")[2]
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.set_meta("initialized", str(now.timestamp()))
+        code, _, empty = request(server, "/health")
+        assert code == 200 and 'value="2026-12-01"' in empty
+        assert "No Garmin measurements" in empty
+        assert request(server, "/health?date=2026-12-02")[0] == 400
+        form = {"csrf": server.csrf, "date": "2026-12-01", "days": "14"}
+        assert request(server, "/health/sync", body=form, origin="http://outside.invalid")[0] == 403
+        assert request(server, "/health/sync", body={**form, "csrf": "bad"})[0] == 403
+        assert request(server, "/health/sync", body={**form, "days": "91"})[0] == 400
+        code, headers, _ = request(server, "/health/sync", body=form)
+        assert code == 303 and "Location: /health?date=2026-12-01&days=14" in headers
+        marker = health_request_path(tmp_path, (now + timedelta(hours=1)).date(), 14)
+        assert marker.is_file() and (marker, marker.stat().st_mtime_ns) in dashboard_requests(
+            tmp_path
+        )
+        assert "Health sync queued" in request(server, "/health")[2]
+        assert source.calls == []
+        with open_store(tmp_path, write=True) as store, process_lock(tmp_path / ".worker.lock"):
+            worker = Worker(
+                server.config,
+                store,
+                source,
+                lambda _: None,
+                lambda: now,
+                health_source=source.connect,
+            )
+            worker.process_dashboard_requests()
+        assert not marker.exists() and len(source.calls) == 8
+        _, headers, page = request(server, "/health")
+        assert "Cache-Control: no-store" in headers and "Last check" in page
+        assert "46 ms" in page and "0 steps" in page and "7h 35m" in page
+        assert "data-health-chart" in page and "Daily readings" in page
+        assert len(source.calls) == 8  # Rendering reads SQLite and makes no Garmin calls.
 
 
 def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):

@@ -46,6 +46,12 @@ Use **Garmin imports → Fetch activity details** to queue existing summaries in
 
 To use a different dashboard host port, edit the first number in `2000:2000`.
 
+## Health dashboard
+
+Open **Health** in the dashboard navigation. Select a date and a history period of 7, 14, 28 or 90 days. **View** shows saved measurements and **Sync health** asks the worker to fill or refresh that range. The worker checks for requests between scheduled polls. Refresh the page to see progress or the latest check. Requests wait during Garmin backoff.
+
+The page shows the available HRV, resting heart rate, sleep, Body Battery, stress, activity and other wellness measurements from the same private cache as MCP. Trend charts use separate scales for nightly HRV, sleep duration and Garmin's resting-or-minimum heart rate. **Daily readings** provides the underlying dates and values. Dashes indicate unavailable measurements. Today's totals can still change.
+
 ## Operation and recovery
 
 - `docker compose logs -f analyzer` follows the worker log. Use `docker compose logs -f dashboard` for the web service.
@@ -75,7 +81,7 @@ mkdir -p backups
   set -- analyzer.sqlite3
   for item in analyzer.sqlite3-wal exports coaching-prompt.md mcp-last-report-at \
     .enrichment-request .enrichment-request.processing .history-request-* \
-    .sync-request .sync-request.processing .run-retry-*; do
+    .sync-request .sync-request.processing .run-retry-* .health-request-*; do
     if [ -e "$item" ]; then set -- "$@" "$item"; fi
   done
   tar -cf - "$@"
