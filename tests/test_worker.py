@@ -20,6 +20,7 @@ from garmin_run_analyzer.cli import main
 from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Activity, Run
 from garmin_run_analyzer.store import MIGRATIONS, open_store
+from garmin_run_analyzer.training import workout_steps, zone_profiles
 from garmin_run_analyzer.util import (
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
@@ -28,6 +29,7 @@ from garmin_run_analyzer.util import (
     history_request_path,
     process_lock,
     run_retry_path,
+    training_request_path,
     utcnow,
 )
 from garmin_run_analyzer.worker import Worker
@@ -175,6 +177,82 @@ def test_activity_summary_upgrades_to_full_or_partial_through_detail_requests(tm
         assert rowing["import_error"] == "garmin_http_404"
         assert rowing["details_retry_at"] is None
         assert source.downloads == [1, 2]
+
+
+def test_training_analysis_reuses_zones_and_matches_fit_laps_to_workout_steps(tmp_path):
+    config = Config(data=tmp_path)
+    clock = Clock(START + timedelta(hours=1))
+
+    class TrainingSource(Source):
+        zone_calls = 0
+
+        def heart_rate_zones(self):
+            self.zone_calls += 1
+            return zone_profiles(
+                [
+                    {
+                        "sport": "RUNNING",
+                        **{
+                            f"zone{i}Floor": floor
+                            for i, floor in enumerate((90, 110, 130, 145, 165), 1)
+                        },
+                    }
+                ]
+            )
+
+        def workouts(self, activity_id):
+            return workout_steps(
+                [
+                    {
+                        "sport": "RUNNING",
+                        "steps": [
+                            {
+                                "stepIndex": 0,
+                                "durationType": "TIME",
+                                "durationValue": 60,
+                                "targetType": "SPEED",
+                                "targetValue": 0,
+                                "targetValueLow": 2.8,
+                                "targetValueHigh": 3.2,
+                                "notes": "discard this private note",
+                            },
+                            {
+                                "stepIndex": 1,
+                                "durationType": "REPEAT_UNTIL_STEPS_CMPLT",
+                                "durationValue": 0,
+                                "targetValue": 2,
+                            },
+                        ],
+                    }
+                ]
+            )
+
+        def download(self, activity_id):
+            return synthetic_fit(START, workout_laps=True)
+
+        def details(self, activity_id, *, activity_kind=None):
+            return {"activity_training_load": 82.4}
+
+    source = TrainingSource()
+    source.runs = [Run(7, "running", START, {"distance_m": 360})]
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(config, store, source, lambda _: None, clock)
+        assert worker.bootstrap(42) == 1
+        marker = training_request_path(tmp_path, 7)
+        marker.touch()
+        worker.process_dashboard_requests()
+        report = store.training_analysis(7)
+        assert not marker.exists() and report["errors"] == {}
+        assert report["zones"]["seconds"] == [0, 0, 0, 60, 60, 0]
+        assert [lap["step"] for lap in report["matched_laps"]] == [0, 0]
+        assert report["matched_laps"][0]["pace_s_per_km"] == 333.33
+        assert "private note" not in json.dumps(report)
+        assert (
+            json.loads(store.run_payload(7))["metrics"]["activity_training_load"]["value"] == 82.4
+        )
+        marker.touch()
+        worker.process_dashboard_requests()
+        assert source.zone_calls == 1
 
 
 def test_failed_listing_watermark_gap_and_bootstrap_gate(tmp_path, monkeypatch, capsys):

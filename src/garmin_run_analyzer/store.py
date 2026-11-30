@@ -88,6 +88,9 @@ MIGRATIONS = (
         PRIMARY KEY (timezone, day, dataset)
     );
     """,
+    """
+    CREATE TABLE training_analysis (activity_id INTEGER PRIMARY KEY, fetched REAL NOT NULL, payload TEXT NOT NULL);
+    """,
 )
 
 SUMMARY_ONLY = (
@@ -171,6 +174,8 @@ class Store:
         if cursor.rowcount == 1:
             self.db.execute("DELETE FROM other_activities WHERE id=?", (run.id,))
             return True
+        if (load := run.metrics.get("activity_training_load")) is not None:
+            self.fill_training_load(run.id, load, running=True)
         if run.kind != "running":
             row = self.db.execute(
                 "SELECT payload FROM activities WHERE id=? AND kind NOT IN (?, 'pruned')",
@@ -209,7 +214,45 @@ class Store:
                AND (kind, started, metrics) != (?, ?, ?)""",
             (*fields, activity.id, *fields),
         )
+        if (load := activity.metrics.get("activity_training_load")) is not None:
+            self.fill_training_load(activity.id, load, running=False)
         return False
+
+    def fill_training_load(self, activity_id: int, value: float, *, running: bool) -> None:
+        table = "activities" if running else "other_activities"
+        entry: object = {"value": value, "source": "garmin_rest"} if running else value
+        publish = ", exported=CASE WHEN payload IS NULL THEN exported ELSE 0 END" if running else ""
+        self.db.execute(
+            f"""UPDATE {table} SET metrics=json_set(COALESCE(metrics,'{{}}'), '$.activity_training_load', ?),
+                    payload=CASE WHEN payload IS NULL THEN NULL
+                        ELSE json_set(payload, '$.metrics.activity_training_load', json(?)) END {publish}
+                WHERE id=? AND kind!='pruned' AND
+                    (CASE WHEN payload IS NULL THEN json_extract(metrics, '$.activity_training_load')
+                          ELSE json_extract(payload, '$.metrics.activity_training_load') END) IS NULL""",
+            (value, compact(entry), activity_id),
+        )
+
+    def activities_between(self, start: float, end: float) -> list[sqlite3.Row]:
+        return self.db.execute(
+            """SELECT id, kind, started, metrics, 1 AS is_run, exported=1 AND payload IS NOT NULL AS report_ready FROM activities
+               WHERE kind!='pruned' AND started>=? AND started<?
+               UNION ALL
+               SELECT id, kind, started, json_patch(metrics, COALESCE(json_extract(payload, '$.metrics'), '{}')), 0, 1
+               FROM other_activities WHERE started>=? AND started<? ORDER BY started DESC, id DESC""",
+            (start, end, start, end),
+        ).fetchall()
+
+    def training_analysis(self, activity_id: int) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT payload FROM training_analysis WHERE activity_id=?", (activity_id,)
+        ).fetchone()
+        return json.loads(row["payload"]) if row else None
+
+    def save_training_analysis(self, activity_id: int, now: float, report: dict[str, Any]) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO training_analysis VALUES (?,?,?)",
+            (activity_id, now, compact(report)),
+        )
 
     def activity_summary(self, activity_id: int) -> sqlite3.Row | None:
         row: sqlite3.Row | None = self.db.execute(
@@ -432,12 +475,14 @@ class Store:
     def training_activities(self, start: float, end: float) -> list[sqlite3.Row]:
         return self.db.execute(
             """SELECT json_extract(metrics, '$.timer_s') AS timer_s,
-                      json_extract(metrics, '$.distance_m') AS running_distance_m, 1 AS is_run
+                      json_extract(metrics, '$.distance_m') AS running_distance_m, 1 AS is_run,
+                      json_extract(metrics, '$.activity_training_load') AS activity_training_load
                FROM activities
                WHERE kind!='pruned' AND started>=? AND started<?
                UNION ALL
                SELECT COALESCE(json_extract(payload, '$.metrics.timer_s'), json_extract(metrics, '$.timer_s')),
-                      NULL, 0
+                      NULL, 0, COALESCE(json_extract(payload, '$.metrics.activity_training_load'),
+                                       json_extract(metrics, '$.activity_training_load'))
                FROM other_activities WHERE started>=? AND started<?""",
             (start, end, start, end),
         ).fetchall()
@@ -445,6 +490,7 @@ class Store:
     def prune(self, before: float) -> None:
         with self.db:
             self.db.execute("DELETE FROM health_cache WHERE fetched<?", (before,))
+            self.db.execute("DELETE FROM training_analysis WHERE fetched<?", (before,))
             self.db.execute("DELETE FROM other_activities WHERE discovered<?", (before,))
         for row in self.db.execute(
             """SELECT id FROM activities WHERE completed<? AND payload IS NOT NULL AND exported=1""",

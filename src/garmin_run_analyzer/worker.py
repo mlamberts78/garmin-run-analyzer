@@ -15,6 +15,7 @@ from .health_data import DETAIL_DATASETS
 from .normalize import Metrics
 from .payload import build, build_activity
 from .store import Store
+from .training import time_in_zones, workout_laps, zone_sport
 from .util import (
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
@@ -25,6 +26,7 @@ from .util import (
     history_request_path,
     history_requests,
     next_health_request,
+    next_training_request,
     run_retry_requests,
     utcnow,
 )
@@ -251,6 +253,7 @@ class Worker:
             self.imports(self.clock().timestamp(), priority)
         self.store.export_pending()
         self.process_health_request()
+        self.process_training_request()
 
     def queue_run_retries(self, now: float) -> tuple[int, ...]:
         queued: list[int] = []
@@ -341,6 +344,92 @@ class Worker:
         if not result["retry_after_seconds"] and "health_refresh_time_budget" not in warnings:
             marker.unlink(missing_ok=True)
 
+    def process_training_request(self) -> None:
+        request = next_training_request(self.cfg.data)
+        now = self.clock()
+        if request is None or self.store.garmin_retry_at() > now.timestamp():
+            return
+        activity_id, marker = request
+        run = self.store.run_state(activity_id)
+        row = run or self.store.activity_summary(activity_id)
+        if row is None:
+            marker.unlink(missing_ok=True)
+            return
+        running = run is not None
+        activity = (Run if running else Activity)(
+            activity_id, row["kind"], datetime.fromtimestamp(row["started"], UTC), {}
+        )
+        errors: dict[str, str] = {}
+        rate_limited = False
+
+        def fetch[T](label: str, action: Callable[[], T]) -> T | None:
+            nonlocal rate_limited
+            if rate_limited:
+                return None
+            try:
+                self.wait(0)
+                return action()
+            except AppError as exc:
+                if label != "workout" or exc.status != 404:
+                    errors[label] = exc.code
+                if exc.status == 429 or exc.retry_after:
+                    with self.store.db:
+                        self.store.defer_garmin(self.clock().timestamp(), exc)
+                    rate_limited = True
+                return None
+
+        snapshot = json.loads(self.store.meta("heart_rate_zones_snapshot") or "null")
+        if snapshot is None or not 0 <= now.timestamp() - snapshot["fetched"] < 86400:
+            snapshot = None
+            if (profiles := fetch("zones", self.source.heart_rate_zones)) is not None:
+                snapshot = {"fetched": self.clock().timestamp(), "profiles": profiles}
+                with self.store.db:
+                    self.store.set_meta("heart_rate_zones_snapshot", compact(snapshot))
+        plans = fetch("workout", lambda: self.source.workouts(activity_id)) or []
+        sport = zone_sport(activity.kind, running)
+        zones = None
+        profiles = snapshot["profiles"] if snapshot else {}
+        selected = sport if sport in profiles else "DEFAULT"
+        fit = (
+            fetch("recording", lambda: self.fetch_fit(activity))
+            if selected in profiles or plans
+            else None
+        )
+        if snapshot and selected in profiles:
+            floors = profiles[selected]
+            zones = {
+                "sport": selected,
+                "fetched": snapshot["fetched"],
+                "floors": floors,
+                "seconds": time_in_zones(fit, floors) if fit else None,
+                "timer_s": fit.summary["timer_s"] if fit else None,
+            }
+        if "activity_training_load" not in json.loads(row["metrics"] or "{}"):
+            details = fetch(
+                "activity",
+                lambda: self.source.details(
+                    activity_id, activity_kind=None if running else activity.kind
+                ),
+            )
+            if details is not None and (load := details.get("activity_training_load")) is not None:
+                with self.store.db:
+                    self.store.fill_training_load(activity_id, load, running=running)
+                self.store.export_pending()
+        if not rate_limited:
+            with self.store.db:
+                self.store.save_training_analysis(
+                    activity_id,
+                    now.timestamp(),
+                    {
+                        "checked_at": now.isoformat(),
+                        "zones": zones,
+                        "workouts": plans,
+                        "matched_laps": workout_laps(fit, plans) if fit else [],
+                        "errors": errors,
+                    },
+                )
+            marker.unlink(missing_ok=True)
+
     def once(self) -> bool:
         now = self.clock()
         listed = self.poll_for_sync(now, scheduled=True) is True
@@ -356,6 +445,7 @@ class Worker:
         )
         self.store.export_pending()
         self.process_health_request()
+        self.process_training_request()
         self.store.prune(now.timestamp() - self.cfg.retain * 86400)
         return listed and imported and history_ok
 

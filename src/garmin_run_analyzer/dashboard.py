@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import itertools
 import json
 import logging
 import re
@@ -18,11 +19,13 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
+from .analysis import comparable_pace
 from .config import AppError, Config
 from .health import Cache, calendar_days, fresh, previous_date, read_health_cache
 from .health_data import DATASETS, UNSUPPORTED_METRICS, metric_definitions
 from .normalize import pace
 from .store import Store, open_store
+from .training import zone_sport
 from .util import (
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
@@ -37,6 +40,7 @@ from .util import (
     operational_error_code,
     parse_time,
     run_retry_path,
+    training_request_path,
     utcnow,
 )
 
@@ -60,6 +64,8 @@ FORM_BYTES = 1024
 RUN_PATH = re.compile(r"/runs/([1-9][0-9]{0,18})(\.json)?")
 ACTIVITY_PATH = re.compile(r"/activities/([1-9][0-9]{0,18})")
 RETRY_PATH = re.compile(r"/(runs|activities)/([1-9][0-9]{0,18})/retry")
+ANALYSIS_PATH = re.compile(r"/(runs|activities)/([1-9][0-9]{0,18})/analysis")
+WEEK_PATH = re.compile(r"/weeks/([0-9]{4}-[0-9]{2}-[0-9]{2})")
 HOST = re.compile(r"(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::[0-9]{1,5})?", re.IGNORECASE)
 RUN_NAMES = {
     "running": "Run",
@@ -115,6 +121,7 @@ HEALTH_TRENDS = (
     ("sleep_duration", "Sleep duration", "h", 3600),
     ("weight_kg", "Weight", "kg", 1),
 )
+HEALTH_LABELS = {key: label for fields in HEALTH_SECTIONS.values() for key, label in fields}
 CONDITIONS = {
     "healthy": "Healthy",
     "upstream_degraded": "Garmin connection degraded",
@@ -353,7 +360,178 @@ def health_value(value: object, unit: str) -> str:
     return measure(value, unit, 0 if value == int(value) else 1)
 
 
-def health_overview(config: Config, end: date, days: int, csrf: str) -> str:
+def health_url(day: date, days: int, metric: str = "") -> str:
+    return f"/health?date={day.isoformat()}&days={days}" + (f"&metric={metric}" if metric else "")
+
+
+def health_chart(label: str, unit: str, data: dict[str, Any], link: str = "") -> str:
+    title = f'<a href="{text(link)}">{text(label)}</a>' if link else text(label)
+    return f'<div class="chart" data-health-chart="{text(compact(data))}" hidden><h3>{title} <span class="muted">{text(unit)}</span></h3><canvas aria-hidden="true"></canvas></div>'
+
+
+def daily_timeline(
+    day: date, zone: ZoneInfo, cache: Cache, dataset: str, sessions: list[sqlite3.Row]
+) -> str:
+    entry = cache.get((day, dataset))
+    readings = entry[1]["series"].get(dataset) if entry and entry[1] else None
+    if not readings:
+        return '<p class="muted">No timestamped readings are saved for this date.</p>'
+    start = datetime.combine(day, time.min, zone).timestamp()
+    bins = int(
+        (datetime.combine(day + timedelta(days=1), time.min, zone).timestamp() - start) // 300
+    )
+    points: list[float | None] = [None] * bins
+    for when, value in readings["points"]:
+        index = int((parse_time(when).timestamp() - start) // 300)
+        if 0 <= index < bins:
+            points[index] = value
+    if not any(point is not None for point in points):
+        return '<p class="muted">No timestamped readings are saved for this date.</p>'
+    markers = [
+        [
+            (row["started"] - start) / 300,
+            f"/{'runs' if row['is_run'] else 'activities'}/{row['id']}",
+        ]
+        for row in sessions
+    ]
+    return health_chart(
+        "Recorded during the day",
+        "bpm" if dataset == "heart_rate" else "score / 100",
+        {
+            "points": points,
+            "start": "00:00",
+            "end": "24:00",
+            "markers": markers,
+        },
+    )
+
+
+def health_metric_detail(
+    metric: str,
+    end: date,
+    days: int,
+    zone: ZoneInfo,
+    cache: Cache,
+    history: dict[date, dict[str, Any]],
+    sessions: list[sqlite3.Row],
+    definitions: dict[str, dict[str, str]],
+) -> str:
+    label = HEALTH_LABELS[metric]
+    key_unit = definitions[metric]["unit"]
+    divisor = 3600 if key_unit == "s" else 1
+    unit = {"s": "h", "category": "", "score_0_100": "score / 100"}.get(key_unit, key_unit)
+    points = [
+        round(row[metric] / divisor, 2) if isinstance(row.get(metric), int | float) else None
+        for row in history.values()
+    ]
+    chart = ""
+    note = ""
+    if any(point is not None for point in points):
+        data: dict[str, Any] = {
+            "points": points,
+            "start": next(iter(history)).isoformat(),
+            "end": end.isoformat(),
+            "links": [health_url(day, days, metric) for day in history],
+        }
+        if metric == "hrv_nightly_average":
+            data["overlays"] = [
+                [row.get(key) for row in history.values()]
+                for key in (
+                    "hrv_7_day_average",
+                    "hrv_baseline_balanced_low",
+                    "hrv_baseline_balanced_high",
+                )
+            ]
+            note = '<p class="muted">Gold shows the 7-day HRV average. Dashed lines show Garmin’s personal baseline.</p>'
+        chart = health_chart(label, unit, data)
+    keys = [metric]
+    if metric == "resting_heart_rate":
+        summary_key = "resting_or_min_heart_rate"
+        keys.append(summary_key)
+        summary_points = [row.get(summary_key) for row in history.values()]
+        if any(value is not None for value in summary_points):
+            chart += health_chart(
+                HEALTH_LABELS[summary_key],
+                "bpm",
+                {
+                    "points": summary_points,
+                    "start": next(iter(history)).isoformat(),
+                    "end": end.isoformat(),
+                    "links": [health_url(day, days, metric) for day in history],
+                },
+            )
+    if metric.startswith("hrv_"):
+        keys += [
+            key
+            for key in (
+                "hrv_7_day_average",
+                "hrv_baseline_balanced_low",
+                "hrv_baseline_balanced_high",
+            )
+            if key != metric
+        ]
+    if metric.startswith("sleep_"):
+        keys += [
+            key
+            for key in (
+                "sleep_duration",
+                "sleep_score",
+                "sleep_deep",
+                "sleep_light",
+                "sleep_rem",
+                "sleep_awake",
+            )
+            if key != metric
+        ]
+        phases = ("sleep_deep", "sleep_light", "sleep_rem", "sleep_awake")
+        stages = [
+            [round(row[key] / 3600, 3) for key in phases]
+            if all(key in row for key in phases)
+            else None
+            for row in history.values()
+        ]
+        if any(stage is not None for stage in stages):
+            chart += health_chart(
+                "Sleep stages",
+                "h",
+                {
+                    "points": [sum(stage) if stage is not None else None for stage in stages],
+                    "stacks": stages,
+                    "start": next(iter(history)).isoformat(),
+                    "end": end.isoformat(),
+                    "links": [health_url(day, days, metric) for day in history],
+                },
+            )
+            chart += '<p class="muted">Deep in blue, light in green, REM in purple and awake in gold.</p>'
+    rows = [
+        (
+            f'<a href="{text(health_url(day, days, metric))}">{day.isoformat()}</a>',
+            *(health_value(row.get(key), definitions[key]["unit"]) for key in keys),
+        )
+        for day, row in reversed(history.items())
+    ]
+    content = table(("Date", *(HEALTH_LABELS[key] for key in keys)), rows)
+    timeline = ""
+    if metric.startswith("resting_") or metric in {
+        "min_heart_rate",
+        "max_heart_rate",
+        "body_battery_latest",
+    }:
+        dataset = "body_battery" if metric == "body_battery_latest" else "heart_rate"
+        timeline = daily_timeline(end, zone, cache, dataset, sessions)
+        if sessions:
+            links = [
+                (
+                    activity_link(row, activity_name(row["kind"])),
+                    text(clock_time(datetime.fromtimestamp(row["started"], UTC).isoformat(), zone)),
+                )
+                for row in sessions
+            ]
+            timeline += table(("Activity on this day", "Started"), links)
+    return f'<section class="panel" id="metric-history"><h2>{text(label)} history</h2>{chart}{note}{timeline}{content}</section>'
+
+
+def health_overview(config: Config, end: date, days: int, csrf: str, metric: str = "") -> str:
     zone = ZoneInfo(config.timezone)
     now = utcnow()
     today = now.astimezone(zone).date()
@@ -362,12 +540,18 @@ def health_overview(config: Config, end: date, days: int, csrf: str) -> str:
     summary = None
     backoff = ""
     ready = False
+    sessions: list[sqlite3.Row] = []
     if (config.data / "analyzer.sqlite3").is_file():
         with open_store(config.data) as store:
             ready = store.meta("initialized") is not None
             cache = read_health_cache(store, config.timezone, start, end)
             summary = json.loads(store.meta("health_sync_result") or "null")
             backoff = retry_time(store.garmin_retry_at(), zone)
+            if metric:
+                sessions = store.activities_between(
+                    datetime.combine(end, time.min, zone).timestamp(),
+                    datetime.combine(end + timedelta(days=1), time.min, zone).timestamp(),
+                )
 
     history: dict[date, dict[str, Any]] = {day: {} for day in calendar_days(start, end)}
     for (day, _dataset), (_, recorded) in cache.items():
@@ -406,7 +590,7 @@ def health_overview(config: Config, end: date, days: int, csrf: str) -> str:
     if values:
         for title, fields in HEALTH_SECTIONS.items():
             items = "".join(
-                f"<div><dt>{text(label)}</dt><dd>{health_value(values.get(key), definitions[key]['unit'])}</dd></div>"
+                f'<div><dt><a href="{text(health_url(end, days, key))}">{text(label)}</a></dt><dd>{health_value(values.get(key), definitions[key]["unit"])}</dd></div>'
                 for key, label in fields
             )
             panels += f'<section class="panel"><h2>{text(title)}</h2><dl class="metrics">{items}</dl></section>'
@@ -420,8 +604,17 @@ def health_overview(config: Config, end: date, days: int, csrf: str) -> str:
     for key, label, unit, divisor in HEALTH_TRENDS:
         points = [round(row[key] / divisor, 2) if key in row else None for row in history.values()]
         if any(value is not None for value in points):
-            chart = compact({"points": points, "start": start.isoformat(), "end": end.isoformat()})
-            charts += f'<div class="chart" data-health-chart="{text(chart)}" hidden><h3>{text(label)} <span class="muted">{unit}</span></h3><canvas aria-hidden="true"></canvas></div>'
+            charts += health_chart(
+                label,
+                unit,
+                {
+                    "points": points,
+                    "start": start.isoformat(),
+                    "end": end.isoformat(),
+                    "links": [health_url(day, days, key) for day in history],
+                },
+                health_url(end, days, key),
+            )
     trends = ""
     if any(history.values()):
         rows = [
@@ -457,24 +650,32 @@ def health_overview(config: Config, end: date, days: int, csrf: str) -> str:
         )
         trends = f"""<section class="panel"><h2>Trends</h2><div class="health-charts">{charts}</div>
 <details{" open" if not charts else ""}><summary>Daily readings</summary>{readings}</details></section>
-<script src="/dashboard.js" defer></script>"""
+"""
 
     options = select_options(((period, f"{period} days") for period in HEALTH_WINDOWS), days)
     sync = (
         f'''<form method="post" action="/health/sync"><input type="hidden" name="csrf" value="{text(csrf)}">
 <input type="hidden" name="date" value="{end.isoformat()}"><input type="hidden" name="days" value="{days}">
+{'<input type="hidden" name="metric" value="' + text(metric) + '">' if metric else ""}
 <button type="submit"{" disabled" if pending else ""}>Sync health</button></form>'''
         if ready
         else ""
     )
     unsupported = ", ".join(name.replace("_", " ") for name in UNSUPPORTED_METRICS)
+    selected = (
+        health_metric_detail(metric, end, days, zone, cache, history, sessions, definitions)
+        if metric
+        else ""
+    )
+    hidden_metric = f'<input type="hidden" name="metric" value="{text(metric)}">' if metric else ""
     return layout(
         "Health",
-        f'''<div class="heading"><h1>Health &amp; recovery</h1><a class="button secondary" href="/health?date={end.isoformat()}&amp;days={days}">Refresh</a></div>
+        f'''<div class="heading"><h1>Health &amp; recovery</h1><a class="button secondary" href="{text(health_url(end, days, metric))}">Refresh</a></div>
 <section class="panel"><div class="heading health-controls"><form class="controls" action="/health">
+{hidden_metric}
 <label>Date <input type="date" name="date" value="{end.isoformat()}" max="{today.isoformat()}" required></label>
 <label>History <select name="days">{options}</select></label><button class="secondary" type="submit">View</button></form>{sync}</div>{status}</section>
-{panels}{trends}<p class="muted">The Garmin Personal API does not expose {text(unsupported)}.</p>''',
+{selected}{panels}{trends}<p class="muted">The Garmin Personal API does not expose {text(unsupported)}.</p><script src="/dashboard.js" defer></script>''',
     )
 
 
@@ -550,6 +751,22 @@ def latest_panel(run: sqlite3.Row | None, status: dict[str, Any], csrf: str, zon
     return f'<section class="panel latest"><div class="heading"><h2>Latest run</h2>{action}</div>{latest}{note}</section>'
 
 
+def activity_link(row: sqlite3.Row, label: str) -> str:
+    section = "runs" if row["is_run"] else "activities"
+    return f'<a href="/{section}/{row["id"]}">{text(label)}</a>'
+
+
+def training_totals(group: list[dict[str, Any]]) -> tuple[str, str, str]:
+    distances = [row["distance_m"] for row in group if "distance_m" in row]
+    timers = [row["timer_s"] for row in group if "timer_s" in row]
+    loads = [row["activity_training_load"] for row in group if "activity_training_load" in row]
+    return (
+        distance(sum(distances) if distances else None),
+        duration(sum(timers) if timers else None),
+        f"{sum(loads):,.1f} ({len(loads)}/{len(group)})" if loads else "—",
+    )
+
+
 def weekly_overview(store: Store, zone: ZoneInfo) -> str:
     now = utcnow()
     today = now.astimezone(zone).date()
@@ -557,38 +774,263 @@ def weekly_overview(store: Store, zone: ZoneInfo) -> str:
     first = week - timedelta(weeks=7)
     start = datetime.combine(first, time.min, zone)
     groups: list[list[sqlite3.Row]] = [[] for _ in range(8)]
-    for row in store.completed_metrics(start.timestamp(), now.timestamp()):
+    for row in store.activities_between(start.timestamp(), now.timestamp()):
         day = datetime.fromtimestamp(row["started"], zone).date()
         groups[(day - first).days // 7].append(row)
     rows = []
     for index, group in reversed(list(enumerate(groups))):
         monday = first + timedelta(weeks=index)
-        distances = [row["distance_m"] for row in group if row["distance_m"] is not None]
-        timers = [row["timer_s"] for row in group if row["timer_s"] is not None]
+        runs = [
+            json.loads(row["metrics"] or "{}")
+            for row in group
+            if row["is_run"] and row["report_ready"]
+        ]
+        run_distance, run_time, _ = training_totals(runs)
+        _, _, load = training_totals([json.loads(row["metrics"] or "{}") for row in group])
         label = monday.strftime("%d %b %Y") + (" · This week" if monday == week else "")
         rows.append(
             (
-                label,
-                str(len(group)),
-                distance(sum(distances) if distances else None),
-                duration(sum(timers) if timers else None),
+                f'<a href="/weeks/{monday.isoformat()}">{text(label)}</a>',
+                str(len(runs)),
+                run_distance,
+                run_time,
+                load,
             )
         )
     return f"""<section class="panel"><h2>Weekly training</h2>
-{table(("Week of", "Runs", "Distance", "Timer"), rows)}
-<p class="muted">Totals use available measurements from stored runs.</p></section>"""
+{table(("Week of", "Runs", "Run distance", "Run timer", "Training load (coverage)"), rows)}
+<p class="muted">Training load sums reported activity scores across sports.</p></section>"""
+
+
+def week_detail(monday: date, activities: list[sqlite3.Row], zone: ZoneInfo) -> str:
+    groups: dict[str, list[dict[str, Any]]] = {}
+    sessions = []
+    for row in activities:
+        metrics = json.loads(row["metrics"] or "{}")
+        name = activity_name(row["kind"])
+        category = zone_sport(row["kind"], bool(row["is_run"]))
+        sport = name if category == "DEFAULT" else category.title()
+        groups.setdefault(sport, []).append(metrics)
+        sessions.append(
+            (
+                activity_link(row, name),
+                text(clock_time(datetime.fromtimestamp(row["started"], UTC).isoformat(), zone)),
+                distance(metrics.get("distance_m")),
+                duration(metrics.get("timer_s")),
+                health_value(metrics.get("activity_training_load"), "points"),
+            )
+        )
+    sports = [
+        (text(sport), str(len(group)), *training_totals(group))
+        for sport, group in sorted(groups.items())
+    ]
+    summary = table(
+        ("Sport", "Activities", "Distance", "Timer", "Training load (coverage)"), sports
+    )
+    details = table(("Activity", "Started", "Distance", "Timer", "Training load"), sessions)
+    content = (
+        f'<section class="panel"><h2>By sport</h2>{summary}</section><section class="panel"><h2>Activities</h2>{details}</section>'
+        if sessions
+        else '<p class="panel empty">No stored activities for this week.</p>'
+    )
+    return layout(
+        "Week",
+        f'<a class="back" href="/">All activities</a><h1 class="heading">Week of {text(monday.isoformat())}</h1>{content}',
+    )
+
+
+def similar_runs(payload: dict[str, Any], entries: list[sqlite3.Row], zone: ZoneInfo) -> str:
+    target = {
+        key: item["value"] for key, item in payload["metrics"].items() if item["value"] is not None
+    }
+    match_rows = []
+    for row in reversed(entries):
+        if not row["is_run"] or not row["report_ready"] or row["kind"] != payload["activity_type"]:
+            continue
+        metrics = json.loads(row["metrics"] or "{}")
+        previous_pace = comparable_pace(target, metrics)
+        if previous_pace is None:
+            continue
+        when = datetime.fromtimestamp(row["started"], zone)
+        match_rows.append(
+            (
+                activity_link(row, clock_time(when.isoformat(), zone)),
+                distance(metrics.get("distance_m")),
+                per_km(previous_pace),
+                measure(metrics.get("heart_rate_bpm"), "bpm"),
+                measure(metrics.get("elevation_gain_m"), "m"),
+                f'<a href="/health?date={when.date().isoformat()}">Health</a>',
+            )
+        )
+    current = f'<p class="muted">This run {per_km(payload["average_pace_s_per_km"]["value"])} · {measure(target.get("heart_rate_bpm"), "bpm")}</p>'
+    content = (
+        table(
+            ("Run date", "Distance", "Pace", "Avg. heart rate", "Elevation gain", "Recovery"),
+            match_rows,
+        )
+        if match_rows
+        else '<p class="muted">No matching runs in the previous 42 days.</p>'
+    )
+    return f'<section class="panel" id="similar-runs"><h2>Similar runs</h2>{current}{content}<p class="muted">Matches use the same Garmin run type, distance within 20%, and average heart rate within 10 bpm.</p></section>'
 
 
 def activity_name(kind: str) -> str:
     return RUN_NAMES.get(kind, kind.replace("_", " ").capitalize())
 
 
-def activity_detail(activity: sqlite3.Row, zone: ZoneInfo, import_status: str) -> str:
+def planned_duration(step: dict[str, Any]) -> str:
+    value = step["duration"]
+    match step["duration_type"]:
+        case "TIME":
+            return duration(value)
+        case "DISTANCE":
+            return measure(value, "m")
+        case "REPS":
+            return health_value(value, "reps")
+        case "REPEAT_UNTIL_STEPS_CMPLT" if value is not None and step["target"] is not None:
+            return f"Repeat from step {int(value) + 1} × {int(step['target'])}"
+        case _:
+            return "—"
+
+
+def planned_target(step: dict[str, Any], running: bool) -> str:
+    low, high = step["low"], step["high"]
+    target = step["target"]
+    label = step["target_type"]
+    if not label or label == "OPEN" or step["duration_type"] == "REPEAT_UNTIL_STEPS_CMPLT":
+        return "—"
+    if target:
+        return f"{text(label.replace('_', ' ').title())} zone {int(target)}"
+    if label == "SPEED" and low is not None and high is not None and 0.1 <= low <= high <= 20:
+        if running:
+            return f"{duration(1000 / high)} – {duration(1000 / low)} /km"
+        return f"{low * 3.6:.1f} – {high * 3.6:.1f} km/h"
+    return text(label.replace("_", " ").title())
+
+
+def training_panel(
+    activity_id: int,
+    report: dict[str, Any] | None,
+    pending: bool,
+    csrf: str,
+    zone: ZoneInfo,
+    *,
+    running: bool,
+    retry_at: float = 0,
+) -> str:
+    base = "runs" if running else "activities"
+    action = f'''<form method="post" action="/{base}/{activity_id}/analysis">
+<input type="hidden" name="csrf" value="{text(csrf)}"><button type="submit"{" disabled" if pending else ""}>Fetch training analysis</button></form>'''
+    header = f'<div class="heading"><h2>Training analysis</h2>{action}</div>'
+    if pending:
+        header += '<p class="muted" role="status">Analysis queued. Refresh this page to check progress.</p>'
+        if retry := retry_time(retry_at, zone):
+            header += f'<p class="muted">Garmin requests resume after {text(retry)}.</p>'
+    if not report:
+        return f'<section class="panel" id="training-analysis">{header}<p class="muted">Fetch time in Garmin heart rate zones and any associated workout steps.</p></section>'
+    body = f'<p class="muted">Checked {text(clock_time(report["checked_at"], zone))}.</p>'
+    zones = report["zones"]
+    if zones and zones["seconds"] is not None and sum(zones["seconds"]) > 0:
+        floors, seconds = zones["floors"], zones["seconds"]
+        total = sum(seconds)
+        labels = [
+            f"Below {floors[0]} bpm",
+            *(f"{lo}–{hi - 1} bpm" for lo, hi in itertools.pairwise(floors)),
+            f"{floors[-1]} bpm and above",
+        ]
+        rows = [
+            (
+                "Below zone 1" if index == 0 else f"Zone {index}",
+                text(label),
+                duration(seconds[index]),
+                f'<meter min="0" max="100" value="{100 * seconds[index] / total:.2f}"></meter> {100 * seconds[index] / total:.0f}%',
+            )
+            for index, label in enumerate(labels)
+        ]
+        as_of = clock_time(datetime.fromtimestamp(zones["fetched"], UTC).isoformat(), zone)
+        body += f'<h3>Heart rate zones</h3><p class="muted">Current {text(zones["sport"].lower())} settings checked {text(as_of)}. Heart rate covers {duration(total)} of {duration(zones["timer_s"])} timer time.</p>'
+        body += table(("Zone", "Range", "Recorded time", "Share of recorded time"), rows)
+    else:
+        body += '<h3>Heart rate zones</h3><p class="muted">Garmin zone settings or usable heart rate samples are unavailable.</p>'
+    body += "<h3>Workout steps and recorded laps</h3>"
+    if not report["workouts"]:
+        body += '<p class="muted">Garmin returned no associated workout steps.</p>'
+    for workout in report["workouts"]:
+        steps = workout["steps"]
+        plan = {step["index"]: step for step in steps}
+        rows = [
+            (
+                str(step["index"] + 1),
+                text(step["intensity"].title()) if step["intensity"] else "—",
+                planned_duration(step),
+                planned_target(step, running),
+            )
+            for step in steps
+        ]
+        body += table(("Step", "Effort", "Planned duration", "Target"), rows)
+        if report["matched_laps"]:
+            actual = []
+            for lap in report["matched_laps"]:
+                step = plan[lap["step"]]
+                pace_or_speed = (
+                    per_km(lap["pace_s_per_km"])
+                    if running
+                    else (
+                        measure(lap["speed_mps"] * 3.6, "km/h", 1)
+                        if lap["speed_mps"] is not None
+                        else "—"
+                    )
+                )
+                actual.append(
+                    (
+                        str(lap["lap"]),
+                        str(lap["step"] + 1),
+                        planned_duration(step),
+                        planned_target(step, running),
+                        duration(lap["timer_s"]),
+                        distance(lap["distance_m"]),
+                        pace_or_speed,
+                        measure(lap["heart_rate_bpm"], "bpm"),
+                        measure(lap["power_w"], "W"),
+                    )
+                )
+            body += table(
+                (
+                    "FIT lap",
+                    "Workout step",
+                    "Planned duration",
+                    "Target",
+                    "Actual timer",
+                    "Distance",
+                    "Actual pace" if running else "Actual speed",
+                    "Avg. heart rate",
+                    "Avg. power",
+                ),
+                actual,
+            )
+        else:
+            body += '<p class="muted">The FIT laps could not be linked to these workout steps.</p>'
+    if report["errors"]:
+        body += (
+            '<p class="muted">Import diagnostics '
+            + text(", ".join(f"{key} {code}" for key, code in report["errors"].items()))
+            + ".</p>"
+        )
+    return f'<section class="panel" id="training-analysis">{header}{body}</section>'
+
+
+def activity_detail(
+    activity: sqlite3.Row, zone: ZoneInfo, import_status: str, training: str = ""
+) -> str:
     activity_id = activity["id"]
     title = activity_name(activity["kind"])
     start = datetime.fromtimestamp(activity["started"], UTC).isoformat()
     report = json.loads(activity["payload"]) if activity["payload"] else None
-    metrics = report["metrics"] if report else json.loads(activity["metrics"])
+    metrics = (
+        {**json.loads(activity["metrics"]), **report["metrics"]}
+        if report
+        else json.loads(activity["metrics"])
+    )
     fields = (
         ("Distance", "distance_m", distance),
         ("Timer time", "timer_s", duration),
@@ -601,6 +1043,7 @@ def activity_detail(activity: sqlite3.Row, zone: ZoneInfo, import_status: str) -
         ("Elevation gain", "elevation_gain_m", lambda n: measure(n, "m")),
         ("Elevation loss", "elevation_loss_m", lambda n: measure(n, "m")),
         ("Stroke rate", "stroke_rate_spm", lambda n: measure(n, "spm")),
+        ("Training load", "activity_training_load", lambda n: health_value(n, "points")),
     )
     summary = "".join(
         f"<div><dt>{text(label)}</dt><dd>{formatter(metrics[key])}</dd></div>"
@@ -628,8 +1071,9 @@ def activity_detail(activity: sqlite3.Row, zone: ZoneInfo, import_status: str) -
         title,
         f"""<a class="back" href="/">All activities</a><div class="heading"><div><h1>{text(title)}</h1>
 <p class="muted">{text(clock_time(start, zone))} · Activity {activity_id}</p></div>
-<a class="button secondary" href="/activities/{activity_id}">Refresh</a></div>{import_status}
-<section class="panel"><h2>Measurements</h2>{measurements}</section>{recordings}""",
+<div class="form-actions"><a class="button secondary" href="/activities/{activity_id}">Refresh</a>
+<a class="button secondary" href="/health?date={parse_time(start).astimezone(zone).date().isoformat()}">Health on this day</a></div></div>{import_status}
+<section class="panel"><h2>Measurements</h2>{measurements}</section>{training}{recordings}""",
     )
 
 
@@ -755,7 +1199,13 @@ def recording_table(payload: dict[str, Any], *, running: bool = True) -> str:
     return f'<details class="panel"><summary>Time series ({len(series)} bins)</summary>{view}</details>'
 
 
-def run_detail(payload: dict[str, Any], zone: ZoneInfo, import_status: str) -> str:
+def run_detail(
+    payload: dict[str, Any],
+    zone: ZoneInfo,
+    import_status: str,
+    comparisons: str = "",
+    training: str = "",
+) -> str:
     run_id = payload["activity_id"]
     title = RUN_NAMES.get(payload["activity_type"], "Run")
     metrics = payload["metrics"]
@@ -776,11 +1226,13 @@ def run_detail(payload: dict[str, Any], zone: ZoneInfo, import_status: str) -> s
         ("Vertical ratio", "vertical_ratio_pct", lambda n: measure(n, "%", 1)),
         ("Aerobic training effect", "aerobic_training_effect", lambda n: measure(n, "", 1)),
         ("Anaerobic training effect", "anaerobic_training_effect", lambda n: measure(n, "", 1)),
+        ("Training load", "activity_training_load", lambda n: health_value(n, "points")),
     )
     summary = f"<div><dt>Average pace</dt><dd>{per_km(speed)}</dd></div>"
     summary += "".join(
         f"<div><dt>{text(label)}</dt><dd>{formatter(metrics[key]['value'])}</dd></div>"
         for label, key, formatter in specifications
+        if key in metrics
     )
     notes = []
     if "bootstrap_summary" in payload["warnings"]:
@@ -828,10 +1280,11 @@ def run_detail(payload: dict[str, Any], zone: ZoneInfo, import_status: str) -> s
         f"""<a class="back" href="/">All activities</a><div class="heading"><div><h1>{text(title)}</h1>
 <p class="muted">{text(clock_time(payload["start_time"], zone))} · Activity {text(run_id)}</p></div>
 <div class="form-actions"><a class="button secondary" href="/runs/{run_id}">Refresh</a>
+<a class="button secondary" href="/health?date={parse_time(payload["start_time"]).astimezone(zone).date().isoformat()}">Health on this day</a>
 <a class="button secondary" href="/runs/{run_id}.json">Download JSON</a></div></div>{warnings}{import_status}
 <section class="panel"><h2>Measurements</h2><dl class="metrics">{summary}</dl></section>
 {timeline(payload)}{trend_view}<section class="panel"><h2>Previous training volume</h2>{table(("Days", "Runs", "Distance", "Timer"), history)}{comparison_view}</section>
-{lap_panel(payload)}{recording_table(payload)}""",
+{comparisons}{training}{lap_panel(payload)}{recording_table(payload)}""",
     )
 
 
@@ -924,12 +1377,17 @@ class Handler(BaseHTTPRequestHandler):
                         query.get("days", ["14"])[0],
                         today,
                     )
+                    metric = query.get("metric", [""])[0]
+                    if metric and metric not in HEALTH_LABELS:
+                        raise ValueError("invalid_health_metric")
                 except ValueError:
                     self.reply(
                         "Choose a valid date and history period.", status=HTTPStatus.BAD_REQUEST
                     )
                     return
-                self.reply(health_overview(config, day, period, self.server.csrf))
+                self.reply(health_overview(config, day, period, self.server.csrf, metric))
+            elif match := WEEK_PATH.fullmatch(route.path):
+                self.show_week(match[1])
             elif route.path == "/":
                 query = parse_qs(route.query)
                 page = query.get("page", ["1"])[0]
@@ -981,6 +1439,14 @@ class Handler(BaseHTTPRequestHandler):
             run = store.run_state(activity_id)
             listing_error = store.meta("listing_error")
             garmin_retry_at = store.garmin_retry_at()
+            analyses = (
+                store.training_analysis(activity_id) if run is not None and not download else None
+            )
+            previous = (
+                store.activities_between(run["started"] - 42 * 86400, run["started"])
+                if run is not None and not download
+                else []
+            )
         if run is None or (download and not run["exported"]):
             self.not_found()
             return
@@ -995,6 +1461,15 @@ class Handler(BaseHTTPRequestHandler):
             )
         else:
             zone = ZoneInfo(self.server.config.timezone)
+            training = training_panel(
+                activity_id,
+                analyses,
+                training_request_path(data, activity_id).is_file(),
+                self.server.csrf,
+                zone,
+                running=True,
+                retry_at=garmin_retry_at,
+            )
             status = import_panel(
                 run,
                 zone,
@@ -1004,7 +1479,11 @@ class Handler(BaseHTTPRequestHandler):
                 listing_error=listing_error,
             )
             if payload is not None:
-                self.reply(run_detail(payload, zone, status))
+                self.reply(
+                    run_detail(
+                        payload, zone, status, similar_runs(payload, previous, zone), training
+                    )
+                )
             else:
                 title = RUN_NAMES.get(run["kind"], "Run")
                 started = datetime.fromtimestamp(run["started"], UTC).isoformat()
@@ -1013,9 +1492,28 @@ class Handler(BaseHTTPRequestHandler):
                         title,
                         f"""<a class="back" href="/">All activities</a><div class="heading">
 <div><h1>{text(title)}</h1><p class="muted">{text(clock_time(started, zone))} · Activity {activity_id}</p></div>
-<a class="button secondary" href="/runs/{activity_id}">Refresh</a></div>{status}""",
+<a class="button secondary" href="/runs/{activity_id}">Refresh</a></div>{status}{training}""",
                     )
                 )
+
+    def show_week(self, value: str) -> None:
+        try:
+            monday = date.fromisoformat(value)
+        except ValueError:
+            self.not_found()
+            return
+        if monday.weekday() != 0 or monday > date.max - timedelta(days=7):
+            self.not_found()
+            return
+        config = self.server.config
+        zone = ZoneInfo(config.timezone)
+        rows = []
+        if (config.data / "analyzer.sqlite3").is_file():
+            with open_store(config.data) as store:
+                start = datetime.combine(monday, time.min, zone).timestamp()
+                end = datetime.combine(monday + timedelta(days=7), time.min, zone).timestamp()
+                rows = store.activities_between(start, end)
+        self.reply(week_detail(monday, rows, zone))
 
     def show_activity(self, activity_id: int) -> None:
         config = self.server.config
@@ -1026,6 +1524,7 @@ class Handler(BaseHTTPRequestHandler):
             activity = store.activity_summary(activity_id)
             listing_error = store.meta("listing_error")
             garmin_retry_at = store.garmin_retry_at()
+            analyses = store.training_analysis(activity_id) if activity is not None else None
         if activity is None:
             self.not_found()
             return
@@ -1039,13 +1538,27 @@ class Handler(BaseHTTPRequestHandler):
             listing_error=listing_error,
             running=False,
         )
-        self.reply(activity_detail(activity, zone, status))
+        training = training_panel(
+            activity_id,
+            analyses,
+            training_request_path(config.data, activity_id).is_file(),
+            self.server.csrf,
+            zone,
+            running=False,
+            retry_at=garmin_retry_at,
+        )
+        self.reply(activity_detail(activity, zone, status, training))
 
     def do_POST(self) -> None:
         if not self.permitted():
             return
         retry = RETRY_PATH.fullmatch(self.path)
-        if self.path not in {"/sync", "/enrich", "/history", "/health/sync"} and retry is None:
+        analysis = ANALYSIS_PATH.fullmatch(self.path)
+        if (
+            self.path not in {"/sync", "/enrich", "/history", "/health/sync"}
+            and retry is None
+            and analysis is None
+        ):
             self.not_found()
             return
         if self.headers.get("Origin") != f"http://{self.headers['Host']}":
@@ -1070,7 +1583,7 @@ class Handler(BaseHTTPRequestHandler):
             form = parse_qs(
                 self.rfile.read(length).decode("ascii"),
                 strict_parsing=True,
-                max_num_fields=3 if self.path == "/health/sync" else 2,
+                max_num_fields=4 if self.path == "/health/sync" else 2,
                 errors="strict",
                 keep_blank_values=True,
             )
@@ -1086,7 +1599,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.request_history(form.get("days", [""])[0])
                 return
             if self.path == "/health/sync":
-                self.request_health(form.get("date", [""])[0], form.get("days", [""])[0])
+                self.request_health(
+                    form.get("date", [""])[0],
+                    form.get("days", [""])[0],
+                    form.get("metric", [""])[0],
+                )
+                return
+            if analysis:
+                self.request_analysis(int(analysis[2]), running=analysis[1] == "runs")
                 return
             if retry:
                 self.request_retry(int(retry[2]), running=retry[1] == "runs")
@@ -1136,10 +1656,12 @@ class Handler(BaseHTTPRequestHandler):
             atomic_write(data / SYNC_REQUEST, "")
         self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/?sync=queued"})
 
-    def request_health(self, day: str, period: str) -> None:
+    def request_health(self, day: str, period: str, metric: str) -> None:
         config = self.server.config
         today = utcnow().astimezone(ZoneInfo(config.timezone)).date()
         end, days = health_window(day, period, today)
+        if metric and metric not in HEALTH_LABELS:
+            raise ValueError("invalid_health_metric")
         if not (config.data / "analyzer.sqlite3").is_file():
             self.not_found()
             return
@@ -1153,7 +1675,27 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(
             "",
             status=HTTPStatus.SEE_OTHER,
-            headers={"Location": f"/health?date={end.isoformat()}&days={days}"},
+            headers={"Location": health_url(end, days, metric)},
+        )
+
+    def request_analysis(self, activity_id: int, *, running: bool) -> None:
+        data = self.server.config.data
+        if activity_id >= 2**63 or not (data / "analyzer.sqlite3").is_file():
+            self.not_found()
+            return
+        with open_store(data) as store:
+            row = store.run_state(activity_id) if running else store.activity_summary(activity_id)
+        if row is None:
+            self.not_found()
+            return
+        marker = training_request_path(data, activity_id)
+        if not marker.is_file():
+            atomic_write(marker, "")
+        path = "runs" if running else "activities"
+        self.reply(
+            "",
+            status=HTTPStatus.SEE_OTHER,
+            headers={"Location": f"/{path}/{activity_id}#training-analysis"},
         )
 
     def request_retry(self, activity_id: int, *, running: bool) -> None:

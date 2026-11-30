@@ -11,7 +11,12 @@ START = datetime(2026, 10, 25, 1, 15, tzinfo=UTC)
 
 
 def synthetic_fit(
-    start: datetime = START, *, seconds: int = 120, pauses: bool = False, sport: str = "running"
+    start: datetime = START,
+    *,
+    seconds: int = 120,
+    pauses: bool = False,
+    sport: str = "running",
+    workout_laps: bool = False,
 ) -> bytes:
     encoder = Encoder()
     encoder.on_mesg(
@@ -66,6 +71,23 @@ def synthetic_fit(
         "total_descent": 2,
         "avg_step_length": 1060,
     }
+    if workout_laps:
+        split = seconds // 2
+        for lap, index in enumerate((0, 0)):
+            lap_start = start + timedelta(seconds=lap * split)
+            encoder.on_mesg(
+                19,
+                {
+                    "timestamp": lap_start + timedelta(seconds=split),
+                    "start_time": lap_start,
+                    "total_elapsed_time": split,
+                    "total_timer_time": split,
+                    "total_distance": 180,
+                    "avg_heart_rate": 150,
+                    "avg_power": 230,
+                    "wkt_step_index": index,
+                },
+            )
     encoder.on_mesg(19, summary)
     encoder.on_mesg(18, summary)
     encoder.on_mesg(34, {"timestamp": finish, "num_sessions": 1})

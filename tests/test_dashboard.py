@@ -26,6 +26,7 @@ from garmin_run_analyzer.util import (
     history_request_path,
     process_lock,
     run_retry_path,
+    training_request_path,
     utcnow,
 )
 from garmin_run_analyzer.worker import Worker
@@ -335,6 +336,83 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
         )  # Rendering reads SQLite and makes no Garmin calls.
 
 
+def test_health_metric_week_and_similar_run_links_use_local_activity_types(tmp_path, monkeypatch):
+    now = datetime(2026, 11, 30, 18, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    sample = json.loads(Path("docs/examples/run.json").read_text())
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store:
+            with store.db:
+                store.set_meta("initialized", str(now.timestamp()))
+                for activity_id, kind, when, load in (
+                    (100, "road_running", now - timedelta(hours=2), 80),
+                    (101, "road_running", now - timedelta(days=2), 55),
+                    (102, "treadmill_running", now - timedelta(days=2), 35),
+                ):
+                    run = Run(activity_id, kind, when, {})
+                    payload = {
+                        **sample,
+                        "activity_id": activity_id,
+                        "activity_type": kind,
+                        "start_time": when.isoformat(),
+                    }
+                    payload["metrics"] = {
+                        **sample["metrics"],
+                        "activity_training_load": {"value": load, "source": "garmin_rest"},
+                    }
+                    store.discover(run, now.timestamp())
+                    store.finish(activity_id, now.timestamp(), payload)
+                store.discover_activity(
+                    Activity(
+                        103, "rowing", now - timedelta(hours=1), {"activity_training_load": 37}
+                    ),
+                    now.timestamp(),
+                )
+                health = {
+                    "values": {"body_battery_latest": 72},
+                    "series": {
+                        "body_battery": {
+                            "points": [[(now - timedelta(hours=4)).isoformat(), 72]],
+                            "unit": "score_0_100",
+                        }
+                    },
+                    "timestamps": {},
+                }
+                store.save_health(
+                    [
+                        (
+                            "Europe/Amsterdam",
+                            "2026-11-30",
+                            "body_battery",
+                            now.timestamp(),
+                            json.dumps(health),
+                        )
+                    ]
+                )
+            store.export_pending()
+        assert "/weeks/2026-11-30" in request(server, "/")[2]
+        week = request(server, "/weeks/2026-11-30")[2]
+        assert "By sport" in week and "/activities/103" in week and "/runs/100" in week
+        assert "80.0 (1/1)" in week and "37.0 (1/1)" in week
+        run = request(server, "/runs/100")[2]
+        assert "Similar runs" in run and "/runs/101" in run and "/runs/102" not in run
+        assert "80 points" in run
+        health = request(server, "/health?metric=body_battery_latest")[2]
+        assert "Latest Body Battery history" in health and "&quot;markers&quot;" in health
+        assert "/activities/103" in health and "72 / 100" in health
+        form = {"csrf": server.csrf}
+        assert (
+            request(server, "/runs/100/analysis", body=form, origin="http://outside.invalid")[0]
+            == 403
+        )
+        assert request(server, "/runs/100/analysis", body=form)[0] == 303
+        marker = training_request_path(tmp_path, 100)
+        assert marker.is_file() and (marker, marker.stat().st_mtime_ns) in dashboard_requests(
+            tmp_path
+        )
+        assert "Analysis queued" in request(server, "/runs/100")[2]
+
+
 def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):
     now = datetime(2026, 10, 26, 12, tzinfo=UTC)
     monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
@@ -360,8 +438,8 @@ def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):
         home = request(server, "/")[2]
         assert "Latest run" in home and "/runs/22" in home and "Import queued" in home
         assert "Last successful MCP report" in home and "26 Oct 2026" in home
-        assert "26 Oct 2026 · This week</td><td>1</td><td>6.00 km" in home
-        assert "19 Oct 2026</td><td>1</td><td>4.00 km" in home
+        assert "26 Oct 2026 · This week</a></td><td>1</td><td>6.00 km" in home
+        assert "19 Oct 2026</a></td><td>1</td><td>4.00 km" in home
         form = {"csrf": server.csrf}
         assert request(server, "/sync", body=form, origin="http://outside.invalid")[0] == 403
         assert request(server, "/sync", body=form)[0] == 303

@@ -18,6 +18,7 @@ ENRICHMENT_CLAIM = ".enrichment-request.processing"
 SYNC_REQUEST = ".sync-request"
 SYNC_CLAIM = ".sync-request.processing"
 RUN_RETRY_PREFIX = ".run-retry-"
+TRAINING_REQUEST_PREFIX = ".training-request-"
 HISTORY_WINDOWS = (42, 90, 180, 365)
 HEALTH_WINDOWS = (7, 14, 28, 90)
 
@@ -52,10 +53,22 @@ def run_retry_path(data: Path, activity_id: int) -> Path:
 
 
 def run_retry_requests(data: Path) -> Iterator[tuple[int, Path]]:
-    for path in sorted(data.glob(f"{RUN_RETRY_PREFIX}*")):
-        suffix = path.name.removeprefix(RUN_RETRY_PREFIX)
+    yield from activity_requests(data, RUN_RETRY_PREFIX)
+
+
+def training_request_path(data: Path, activity_id: int) -> Path:
+    return data / f"{TRAINING_REQUEST_PREFIX}{activity_id}"
+
+
+def activity_requests(data: Path, prefix: str) -> Iterator[tuple[int, Path]]:
+    for path in sorted(data.glob(f"{prefix}*")):
+        suffix = path.name.removeprefix(prefix)
         if re.fullmatch(r"[1-9][0-9]{0,18}", suffix) and (activity_id := int(suffix)) < 2**63:
             yield activity_id, path
+
+
+def next_training_request(data: Path) -> tuple[int, Path] | None:
+    return next(activity_requests(data, TRAINING_REQUEST_PREFIX), None)
 
 
 def operational_error_code(error: Exception) -> str:

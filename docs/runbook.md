@@ -52,7 +52,15 @@ Open **Health** in the dashboard navigation. Select a date and a history period 
 
 The page shows the available HRV, resting heart rate, sleep, Body Battery, stress, activity and other wellness measurements from the same private cache as MCP. Trend charts use separate scales for nightly HRV, sleep duration and Garmin's resting-or-minimum heart rate. **Daily readings** provides the underlying dates and values. Dashes indicate unavailable measurements. Today's totals can still change.
 
+Select a measurement to open its history. Use the date links or chart points to select a day. Nightly HRV shows the rolling average and available Garmin baseline limits. Sleep history shows phase duration per night. Heart rate and Body Battery show available timestamped readings and links to activities on that date.
+
 For weight, the daily view shows the latest weigh-in synced to Garmin Connect for the selected date. The weight chart uses those daily measurements and leaves gaps on days without a weigh-in.
+
+## Training comparisons
+
+Select a week in **Weekly training** to open its totals by sport and activity links. Training load is a sum of the Garmin scores available for individual activities. Its contributor count shows how many recorded activities supplied a score. Use **Import activities** to retrieve available scores for older activities. **Similar runs** links to matches in the preceding 42 days of the same Garmin run type, within 20% in distance and 10 bpm in average heart rate. The table shows available elevation gain and links to Health for each day.
+
+On an activity, select **Fetch training analysis** and refresh the page after the worker finishes. Time in each zone uses valid, timed heart rate samples and the current Garmin sport profile (or the configured default). The report shows its zone lookup time and sample coverage. Workout comparisons show plan steps and any FIT laps linked by the recorded workout step index. Automatic laps lacking a matching index are left out of the comparison. A FIT file or Garmin workout may be unavailable for an activity, including on earlier imports. Refresh a queued request to see progress or Garmin backoff.
 
 ## Operation and recovery
 
@@ -83,7 +91,7 @@ mkdir -p backups
   set -- analyzer.sqlite3
   for item in analyzer.sqlite3-wal exports coaching-prompt.md mcp-last-report-at \
     .enrichment-request .enrichment-request.processing .history-request-* \
-    .sync-request .sync-request.processing .run-retry-* .health-request-*; do
+    .sync-request .sync-request.processing .run-retry-* .health-request-* .training-request-*; do
     if [ -e "$item" ]; then set -- "$@" "$item"; fi
   done
   tar -cf - "$@"

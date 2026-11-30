@@ -25,6 +25,7 @@ from garmin_personal_api.errors import GarminPersonalApiError, HttpError
 from .config import AppError, Config
 from .health_data import DATASETS, SINGLE_DATE_METHODS, normalize_health
 from .normalize import Metrics, activity_metrics, number, rest_metrics
+from .training import workout_steps, zone_profiles
 from .util import parse_time, utcnow
 
 PAGE_SIZE = 99
@@ -63,6 +64,8 @@ class Source(Protocol):
     def details(self, activity_id: int, *, activity_kind: str | None = None) -> Metrics: ...
     def download(self, activity_id: int) -> bytes: ...
     def health(self, dataset: str, start: date, end: date) -> dict[str, dict[str, Any]]: ...
+    def heart_rate_zones(self) -> dict[str, list[int]]: ...
+    def workouts(self, activity_id: int) -> list[dict[str, Any]]: ...
 
 
 @contextmanager
@@ -316,6 +319,12 @@ class Garmin:
         args = (start,) if dataset in SINGLE_DATE_METHODS else (start, end)
         raw = self.call(partial(method, *args))
         return normalize_health(dataset, raw, start, end, ZoneInfo(self.config.timezone))
+
+    def heart_rate_zones(self) -> dict[str, list[int]]:
+        return zone_profiles(self.call(self.client.get_heart_rate_zones))
+
+    def workouts(self, activity_id: int) -> list[dict[str, Any]]:
+        return workout_steps(self.call(partial(self.client.get_activity_workouts, activity_id)))
 
 
 def activity_hierarchy(value: object) -> dict[str, str]:

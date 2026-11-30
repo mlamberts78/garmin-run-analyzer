@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from itertools import pairwise
@@ -49,16 +50,7 @@ def analyze(fit: FitRun, bin_seconds: int, run_type: str | None) -> dict[str, An
     stability: dict[int, Weighted] = defaultdict(Weighted)
     halves = [{key: Weighted() for key in ("speed_mps", "heart_rate_bpm")} for _ in range(2)]
     paired = [{key: Pair() for key in ("speed_mps", "power_w")} for _ in range(2)]
-    event_index = 0
-    timer_on = not events
-    for (left, values), (right, following) in pairwise(records):
-        while event_index < len(events) and events[event_index][0] <= left:
-            timer_on = events[event_index][1]
-            event_index += 1
-        if not timer_on or right - left > 10:
-            continue
-        if event_index < len(events):
-            right = min(right, events[event_index][0])
+    for left, right, values, following in recorded_intervals(records, events):
         for key, value in values.items():
             if key not in following:
                 continue
@@ -176,6 +168,37 @@ def analyze(fit: FitRun, bin_seconds: int, run_type: str | None) -> dict[str, An
     return {"coverage": coverage, "series": series, "trend": trend, "warnings": warnings}
 
 
+def recorded_intervals(
+    records: list[tuple[float, Metrics]], events: list[tuple[float, bool]]
+) -> Iterator[tuple[float, float, Metrics, Metrics]]:
+    event_index = 0
+    timer_on = not events
+    for (left, values), (right, following) in pairwise(records):
+        while event_index < len(events) and events[event_index][0] <= left:
+            timer_on = events[event_index][1]
+            event_index += 1
+        if not timer_on or right - left > 10:
+            continue
+        if event_index < len(events):
+            right = min(right, events[event_index][0])
+        if right > left:
+            yield left, right, values, following
+
+
+def comparable_pace(metrics: Metrics, other: Metrics) -> float | None:
+    distance, heart = metrics.get("distance_m"), metrics.get("heart_rate_bpm")
+    if (
+        distance
+        and heart is not None
+        and "distance_m" in other
+        and "heart_rate_bpm" in other
+        and abs(other["distance_m"] - distance) <= 0.2 * distance
+        and abs(other["heart_rate_bpm"] - heart) <= 10
+    ):
+        return pace(other.get("speed_mps"))
+    return None
+
+
 def history_for(
     start: datetime, kind: str, metrics: Metrics, history: list[tuple[datetime, str, Metrics]]
 ) -> dict[str, Any]:
@@ -196,19 +219,14 @@ def history_for(
                 "timer_s": rounded(sum(duration)) if duration else None,
             }
         )
-    distance, heart = metrics.get("distance_m"), metrics.get("heart_rate_bpm")
     similar = []
-    if distance and heart is not None:
-        for when, activity_type, values in history:
-            speed = values.get("speed_mps")
-            if (
-                start - timedelta(days=42) <= when < start
-                and activity_type == kind
-                and abs(values.get("distance_m", 0) - distance) <= 0.2 * distance
-                and abs(values.get("heart_rate_bpm", -100) - heart) <= 10
-                and (pace_value := pace(speed)) is not None
-            ):
-                similar.append((pace_value, values["heart_rate_bpm"]))
+    for when, activity_type, values in history:
+        if (
+            start - timedelta(days=42) <= when < start
+            and activity_type == kind
+            and (pace_value := comparable_pace(metrics, values)) is not None
+        ):
+            similar.append((pace_value, values["heart_rate_bpm"]))
     comparison = {
         "sample_count": len(similar),
         "median_pace_s_per_km": rounded(median(p for p, _ in similar)) if similar else None,

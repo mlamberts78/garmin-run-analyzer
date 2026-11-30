@@ -11,7 +11,7 @@ import zlib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as wait_for_futures
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from time import monotonic
@@ -33,6 +33,7 @@ class FitRun:
     records: list[tuple[float, Metrics]]
     events: list[tuple[float, bool]]
     interval_workout: bool
+    lap_step_indexes: list[int | None] = field(default_factory=list)
 
 
 def unpack(data: bytes, limit: int) -> bytes:
@@ -164,6 +165,7 @@ def decode(data: bytes, *, running: bool = True) -> FitRun:
     stream.seek(0)
     sessions: list[tuple[float, Metrics, bool]] = []
     laps: list[tuple[float, Metrics]] = []
+    lap_step_indexes: list[int | None] = []
     records: list[tuple[float, Metrics]] = []
     events: list[tuple[float, bool]] = []
     workout = False
@@ -184,6 +186,8 @@ def decode(data: bytes, *, running: bool = True) -> FitRun:
             )
         elif kind == 19 and (start := timestamp(message.get("start_time"))) is not None:
             laps.append((start, fit_metrics(message, summary=True, running=running)))
+            index = message.get("wkt_step_index")
+            lap_step_indexes.append(index if type(index) is int and 0 <= index < 4096 else None)
         elif kind == 20 and (when := timestamp(message.get("timestamp"))) is not None:
             records.append((when, fit_metrics(message, summary=False, running=running)))
         elif kind == 21:
@@ -210,7 +214,7 @@ def decode(data: bytes, *, running: bool = True) -> FitRun:
     start, summary, _ = sessions[0]
     if not all(key in summary for key in ("elapsed_s", "timer_s")):
         raise AppError("fit_invalid")
-    return FitRun(start, summary, laps, records, events, workout)
+    return FitRun(start, summary, laps, records, events, workout, lap_step_indexes)
 
 
 if __name__ == "__main__":

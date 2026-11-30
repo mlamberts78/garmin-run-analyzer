@@ -26,9 +26,11 @@ LIMITS: dict[str, tuple[float, float]] = {
     "vertical_ratio_pct": (0, 100),
     "aerobic_training_effect": (0, 5),
     "anaerobic_training_effect": (0, 5),
+    "activity_training_load": (0, 100000),
 }
 
 COMMON_REST = {
+    "activity_training_load": "activityTrainingLoad",
     "distance_m": "distance",
     "timer_s": "duration",
     "moving_s": "movingDuration",
@@ -127,7 +129,13 @@ def rest_metrics(values: dict[str, Any], *, details: bool = False) -> Metrics:
 
 def activity_metrics(values: dict[str, Any], *, rowing: bool, details: bool = False) -> Metrics:
     mapping = REST_DETAIL if details else REST_LIST
-    keys: tuple[str, ...] = ("distance_m", "timer_s", "heart_rate_bpm", "power_w")
+    keys: tuple[str, ...] = (
+        "distance_m",
+        "timer_s",
+        "heart_rate_bpm",
+        "power_w",
+        "activity_training_load",
+    )
     if details:
         keys += (
             "elapsed_s",

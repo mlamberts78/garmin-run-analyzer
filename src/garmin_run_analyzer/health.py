@@ -135,6 +135,9 @@ def comparison(
 def training_volume(rows: list[Any], start: datetime, end: datetime) -> dict[str, Any]:
     times = [row["timer_s"] for row in rows if row["timer_s"] is not None]
     distances = [row["running_distance_m"] for row in rows if row["running_distance_m"] is not None]
+    loads = [
+        row["activity_training_load"] for row in rows if row["activity_training_load"] is not None
+    ]
     return {
         "source": "local_activity_store",
         "start_time": start.isoformat(),
@@ -145,6 +148,8 @@ def training_volume(rows: list[Any], start: datetime, end: datetime) -> dict[str
         "run_count": sum(row["is_run"] for row in rows),
         "running_distance_m": rounded(sum(distances)) if distances else None,
         "distance_run_count": len(distances),
+        "activity_training_load_sum": rounded(sum(loads)) if loads else None,
+        "load_activity_count": len(loads),
     }
 
 

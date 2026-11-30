@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+from bisect import bisect_right
+from itertools import pairwise
+from typing import Any
+
+from .analysis import recorded_intervals
+from .config import AppError
+from .fit import FitRun
+from .normalize import number, pace, rounded
+
+ZONE_SPORTS = {"DEFAULT", "RUNNING", "CYCLING", "SWIMMING", "ROWING"}
+INTENSITIES = {"ACTIVE", "WARMUP", "COOLDOWN", "REST", "RECOVERY", "INTERVAL", "OTHER"}
+DURATIONS = {"TIME", "DISTANCE", "REPS", "OPEN", "REPEAT_UNTIL_STEPS_CMPLT"}
+TARGETS = {"OPEN", "SPEED", "POWER", "HEART_RATE", "CADENCE", "SWIM_STROKE"}
+
+
+def zone_profiles(raw: object) -> dict[str, list[int]]:
+    if not isinstance(raw, list) or len(raw) > 30:
+        raise AppError("invalid_garmin_zones")
+    result = {}
+    for row in raw:
+        if not isinstance(row, dict) or row.get("sport") not in tuple(ZONE_SPORTS):
+            continue
+        bounds = [
+            value
+            for i in range(1, 6)
+            if type(value := row.get(f"zone{i}Floor")) is int and 1 <= value <= 255
+        ]
+        if len(bounds) == 5 and all(left < right for left, right in pairwise(bounds)):
+            result[row["sport"]] = bounds
+    return result
+
+
+def zone_sport(kind: str, running: bool) -> str:
+    if running:
+        return "RUNNING"
+    if "cycling" in kind or kind.endswith("_biking"):
+        return "CYCLING"
+    if "swimming" in kind:
+        return "SWIMMING"
+    if kind in {"rowing", "indoor_rowing"}:
+        return "ROWING"
+    return "DEFAULT"
+
+
+def time_in_zones(fit: FitRun, floors: list[int]) -> list[float]:
+    finish = fit.start + fit.summary["elapsed_s"]
+    records = sorted({t: values for t, values in fit.records if fit.start <= t <= finish}.items())
+    events = sorted(
+        ((t, state) for t, state in fit.events if fit.start <= t <= finish),
+        key=lambda event: event[0],
+    )
+    seconds = [0.0] * 6
+    for left, right, values, following in recorded_intervals(records, events):
+        if "heart_rate_bpm" in values and "heart_rate_bpm" in following:
+            zone = bisect_right(floors, values["heart_rate_bpm"])
+            seconds[zone] += right - left
+    return [rounded(value) for value in seconds]
+
+
+def workout_steps(raw: object) -> list[dict[str, Any]]:
+    if not isinstance(raw, list) or len(raw) > 16:
+        raise AppError("invalid_garmin_workout")
+    workouts = []
+    for workout in raw:
+        if not isinstance(workout, dict) or not isinstance(steps := workout.get("steps"), list):
+            continue
+        if len(steps) > 300:
+            raise AppError("workout_steps_limit")
+        selected = {}
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            index = step.get("stepIndex")
+            if type(index) is not int or not 0 <= index < 4096:
+                continue
+            duration_type = step.get("durationType")
+            target_type = step.get("targetType")
+            intensity = step.get("intensity")
+            selected[index] = {
+                "index": index,
+                "intensity": intensity if intensity in tuple(INTENSITIES) else None,
+                "duration_type": duration_type if duration_type in tuple(DURATIONS) else None,
+                "duration": number(step.get("durationValue"), 0, 100000),
+                "target_type": target_type if target_type in tuple(TARGETS) else None,
+                "target": number(step.get("targetValue"), 0, 100000),
+                "low": number(step.get("targetValueLow"), 0, 10000),
+                "high": number(step.get("targetValueHigh"), 0, 10000),
+            }
+        if selected:
+            sport = workout.get("sport")
+            workouts.append(
+                {
+                    "sport": sport if sport in tuple(ZONE_SPORTS) else None,
+                    "steps": [selected[index] for index in sorted(selected)],
+                }
+            )
+    return workouts
+
+
+def workout_laps(fit: FitRun, workouts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if len(workouts) != 1:
+        return []
+    steps = {
+        step["index"]
+        for step in workouts[0]["steps"]
+        if step["duration_type"] != "REPEAT_UNTIL_STEPS_CMPLT"
+    }
+    finish = fit.start + fit.summary["elapsed_s"]
+    candidates = sorted(zip(fit.laps, fit.lap_step_indexes), key=lambda row: row[0][0])
+    laps = []
+    for lap_no, ((start, metrics), step) in enumerate(
+        ((lap, index) for lap, index in candidates if fit.start <= lap[0] <= finish), 1
+    ):
+        if step not in steps:
+            continue
+        elapsed = metrics.get("timer_s")
+        speed = metrics.get("speed_mps")
+        if speed is None and elapsed and "distance_m" in metrics:
+            speed = metrics["distance_m"] / elapsed
+        laps.append(
+            {
+                "lap": lap_no,
+                "step": step,
+                "timer_s": elapsed,
+                "distance_m": metrics.get("distance_m"),
+                "pace_s_per_km": pace(speed),
+                "speed_mps": speed,
+                "heart_rate_bpm": metrics.get("heart_rate_bpm"),
+                "power_w": metrics.get("power_w"),
+            }
+        )
+    return laps

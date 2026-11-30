@@ -325,6 +325,15 @@
     "measurement": {
       "type": "object",
       "properties": {
+        "activity_training_load": {
+          "type": "object",
+          "properties": {
+            "value": {"type": "number", "minimum": 0, "maximum": 100000},
+            "source": {"const": "garmin_rest"}
+          },
+          "required": ["value", "source"],
+          "additionalProperties": false
+        },
         "distance_m": {
           "type": "object",
           "properties": {

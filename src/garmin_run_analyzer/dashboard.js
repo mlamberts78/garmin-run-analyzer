@@ -137,12 +137,12 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
 }
 
 for (const chart of document.querySelectorAll("[data-health-chart]")) {
-  const { points, start, end } = JSON.parse(chart.dataset.healthChart);
+  const { points, start, end, links = [], overlays = [], markers = [], stacks = [] } = JSON.parse(chart.dataset.healthChart);
   const canvas = chart.querySelector("canvas");
   const context = canvas?.getContext("2d");
   if (!context) continue;
-  const readings = points.filter((point) => point !== null);
-  const low = Math.min(...readings);
+  const readings = [points, ...overlays].flat().filter((point) => point !== null);
+  const low = stacks.length ? 0 : Math.min(...readings);
   const high = Math.max(...readings);
   const padding = Math.max(0.1, (high - low) * 0.1);
 
@@ -169,21 +169,63 @@ for (const chart of document.querySelectorAll("[data-health-chart]")) {
       context.stroke();
     }
     context.textAlign = "left";
-    context.fillText(start.slice(5), left, height - 6);
+    context.fillText(start.length === 10 ? start.slice(5) : start, left, height - 6);
     context.textAlign = "right";
-    context.fillText(end.slice(5), right, height - 6);
-    context.fillStyle = "#74efbf";
-    context.strokeStyle = "#74efbf";
-    context.lineWidth = 1.5;
-    points.forEach((value, index) => {
-      if (value === null) return;
-      if (index > 0 && points[index - 1] !== null) {
-        context.beginPath();
-        context.moveTo(x(index - 1), y(points[index - 1]));
-        context.lineTo(x(index), y(value));
-        context.stroke();
+    context.fillText(end.length === 10 ? end.slice(5) : end, right, height - 6);
+
+    context.strokeStyle = "#7994a6";
+    context.setLineDash([3, 4]);
+    for (const [index] of markers) {
+      context.beginPath();
+      context.moveTo(x(index), 9);
+      context.lineTo(x(index), bottom);
+      context.stroke();
+    }
+    function plot(values, color, dashed, showPoints) {
+      context.strokeStyle = color;
+      context.fillStyle = color;
+      context.setLineDash(dashed ? [3, 4] : []);
+      values.forEach((value, index) => {
+        if (value === null) return;
+        if (index > 0 && values[index - 1] !== null) {
+          context.beginPath();
+          context.moveTo(x(index - 1), y(values[index - 1]));
+          context.lineTo(x(index), y(value));
+          context.stroke();
+        }
+        if (showPoints) context.fillRect(x(index) - 1.5, y(value) - 1.5, 3, 3);
+      });
+    }
+    overlays.forEach((values, index) => plot(values, index === 0 ? "#ffda8f" : "#7994a6", index !== 0, false));
+    if (stacks.length) {
+      const barWidth = Math.max(2, Math.min(20, (right - left) / points.length * 0.7));
+      const colors = ["#78aaff", "#74efbf", "#caafff", "#ffda8f"];
+      stacks.forEach((stage, index) => {
+        if (!stage) return;
+        let total = 0;
+        stage.forEach((value, phase) => {
+          context.fillStyle = colors[phase];
+          context.fillRect(x(index) - barWidth / 2, y(total + value), barWidth, y(total) - y(total + value));
+          total += value;
+        });
+      });
+    } else {
+      plot(points, "#74efbf", false, true);
+    }
+  }
+
+  if (links.length || markers.length) {
+    canvas.classList.add("clickable-chart");
+    canvas.addEventListener("click", (event) => {
+      const bounds = canvas.getBoundingClientRect();
+      const index = (event.clientX - bounds.left - 34) * (points.length - 1) / (bounds.width - 44);
+      if (markers.length) {
+        const marker = markers.find(([position]) => Math.abs(position - index) < 8 * points.length / (bounds.width - 44));
+        if (marker) window.location.assign(marker[1]);
+      } else {
+        const selected = Math.round(index);
+        if (links[selected] && points[selected] !== null) window.location.assign(links[selected]);
       }
-      context.fillRect(x(index) - 1.5, y(value) - 1.5, 3, 3);
     });
   }
 
