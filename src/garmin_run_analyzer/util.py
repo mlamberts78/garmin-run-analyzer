@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 from collections.abc import Iterator
@@ -15,15 +16,22 @@ from .config import AppError
 ENRICHMENT_REQUEST = ".enrichment-request"
 ENRICHMENT_CLAIM = ".enrichment-request.processing"
 COACHING_REQUEST_PREFIX = ".coaching-request-"
+COACHING_REQUEST_NAME = re.compile(r"([1-9][0-9]{0,18})(?:-([0-9]{1,19}))?")
 
 
-def coaching_request_files(data: Path) -> Iterator[tuple[int, Path]]:
+def coaching_request_path(data: Path, activity_id: int, generation: int | None) -> Path:
+    suffix = "" if generation is None else f"-{generation}"
+    return data / f"{COACHING_REQUEST_PREFIX}{activity_id}{suffix}"
+
+
+def coaching_request_files(data: Path) -> Iterator[tuple[int, int | None, Path]]:
     for path in data.glob(f"{COACHING_REQUEST_PREFIX}*"):
-        suffix = path.name.removeprefix(COACHING_REQUEST_PREFIX)
-        if suffix.isascii() and suffix.isdecimal() and len(suffix) <= 19:
-            activity_id = int(suffix)
-            if 0 < activity_id < 2**63:
-                yield activity_id, path
+        match = COACHING_REQUEST_NAME.fullmatch(path.name.removeprefix(COACHING_REQUEST_PREFIX))
+        if match:
+            activity_id = int(match[1])
+            generation = int(match[2]) if match[2] else None
+            if activity_id < 2**63 and (generation is None or generation < 2**63 - 1):
+                yield activity_id, generation, path
 
 
 def operational_error_code(error: Exception) -> str:

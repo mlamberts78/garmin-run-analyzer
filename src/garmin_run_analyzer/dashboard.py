@@ -23,10 +23,10 @@ from .config import AppError, Config
 from .normalize import pace
 from .store import open_store
 from .util import (
-    COACHING_REQUEST_PREFIX,
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
     atomic_write,
+    coaching_request_path,
     operational_error_code,
 )
 
@@ -229,7 +229,13 @@ def coaching_panel(
 ) -> str:
     state = run["state"]
     action = ""
-    if state == "sent":
+    if requested and mode == "smtp" and state != "pending":
+        status = (
+            "Coaching requested. Email is waiting for the Garmin detail import."
+            if run["completed"] is None
+            else "Coaching requested. Waiting for the worker to queue the email."
+        )
+    elif state == "sent":
         status = "Email accepted by the mail server. Check ChatGPT Work → Scheduled for the coaching result if your task is configured."
     elif state in {"pending", "failed"}:
         status = "Email queued." if state == "pending" else "Email delivery failed."
@@ -244,22 +250,22 @@ def coaching_panel(
         ):
             status += f" Next attempt after {retry}."
     elif mode == "smtp":
-        if requested and run["completed"] is None:
-            status = "Coaching requested. Email is waiting for the Garmin detail import."
-        elif requested:
-            status = "Coaching requested. Waiting for the worker to queue the email."
-        elif run["completed"] is None:
-            status = (
-                "Run details are being fetched. Request coaching when the updated report is ready."
-            )
-        else:
-            status = "Send this run’s current report to your inbox for your ChatGPT Work task."
-            action = f'''<form method="post" action="/runs/{activity_id}/coach">
-<input type="hidden" name="csrf" value="{text(csrf)}"><button type="submit">Request coaching by email</button></form>'''
+        status = "Send this run’s current report to your inbox for your ChatGPT Work task."
     elif mode == "local":
         status = "Email is disabled in local mode."
     else:
         status = "The worker has yet to report its delivery mode."
+    if mode == "smtp" and state != "pending" and not requested:
+        label = {
+            "sent": "Send coaching email again",
+            "failed": "Retry coaching email",
+        }.get(state, "Request coaching by email")
+        generation = "" if run["generation"] is None else text(run["generation"])
+        action = f'''<form method="post" action="/runs/{activity_id}/coach">
+<input type="hidden" name="csrf" value="{text(csrf)}">
+<input type="hidden" name="generation" value="{generation}"><button type="submit">{label}</button></form>'''
+        if run["completed"] is None:
+            status += " Email will wait for the updated Garmin report."
     return f"""<section class="panel"><h2>Coaching</h2><p>{text(status)}</p>{action}
 <p class="muted">You can also download this run’s JSON and give it to ChatGPT with your <a href="/prompt">saved coaching prompt</a>. Coaching feedback stays in ChatGPT.</p></section>"""
 
@@ -563,7 +569,7 @@ class Handler(BaseHTTPRequestHandler):
                 activity_id,
                 run,
                 mode,
-                (data / f"{COACHING_REQUEST_PREFIX}{activity_id}").is_file(),
+                coaching_request_path(data, activity_id, run["generation"]).is_file(),
                 self.server.csrf,
                 zone,
             )
@@ -625,7 +631,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.enrich()
                 return
             if run_action:
-                self.request_coaching(int(run_action[1]))
+                self.request_coaching(int(run_action[1]), form.get("generation", [""])[0])
                 return
             new_prompt = form["prompt"][0].replace("\r\n", "\n")
             if not new_prompt.endswith("\n"):
@@ -664,7 +670,7 @@ class Handler(BaseHTTPRequestHandler):
             atomic_write(data / ENRICHMENT_REQUEST, "")
         self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/?details=queued"})
 
-    def request_coaching(self, activity_id: int) -> None:
+    def request_coaching(self, activity_id: int, generation: str) -> None:
         data = self.server.config.data
         if activity_id >= 2**63 or not (data / "analyzer.sqlite3").is_file():
             self.not_found()
@@ -676,17 +682,18 @@ class Handler(BaseHTTPRequestHandler):
             self.not_found()
             return
         location = f"/runs/{activity_id}"
-        if run["state"] is None:
-            if mode != "smtp" or run["completed"] is None:
+        current = run["generation"]
+        if run["state"] != "pending" and generation == ("" if current is None else str(current)):
+            if mode != "smtp":
                 self.reply(
                     layout(
                         "Coaching unavailable",
-                        f'<h1>Coaching request unavailable</h1><p>Coaching email requires SMTP mode and a finished run import.</p><a href="{location}">Return to run</a>',
+                        f'<h1>Coaching request unavailable</h1><p>Coaching email requires SMTP mode.</p><a href="{location}">Return to run</a>',
                     ),
                     status=HTTPStatus.CONFLICT,
                 )
                 return
-            marker = data / f"{COACHING_REQUEST_PREFIX}{activity_id}"
+            marker = coaching_request_path(data, activity_id, current)
             if not marker.is_file():
                 atomic_write(marker, "")
         self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": location})

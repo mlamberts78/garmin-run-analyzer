@@ -219,10 +219,11 @@ class Worker:
                         "UPDATE outbox SET attempts=?,next_attempt=? WHERE activity_id=? AND version=?",
                         (attempt, self.clock().timestamp() + delay, *key),
                     )
+                resend = f"-r{row['generation']}" if row["generation"] else ""
                 self.transport.send(
                     f"GARMIN-RUN {key[0]}",
                     body,
-                    f"<garmin-run-{key[0]}-v{key[1]}@garmin-run-analyzer.invalid>",
+                    f"<garmin-run-{key[0]}-v{key[1]}{resend}@garmin-run-analyzer.invalid>",
                 )
             except AppError as exc:
                 successful = False
@@ -276,9 +277,11 @@ class Worker:
                 self.store.set_meta("delivery_mode", self.cfg.mode)
 
     def queue_requested_coaching(self, now: float) -> None:
-        for activity_id, path in coaching_request_files(self.cfg.data):
+        for activity_id, generation, path in coaching_request_files(self.cfg.data):
             self.wait(0)
-            if self.cfg.mode == "local" or self.store.handle_coaching_request(activity_id, now):
+            if self.cfg.mode == "local" or self.store.handle_coaching_request(
+                activity_id, now, generation
+            ):
                 path.unlink(missing_ok=True)
 
     def export_and_deliver(self) -> bool:

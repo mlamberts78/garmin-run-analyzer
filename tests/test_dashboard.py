@@ -223,9 +223,25 @@ def test_dashboard_requests_coaching_only_for_a_stored_run_in_smtp_mode(tmp_path
         assert request(server, action, body=form)[0] == 303 and not marker.exists()
         with open_store(tmp_path, write=True) as store, store.db:
             store.db.execute("UPDATE outbox SET state='failed',error='smtp_status_534'")
-        assert "smtp_status_534" in request(server, location)[2]
+        page = request(server, location)[2]
+        assert "smtp_status_534" in page and "Retry coaching email" in page
         with open_store(tmp_path, write=True) as store, store.db:
             store.db.execute("UPDATE outbox SET state='sent',error=NULL")
         page = request(server, location)[2]
         assert "Email accepted by the mail server" in page and "Scheduled" in page
-        assert "Request coaching by email" not in page
+        assert "Send coaching email again" in page and 'name="generation" value="0"' in page
+        resend_marker = tmp_path / f"{COACHING_REQUEST_PREFIX}{run.id}-0"
+        assert request(server, action, body=form)[0] == 303 and not resend_marker.exists()
+        resend_form = {**form, "generation": "0"}
+        assert request(server, action, body=resend_form, origin="http://outside.invalid")[0] == 403
+        assert not resend_marker.exists()
+        assert request(server, action, body=resend_form)[0] == 303 and resend_marker.exists()
+        page = request(server, location)[2]
+        assert "Coaching requested" in page and "Send coaching email again" not in page
+        with open_store(tmp_path, write=True) as store:
+            assert store.handle_coaching_request(run.id, now, 0)
+        resend_marker.unlink()
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.db.execute("UPDATE outbox SET state='sent'")
+        assert request(server, action, body=resend_form)[0] == 303 and not resend_marker.exists()
+        assert 'name="generation" value="1"' in request(server, location)[2]

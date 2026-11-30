@@ -48,6 +48,7 @@ MIGRATIONS = (
     CREATE TABLE errors (id INTEGER PRIMARY KEY, occurred REAL NOT NULL, stage TEXT NOT NULL,
                          code TEXT NOT NULL);
     """,
+    "ALTER TABLE outbox ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
 )
 
 SUMMARY_ONLY = (
@@ -193,7 +194,8 @@ class Store:
     def run_export(self, activity_id: int) -> sqlite3.Row | None:
         row: sqlite3.Row | None = self.db.execute(
             """SELECT activities.payload, activities.completed, activities.next_attempt AS details_retry_at,
-                      outbox.state, outbox.error, outbox.next_attempt AS delivery_retry_at
+                      outbox.state, outbox.error, outbox.generation,
+                      outbox.next_attempt AS delivery_retry_at
                FROM activities LEFT JOIN outbox
                  ON outbox.activity_id=activities.id AND outbox.version=?
                WHERE activities.id=? AND activities.exported=1 AND activities.payload IS NOT NULL""",
@@ -205,7 +207,7 @@ class Store:
         row = self.run_export(activity_id)
         return str(row["payload"]) if row is not None else None
 
-    def handle_coaching_request(self, activity_id: int, now: float) -> bool:
+    def handle_coaching_request(self, activity_id: int, now: float, generation: int | None) -> bool:
         row = self.db.execute(
             "SELECT completed,exported FROM activities WHERE id=? AND payload IS NOT NULL",
             (activity_id,),
@@ -215,7 +217,16 @@ class Store:
         if row["completed"] is None or not row["exported"]:
             return False
         with self.db:
-            self.queue(activity_id, now)
+            if generation is None:
+                self.queue(activity_id, now)
+            else:
+                self.db.execute(
+                    """UPDATE outbox SET generation=generation+1, queued=?, state='pending',
+                              next_attempt=0, attempts=0, error=NULL, sent=NULL
+                       WHERE activity_id=? AND version=? AND generation=?
+                         AND state IN ('sent','failed')""",
+                    (now, activity_id, VERSION, generation),
+                )
         return True
 
     def queue_latest(self, now: float) -> tuple[int, bool]:

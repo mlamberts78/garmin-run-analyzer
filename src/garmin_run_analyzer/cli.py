@@ -222,7 +222,7 @@ def preview(cfg: Config, stop: Stop) -> None:
 def dashboard_requests(data: Path) -> set[tuple[Path, int]]:
     requests = set()
     for path in chain(
-        (data / ENRICHMENT_REQUEST,), (path for _, path in coaching_request_files(data))
+        (data / ENRICHMENT_REQUEST,), (path for _, _, path in coaching_request_files(data))
     ):
         try:
             requests.add((path, path.stat().st_mtime_ns))

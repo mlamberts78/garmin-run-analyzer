@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -18,11 +19,12 @@ from garmin_run_analyzer import cli
 from garmin_run_analyzer.cli import main
 from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Run
-from garmin_run_analyzer.store import open_store
+from garmin_run_analyzer.store import MIGRATIONS, open_store
 from garmin_run_analyzer.util import (
     COACHING_REQUEST_PREFIX,
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
+    coaching_request_path,
     process_lock,
     utcnow,
 )
@@ -408,6 +410,58 @@ def test_local_mode_discards_unqueued_coaching_request(tmp_path):
         assert store.meta("delivery_mode") == "local" and not request.exists()
         assert Worker(cfg, store, src, mail, lambda _: None, clock).once()
         assert store.run_export(1)["state"] is None and not mail.calls
+
+
+def test_coaching_resend_is_distinct_from_delivery_retry_and_request_replay(tmp_path):
+    cfg = Config(data=tmp_path, mode="smtp")
+    clock, src, mail = Clock(START), Source(), Mail()
+    src.runs = [Run(1, "running", START - timedelta(days=1), {})]
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, src, mail, lambda _: None, clock)
+        worker.bootstrap(42)
+        original = coaching_request_path(tmp_path, 1, None)
+        original.touch()
+        worker.process_dashboard_requests()
+        first = mail.calls[0]
+        resend = coaching_request_path(tmp_path, 1, 0)
+        resend.touch()
+        mail.fail = True
+        worker.process_dashboard_requests()
+        second = mail.calls[1]
+        assert first[:2] == second[:2] and first[2] != second[2]
+        assert store.run_export(1)["state"] == "pending"
+        mail.fail = False
+        clock.now += timedelta(minutes=2)
+        assert worker.deliver(clock.now.timestamp())
+        assert mail.calls[2] == second
+        assert store.run_export(1)["state"] == "sent"
+
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, src, mail, lambda _: None, clock)
+        resend.touch()  # Replay the previous click after a crash or stale submission.
+        original.touch()  # Legacy first-send markers stay idempotent.
+        worker.process_dashboard_requests()
+        assert len(mail.calls) == 3 and not resend.exists() and not original.exists()
+        coaching_request_path(tmp_path, 1, 1).touch()
+        worker.process_dashboard_requests()
+        assert len(mail.calls) == 4 and len({call[2] for call in mail.calls}) == 3
+        assert store.run_export(1)["generation"] == 2
+
+
+def test_outbox_upgrade_preserves_previously_sent_row(tmp_path):
+    path = tmp_path / "analyzer.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.executescript(MIGRATIONS[0] + "PRAGMA user_version=1;")
+        db.execute(
+            "INSERT INTO activities(id,kind,started,discovered,auto_mail) VALUES (1,'running',1,1,0)"
+        )
+        db.execute(
+            "INSERT INTO outbox(activity_id,version,queued,state,sent) VALUES (1,1,1,'sent',2)"
+        )
+    db.close()
+    with open_store(tmp_path, write=True) as store:
+        row = store.db.execute("SELECT state,sent,generation FROM outbox").fetchone()
+        assert tuple(row) == ("sent", 2, 0)
 
 
 def test_smtp_contention_defers_without_consuming_delivery_attempt(tmp_path, monkeypatch):
