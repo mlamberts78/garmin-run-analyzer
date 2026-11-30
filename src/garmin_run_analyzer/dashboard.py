@@ -55,7 +55,7 @@ TUNNEL_STATES = {
 FORM_BYTES = 1024
 RUN_PATH = re.compile(r"/runs/([1-9][0-9]{0,18})(\.json)?")
 ACTIVITY_PATH = re.compile(r"/activities/([1-9][0-9]{0,18})")
-RETRY_PATH = re.compile(r"/runs/([1-9][0-9]{0,18})/retry")
+RETRY_PATH = re.compile(r"/(runs|activities)/([1-9][0-9]{0,18})/retry")
 HOST = re.compile(r"(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::[0-9]{1,5})?", re.IGNORECASE)
 RUN_NAMES = {
     "running": "Run",
@@ -141,6 +141,7 @@ def overview(
     zone = ZoneInfo(config.timezone)
     runs = []
     summary_count = 0
+    activity_summary_count = 0
     latest = None
     weeks = ""
     if status["initialized"]:
@@ -149,6 +150,7 @@ def overview(
                 page_size + 1, (page - 1) * page_size, data_quality, include_other=True
             )
             summary_count = store.enrichable_count()
+            activity_summary_count = store.activity_enrichable_count()
             latest = store.latest_run_state()
             weeks = weekly_overview(store, zone)
     condition = status["worker"] if status["initialized"] else "bootstrap_required"
@@ -242,10 +244,11 @@ def overview(
     action = ""
     if requests["details"]:
         action = '<p class="muted" role="status">Historical details requested. Waiting for the worker to start.</p>'
-    elif summary_count:
+    elif summary_count or activity_summary_count:
+        label = "Fetch activity details" if activity_summary_count else "Fetch run details"
         action = f'''<form method="post" action="/enrich">
 <input type="hidden" name="csrf" value="{text(csrf)}">
-<button type="submit">Fetch run details ({summary_count})</button></form>
+<button type="submit">{label} ({summary_count + activity_summary_count})</button></form>
 <p class="muted">Retrieve available laps and recording samples for historical summaries.</p>'''
     if counts["awaiting_details"]:
         action += f'<p class="muted" role="status">Historical runs awaiting details: {counts["awaiting_details"]}. Open a run for its status.</p>'
@@ -295,7 +298,7 @@ def history_panel(status: dict[str, Any], csrf: str, zone: ZoneInfo, details: st
 <input type="hidden" name="csrf" value="{text(csrf)}"><label>Period <select name="days">{options}</select></label>
 <button type="submit">Import activities</button></form>
 <p class="muted">Add activity summaries from the selected period.</p><p class="muted" role="status">{text(note)}</p></div>
-<div><h3>Run details</h3>{details or '<p class="muted">No historical summaries are waiting for a detail request.</p>'}</div>
+<div><h3>Activity details</h3>{details or '<p class="muted">No historical summaries are waiting for a detail request.</p>'}</div>
 </div></section>'''
 
 
@@ -377,16 +380,23 @@ def activity_name(kind: str) -> str:
     return RUN_NAMES.get(kind, kind.replace("_", " ").capitalize())
 
 
-def activity_detail(activity: sqlite3.Row, zone: ZoneInfo) -> str:
+def activity_detail(activity: sqlite3.Row, zone: ZoneInfo, import_status: str) -> str:
     activity_id = activity["id"]
     title = activity_name(activity["kind"])
     start = datetime.fromtimestamp(activity["started"], UTC).isoformat()
-    metrics = json.loads(activity["metrics"])
+    report = json.loads(activity["payload"]) if activity["payload"] else None
+    metrics = report["metrics"] if report else json.loads(activity["metrics"])
     fields = (
         ("Distance", "distance_m", distance),
         ("Timer time", "timer_s", duration),
+        ("Moving time", "moving_s", duration),
+        ("Elapsed time", "elapsed_s", duration),
         ("Average heart rate", "heart_rate_bpm", lambda n: measure(n, "bpm")),
+        ("Maximum heart rate", "max_heart_rate_bpm", lambda n: measure(n, "bpm")),
         ("Average power", "power_w", lambda n: measure(n, "W")),
+        ("Maximum power", "max_power_w", lambda n: measure(n, "W")),
+        ("Elevation gain", "elevation_gain_m", lambda n: measure(n, "m")),
+        ("Elevation loss", "elevation_loss_m", lambda n: measure(n, "m")),
         ("Stroke rate", "stroke_rate_spm", lambda n: measure(n, "spm")),
     )
     summary = "".join(
@@ -399,16 +409,28 @@ def activity_detail(activity: sqlite3.Row, zone: ZoneInfo) -> str:
         if summary
         else '<p class="muted">No measurements available.</p>'
     )
+    recordings = ""
+    if report:
+        recordings = (
+            timeline(report, running=False)
+            + lap_panel(report)
+            + recording_table(report, running=False)
+        )
+        if "no_fit_records" in report["warnings"]:
+            recordings = (
+                '<p class="message">The FIT file contains no usable laps or recording samples.</p>'
+                + recordings
+            )
     return layout(
         title,
         f"""<a class="back" href="/">All activities</a><div class="heading"><div><h1>{text(title)}</h1>
 <p class="muted">{text(clock_time(start, zone))} · Activity {activity_id}</p></div>
-<a class="button secondary" href="/activities/{activity_id}">Refresh</a></div>
-<section class="panel"><h2>Garmin summary</h2>{measurements}</section>""",
+<a class="button secondary" href="/activities/{activity_id}">Refresh</a></div>{import_status}
+<section class="panel"><h2>Measurements</h2>{measurements}</section>{recordings}""",
     )
 
 
-def run_timeline(payload: dict[str, Any]) -> str:
+def timeline(payload: dict[str, Any], *, running: bool = True) -> str:
     series = payload["time_series"]
     points = []
     for row in series["bins"]:
@@ -416,7 +438,7 @@ def run_timeline(payload: dict[str, Any]) -> str:
         points.append(
             [
                 row["offset_s"],
-                pace(values.get("speed_mps")),
+                pace(values.get("speed_mps")) if running else None,
                 values.get("heart_rate_bpm"),
                 values.get("power_w"),
             ]
@@ -440,8 +462,9 @@ def run_timeline(payload: dict[str, Any]) -> str:
         )
     )
     lap_note = " Dashed lines mark lap starts." if payload["laps"] else ""
+    title = "Run timeline" if running else "Activity timeline"
     return f'''<section class="panel timeline" data-timeline="{data}" hidden>
-<h2>Run timeline</h2><p class="muted">{series["bin_s"]}-second recording bins.{lap_note}</p>
+<h2>{title}</h2><p class="muted">{series["bin_s"]}-second recording bins.{lap_note}</p>
 <output class="timeline-value" aria-live="polite">Point at a chart or use the arrow keys to inspect a sample.</output>
 {plots}</section><script src="/dashboard.js" defer></script>'''
 
@@ -454,27 +477,79 @@ def import_panel(
     requested: bool,
     garmin_retry_at: float,
     listing_error: str | None,
+    running: bool = True,
 ) -> str:
-    status = run_quality(run)
+    pending = run["completed"] is None if running else run["details_retry_at"] is not None
+    if running:
+        status = run_quality(run)
+    elif pending:
+        status = "Details queued"
+    elif run["payload"] is None:
+        status = "Summary only"
+    else:
+        status = "Partial data" if run["retryable"] else "Full report"
     notes = []
     if requested:
         status = "Retry requested"
-    elif run["completed"] is None and run["exported"]:
+    elif pending and (not running or run["exported"]):
         notes.append("Historical details queued. The summary remains available during import.")
     if run["import_error"]:
         stage = {"fit": "FIT", "details": "Garmin details"}.get(run["import_stage"], "Import")
         notes.append(f"{stage} error {run['import_error']}.")
-    if requested or run["completed"] is None:
-        if retry := retry_time(max(run["details_retry_at"], garmin_retry_at), zone):
+    if requested or pending:
+        if retry := retry_time(max(run["details_retry_at"] or 0, garmin_retry_at), zone):
             notes.append(f"Next attempt after {retry}.")
         if listing_error and listing_error != run["import_error"]:
             notes.append(f"Last Garmin listing error {listing_error}.")
     action = ""
-    if run["retryable"] and not requested:
-        action = f'''<form method="post" action="/runs/{run["id"]}/retry">
-<input type="hidden" name="csrf" value="{text(csrf)}"><button type="submit">Retry run import</button></form>'''
+    if run["retryable"] and not requested and (running or not pending):
+        path = "runs" if running else "activities"
+        label = "Retry run import" if running else "Fetch activity details"
+        action = f'''<form method="post" action="/{path}/{run["id"]}/retry">
+<input type="hidden" name="csrf" value="{text(csrf)}"><button type="submit">{label}</button></form>'''
     return f"""<section class="panel import-state"><div class="heading"><div><h2>Import status</h2>
 <p>{text(status)}</p></div>{action}</div><p class="muted">{text(" ".join(notes))}</p></section>"""
+
+
+def lap_panel(payload: dict[str, Any]) -> str:
+    laps = [
+        (
+            text(lap["index"]),
+            duration(lap["offset_s"]),
+            distance(lap["metrics"].get("distance_m")),
+            duration(lap["metrics"].get("timer_s")),
+            measure(lap["metrics"].get("heart_rate_bpm"), "bpm"),
+        )
+        for lap in payload["laps"]
+    ]
+    view = (
+        table(("Lap", "Start", "Distance", "Timer", "Heart rate"), laps)
+        if laps
+        else '<p class="muted">No lap data.</p>'
+    )
+    return f'<details class="panel"><summary>Laps ({len(laps)})</summary>{view}</details>'
+
+
+def recording_table(payload: dict[str, Any], *, running: bool = True) -> str:
+    series = payload["time_series"]["bins"]
+    fields: tuple[str, ...] = ("Offset", "Speed", "Heart rate", "Power")
+    if running:
+        fields += ("Cadence",)
+    bins = []
+    for row in series[:300]:
+        values = row["values"]
+        cells = (
+            duration(row["offset_s"]),
+            measure(values.get("speed_mps"), "m/s", 2),
+            measure(values.get("heart_rate_bpm"), "bpm"),
+            measure(values.get("power_w"), "W"),
+        )
+        bins.append(cells + (measure(values.get("cadence_spm"), "spm"),) if running else cells)
+    view = table(fields, bins) if bins else '<p class="muted">No recording samples.</p>'
+    if len(series) > len(bins):
+        note = " Download JSON for the full series." if running else ""
+        view += f'<p class="muted">Showing {len(bins)} of {len(series)} bins.{note}</p>'
+    return f'<details class="panel"><summary>Time series ({len(series)} bins)</summary>{view}</details>'
 
 
 def run_detail(payload: dict[str, Any], zone: ZoneInfo, import_status: str) -> str:
@@ -519,16 +594,6 @@ def run_detail(payload: dict[str, Any], zone: ZoneInfo, import_status: str) -> s
     warnings = (
         f'<ul class="message">{"".join(f"<li>{note}</li>" for note in notes)}</ul>' if notes else ""
     )
-    laps = [
-        (
-            text(lap["index"]),
-            duration(lap["offset_s"]),
-            distance(lap["metrics"].get("distance_m")),
-            duration(lap["metrics"].get("timer_s")),
-            measure(lap["metrics"].get("heart_rate_bpm"), "bpm"),
-        )
-        for lap in payload["laps"]
-    ]
     history = [
         (
             text(row["days"]),
@@ -538,29 +603,6 @@ def run_detail(payload: dict[str, Any], zone: ZoneInfo, import_status: str) -> s
         )
         for row in payload["history"]["windows"]
     ]
-    series = payload["time_series"]["bins"]
-    bins = [
-        (
-            duration(row["offset_s"]),
-            measure(row["values"].get("speed_mps"), "m/s", 2),
-            measure(row["values"].get("heart_rate_bpm"), "bpm"),
-            measure(row["values"].get("power_w"), "W"),
-            measure(row["values"].get("cadence_spm"), "spm"),
-        )
-        for row in series[:300]
-    ]
-    lap_view = (
-        table(("Lap", "Start", "Distance", "Timer", "Heart rate"), laps)
-        if laps
-        else '<p class="muted">No lap data.</p>'
-    )
-    bin_view = (
-        table(("Offset", "Speed", "Heart rate", "Power", "Cadence"), bins)
-        if bins
-        else '<p class="muted">No recording samples.</p>'
-    )
-    if len(series) > len(bins):
-        bin_view += f'<p class="muted">Showing {len(bins)} of {len(series)} bins. Download JSON for the full series.</p>'
     trend = payload["trend"]
     trend_view = ""
     if trend:
@@ -585,9 +627,8 @@ def run_detail(payload: dict[str, Any], zone: ZoneInfo, import_status: str) -> s
 <div class="form-actions"><a class="button secondary" href="/runs/{run_id}">Refresh</a>
 <a class="button secondary" href="/runs/{run_id}.json">Download JSON</a></div></div>{warnings}{import_status}
 <section class="panel"><h2>Measurements</h2><dl class="metrics">{summary}</dl></section>
-{run_timeline(payload)}{trend_view}<section class="panel"><h2>Previous training volume</h2>{table(("Days", "Runs", "Distance", "Timer"), history)}{comparison_view}</section>
-<details class="panel"><summary>Laps ({len(laps)})</summary>{lap_view}</details>
-<details class="panel"><summary>Time series ({len(series)} bins)</summary>{bin_view}</details>""",
+{timeline(payload)}{trend_view}<section class="panel"><h2>Previous training volume</h2>{table(("Days", "Runs", "Distance", "Timer"), history)}{comparison_view}</section>
+{lap_panel(payload)}{recording_table(payload)}""",
     )
 
 
@@ -764,10 +805,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         with open_store(config.data) as store:
             activity = store.activity_summary(activity_id)
+            listing_error = store.meta("listing_error")
+            garmin_retry_at = store.garmin_retry_at()
         if activity is None:
             self.not_found()
             return
-        self.reply(activity_detail(activity, ZoneInfo(config.timezone)))
+        zone = ZoneInfo(config.timezone)
+        status = import_panel(
+            activity,
+            zone,
+            self.server.csrf,
+            requested=run_retry_path(config.data, activity_id).is_file(),
+            garmin_retry_at=garmin_retry_at,
+            listing_error=listing_error,
+            running=False,
+        )
+        self.reply(activity_detail(activity, zone, status))
 
     def do_POST(self) -> None:
         if not self.permitted():
@@ -814,7 +867,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.request_history(form.get("days", [""])[0])
                 return
             if retry:
-                self.request_retry(int(retry[1]))
+                self.request_retry(int(retry[2]), running=retry[1] == "runs")
             else:
                 self.request_sync()
         except (KeyError, UnicodeError, ValueError):
@@ -861,20 +914,23 @@ class Handler(BaseHTTPRequestHandler):
             atomic_write(data / SYNC_REQUEST, "")
         self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/?sync=queued"})
 
-    def request_retry(self, activity_id: int) -> None:
+    def request_retry(self, activity_id: int, *, running: bool) -> None:
         data = self.server.config.data
         if activity_id >= 2**63 or not (data / "analyzer.sqlite3").is_file():
             self.not_found()
             return
         with open_store(data) as store:
-            run = store.run_state(activity_id)
-        if run is None or not run["retryable"]:
+            activity = (
+                store.run_state(activity_id) if running else store.activity_summary(activity_id)
+            )
+        if activity is None or not activity["retryable"]:
             self.not_found()
             return
-        path = run_retry_path(data, activity_id)
-        if not path.is_file():
-            atomic_write(path, "")
-        self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": f"/runs/{activity_id}"})
+        marker = run_retry_path(data, activity_id)
+        if not marker.is_file():
+            atomic_write(marker, "")
+        path = "runs" if running else "activities"
+        self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": f"/{path}/{activity_id}"})
 
     def not_found(self) -> None:
         self.reply(

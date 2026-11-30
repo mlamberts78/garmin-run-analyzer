@@ -176,6 +176,10 @@ def test_paginated_hierarchy_and_documented_shapes(synthetic_key, monkeypatch):
             ),
             response(200, "[]"),
             response(200, '{"activityId":1,"summaryDTO":{"averageRunCadence":172}}'),
+            response(
+                200,
+                '{"activityId":43,"summaryDTO":{"averagePower":130,"averageStrokeCadence":28,"averageRunCadence":172}}',
+            ),
         ],
     )
     runs = source.list_activities(START - timedelta(days=1), START + timedelta(days=1))
@@ -199,6 +203,10 @@ def test_paginated_hierarchy_and_documented_shapes(synthetic_key, monkeypatch):
         ["9"],
     ]
     assert source.details(1) == {"cadence_spm": 172}
+    assert source.details(43, activity_kind="indoor_rowing") == {
+        "power_w": 130,
+        "stroke_rate_spm": 28,
+    }
 
 
 @pytest.mark.parametrize(

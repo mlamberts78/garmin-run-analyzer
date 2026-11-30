@@ -50,9 +50,12 @@ class Source:
             (run for run in self.runs if start <= run.start <= end), key=lambda r: (r.start, r.id)
         )
 
-    def details(self, activity_id):
+    def details(self, activity_id, *, activity_kind=None):
         self.details_count += 1
-        return {"cadence_spm": 173, "heart_rate_bpm": 140}
+        details = {"heart_rate_bpm": 140}
+        if activity_kind is None:
+            details["cadence_spm"] = 173
+        return details
 
     def download(self, activity_id):
         self.downloads.append(activity_id)
@@ -61,7 +64,8 @@ class Source:
         if self.bad_file == "corrupt":
             return b"not a fit file"
         activity = next(run for run in self.runs if run.id == activity_id)
-        return synthetic_fit(activity.start)
+        sport = "walking" if isinstance(activity, Activity) else "running"
+        return synthetic_fit(activity.start, sport=sport)
 
 
 @dataclass
@@ -128,7 +132,7 @@ def test_history_refresh_corrects_virtual_type_and_keeps_run_volume_separate(tmp
             Run(4, "treadmill_running", START + timedelta(minutes=15), {}),
         ]
         assert worker.once()
-        assert source.downloads == [4]
+        assert source.downloads == [4, 3]
         assert [row["id"] for row in store.recent_activities(10, 0, include_other=True)] == [
             4,
             3,
@@ -137,6 +141,40 @@ def test_history_refresh_corrects_virtual_type_and_keeps_run_volume_separate(tmp
         ]
         assert [row["id"] for row in store.recent_activities(10, 0)] == [4, 1]
         assert json.loads(store.run_payload(4))["history"]["windows"][0]["run_count"] == 1
+
+
+def test_activity_summary_upgrades_to_full_or_partial_through_detail_requests(tmp_path):
+    config = Config(data=tmp_path, grace=0)
+    clock = Clock(START + timedelta(hours=1))
+    source = Source()
+    source.runs = [
+        Activity(1, "walking", START, {"distance_m": 300}),
+        Activity(2, "indoor_rowing", START, {"stroke_rate_spm": 27}),
+    ]
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(config, store, source, lambda _: None, clock)
+        assert worker.bootstrap(42) == 2
+        assert store.activity_summary(1)["payload"] is None
+        run_retry_path(tmp_path, 1).touch()
+        worker.process_dashboard_requests()
+        full = json.loads(store.activity_summary(1)["payload"])
+        assert not full["partial"] and len(full["time_series"]["bins"]) == 2
+        assert full["metrics"]["distance_m"] == 300
+        assert all(
+            key not in json.dumps(full) for key in ("position_lat", "cadence_spm", "step_length_m")
+        )
+        assert source.downloads == [1]
+
+        source.bad_file = "missing"
+        (tmp_path / ENRICHMENT_REQUEST).touch()
+        worker.process_dashboard_requests()
+        rowing = store.activity_summary(2)
+        partial = json.loads(rowing["payload"])
+        assert partial["partial"] and "fit_unavailable" in partial["warnings"]
+        assert partial["metrics"]["stroke_rate_spm"] == 27
+        assert rowing["import_error"] == "garmin_http_404"
+        assert rowing["details_retry_at"] is None
+        assert source.downloads == [1, 2]
 
 
 def test_failed_listing_watermark_gap_and_bootstrap_gate(tmp_path, monkeypatch, capsys):

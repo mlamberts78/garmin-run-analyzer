@@ -10,7 +10,9 @@ from garmin_fit_sdk import Encoder
 START = datetime(2026, 10, 25, 1, 15, tzinfo=UTC)
 
 
-def synthetic_fit(start: datetime = START, *, seconds: int = 120, pauses: bool = False) -> bytes:
+def synthetic_fit(
+    start: datetime = START, *, seconds: int = 120, pauses: bool = False, sport: str = "running"
+) -> bytes:
     encoder = Encoder()
     encoder.on_mesg(
         0,
@@ -53,7 +55,7 @@ def synthetic_fit(start: datetime = START, *, seconds: int = 120, pauses: bool =
     summary = {
         "timestamp": finish,
         "start_time": start,
-        "sport": "running",
+        "sport": sport,
         "total_distance": seconds * 3,
         "total_elapsed_time": seconds,
         "total_timer_time": seconds - (20 if pauses else 0),

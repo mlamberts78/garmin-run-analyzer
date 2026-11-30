@@ -7,12 +7,14 @@ from errno import EACCES
 from pathlib import Path
 from urllib.parse import urlencode
 
-from conftest import START
+from conftest import START, synthetic_fit
 
 from garmin_run_analyzer.cli import read_status
 from garmin_run_analyzer.config import Config
 from garmin_run_analyzer.dashboard import Dashboard, Handler
+from garmin_run_analyzer.fit import decode
 from garmin_run_analyzer.garmin import Activity, Run
+from garmin_run_analyzer.payload import build_activity
 from garmin_run_analyzer.store import open_store
 from garmin_run_analyzer.tunnel_status import LAST_REPORT_FILE, STATUS_FILE
 from garmin_run_analyzer.util import (
@@ -240,10 +242,24 @@ def test_dashboard_labels_run_types_and_shows_other_activities(tmp_path, monkeyp
         assert "Recent activities" in page
         assert '/activities/4">Indoor rowing</a>' in page
         assert '/activities/5">Walking</a>' in page
-        assert "27 spm" in request(server, "/activities/4")[2]
+        detail = request(server, "/activities/4")[2]
+        assert "27 spm" in detail and "Fetch activity details" in detail
         assert request(server, "/activities/4", password=False)[0] == 401
+        code, headers, _ = request(server, "/activities/4/retry", body={"csrf": server.csrf})
+        assert code == 303 and "Location: /activities/4" in headers
+        assert run_retry_path(tmp_path, 4).is_file()
+        assert "Retry requested" in request(server, "/activities/4")[2]
         assert "No measurements available" in request(server, "/activities/5")[2]
         assert "/runs/4" not in page
+        assert "/activities/4" not in request(server, "/?quality=full")[2]
+        with open_store(tmp_path, write=True) as store, store.db:
+            fit = decode(synthetic_fit(start, sport="rowing"), running=False)
+            report = build_activity(rowing, {"heart_rate_bpm": 150}, fit, 60, [])
+            store.finish_activity(4, report, (None, None))
+        run_retry_path(tmp_path, 4).unlink()
+        detail = request(server, "/activities/4")[2]
+        assert "Full report" in detail and "Activity timeline" in detail and "27 spm" in detail
+        assert "/activities/4" in request(server, "/?quality=full")[2]
 
 
 def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):

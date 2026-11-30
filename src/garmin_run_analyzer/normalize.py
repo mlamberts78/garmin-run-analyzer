@@ -125,22 +125,56 @@ def rest_metrics(values: dict[str, Any], *, details: bool = False) -> Metrics:
     )
 
 
-def activity_metrics(values: dict[str, Any], *, rowing: bool) -> Metrics:
+def activity_metrics(values: dict[str, Any], *, rowing: bool, details: bool = False) -> Metrics:
+    mapping = REST_DETAIL if details else REST_LIST
+    keys: tuple[str, ...] = ("distance_m", "timer_s", "heart_rate_bpm", "power_w")
+    if details:
+        keys += (
+            "elapsed_s",
+            "moving_s",
+            "max_heart_rate_bpm",
+            "max_power_w",
+            "elevation_gain_m",
+            "elevation_loss_m",
+        )
     metrics = normalized(
         values,
-        {key: REST_LIST[key] for key in ("distance_m", "timer_s", "heart_rate_bpm", "power_w")},
+        {key: mapping[key] for key in keys},
         {},
     )
-    rate = number(values.get("avgStrokeCadence"), 0, 350) if rowing else None
+    stroke_key = "averageStrokeCadence" if details else "avgStrokeCadence"
+    rate = number(values.get(stroke_key), 0, 350) if rowing else None
     if rate is not None:
         metrics["stroke_rate_spm"] = round(rate, 4)
     return metrics
 
 
-def fit_metrics(values: dict[str, Any], *, summary: bool) -> Metrics:
-    result = normalized(values, FIT_SUMMARY if summary else FIT_RECORD, {"step_length_m": 0.001})
+def fit_metrics(values: dict[str, Any], *, summary: bool, running: bool = True) -> Metrics:
+    mapping = FIT_SUMMARY if summary else FIT_RECORD
+    if not running:
+        keys = (
+            (
+                "distance_m",
+                "timer_s",
+                "elapsed_s",
+                "moving_s",
+                "speed_mps",
+                "elevation_gain_m",
+                "elevation_loss_m",
+                "heart_rate_bpm",
+                "max_heart_rate_bpm",
+                "power_w",
+                "max_power_w",
+            )
+            if summary
+            else ("speed_mps", "heart_rate_bpm", "power_w")
+        )
+        mapping = {key: mapping[key] for key in keys}
+    result = normalized(values, mapping, {"step_length_m": 0.001})
     if "speed_mps" not in result:
         result.update(normalized(values, {"speed_mps": "avg_speed" if summary else "speed"}, {}))
+    if not running:
+        return result
     # These are native FIT running RPM fields. REST running cadence is already in steps/min.
     for prefix, metric in (
         (("avg_", "cadence_spm"), ("max_", "max_cadence_spm"))

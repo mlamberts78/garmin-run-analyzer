@@ -11,7 +11,7 @@ from .config import AppError, Config
 from .fit import FitRun, parse_activity
 from .garmin import Activity, Run, Source
 from .normalize import Metrics
-from .payload import build
+from .payload import build, build_activity
 from .store import Store
 from .util import (
     ENRICHMENT_CLAIM,
@@ -125,7 +125,7 @@ class Worker:
         with self.store.db:
             for activity in activities:
                 if isinstance(activity, Activity):
-                    self.store.discover_activity(activity, now.timestamp())
+                    self.store.discover_activity(activity, now.timestamp(), fetch_details=True)
                 else:
                     self.store.discover(activity, now.timestamp())
             self.store.set_meta("watermark", str(now.timestamp()))
@@ -134,9 +134,13 @@ class Worker:
             )
         return True
 
-    def fetch_fit(self, run: Run) -> FitRun:
+    def fetch_fit(self, activity: Run | Activity) -> FitRun:
         return parse_activity(
-            self.source.download(run.id), run.start.timestamp(), self.cfg, self.wait
+            self.source.download(activity.id),
+            activity.start.timestamp(),
+            self.cfg,
+            self.wait,
+            running=isinstance(activity, Run),
         )
 
     def imports(self, now: float, priority_ids: tuple[int, ...] = ()) -> bool:
@@ -145,7 +149,8 @@ class Worker:
         successful = True
         for row in self.store.import_due(now, self.cfg.batch, priority_ids):
             self.wait(0)
-            run = Run(
+            running = bool(row["is_run"])
+            activity = (Run if running else Activity)(
                 row["id"],
                 row["kind"],
                 datetime.fromtimestamp(row["started"], UTC),
@@ -160,7 +165,9 @@ class Worker:
             try:
                 if details is None:
                     try:
-                        details = self.source.details(run.id)
+                        details = self.source.details(
+                            activity.id, activity_kind=None if running else activity.kind
+                        )
                     except AppError as exc:
                         if not expired or exc.status in {401, 403, 429} or exc.retry_after:
                             raise
@@ -169,13 +176,10 @@ class Worker:
                         self.report(stage, exc.code)
                     else:
                         with self.store.db:
-                            self.store.db.execute(
-                                "UPDATE activities SET details=? WHERE id=?",
-                                (compact(details), run.id),
-                            )
+                            self.store.save_details(activity.id, details, running=running)
                 stage = "fit"
-                fit = self.fetch_fit(run)
-                if not fit.records:
+                fit = self.fetch_fit(activity)
+                if not fit.records and (running or not fit.laps):
                     if not expired:
                         raise AppError("fit_records_unavailable")
                     failure = (stage, "fit_records_unavailable")
@@ -190,10 +194,8 @@ class Worker:
                             exc.retry_after, min(delay, row["discovered"] + self.cfg.grace - now)
                         )
                     with self.store.db:
-                        self.store.db.execute(
-                            """UPDATE activities SET attempts=attempts+1, next_attempt=?,
-                                      import_stage=?, import_error=? WHERE id=?""",
-                            (self.clock().timestamp() + delay, *failure, run.id),
+                        self.store.defer_import(
+                            activity.id, self.clock().timestamp() + delay, failure, running=running
                         )
                     if exc.status in {401, 403, 429} or exc.retry_after:
                         with self.store.db:
@@ -203,12 +205,18 @@ class Worker:
                     continue
                 warnings.append("fit_unavailable")
             with self.store.db:
-                self.store.finish(
-                    run.id,
-                    self.clock().timestamp(),
-                    self.payload(run, details or {}, fit, warnings),
-                    failure=failure,
-                )
+                if isinstance(activity, Run):
+                    self.store.finish(
+                        activity.id,
+                        self.clock().timestamp(),
+                        self.payload(activity, details or {}, fit, warnings),
+                        failure=failure,
+                    )
+                else:
+                    payload = build_activity(
+                        activity, details or {}, fit, self.cfg.bin_seconds, warnings
+                    )
+                    self.store.finish_activity(activity.id, payload, failure)
         return successful
 
     def queue_requested_enrichment(self, now: float) -> int:

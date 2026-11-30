@@ -71,7 +71,9 @@ def unpack(data: bytes, limit: int) -> bytes:
         raise AppError("fit_zip_invalid") from None
 
 
-def parse(data: bytes, config: Config, wait: Callable[[float], None]) -> FitRun:
+def parse(
+    data: bytes, config: Config, wait: Callable[[float], None], *, running: bool = True
+) -> FitRun:
     if len(data) > config.max_download:
         raise AppError("fit_download_limit")
     # Keep one pipe exchange open while the main thread checks the deadline and shutdown.
@@ -84,6 +86,7 @@ def parse(data: bytes, config: Config, wait: Callable[[float], None]) -> FitRun:
                 "garmin_run_analyzer.fit",
                 str(config.max_fit),
                 str(config.fit_timeout),
+                "run" if running else "activity",
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -138,15 +141,20 @@ def timestamp(value: object) -> float | None:
 
 
 def parse_activity(
-    data: bytes, expected_start: float, config: Config, wait: Callable[[float], None]
+    data: bytes,
+    expected_start: float,
+    config: Config,
+    wait: Callable[[float], None],
+    *,
+    running: bool = True,
 ) -> FitRun:
-    fit = parse(data, config, wait)
+    fit = parse(data, config, wait, running=running)
     if abs(fit.start - expected_start) > 120:
         raise AppError("fit_activity_mismatch")
     return fit
 
 
-def decode(data: bytes) -> FitRun:
+def decode(data: bytes, *, running: bool = True) -> FitRun:
     from garmin_fit_sdk import Decoder, Stream
 
     stream = Stream.from_byte_array(bytearray(data))
@@ -168,12 +176,16 @@ def decode(data: bytes) -> FitRun:
             raise AppError("fit_resource_limit")
         if kind == 18 and (start := timestamp(message.get("start_time"))) is not None:
             sessions.append(
-                (start, fit_metrics(message, summary=True), message.get("sport") == "running")
+                (
+                    start,
+                    fit_metrics(message, summary=True, running=running),
+                    message.get("sport") == "running",
+                )
             )
         elif kind == 19 and (start := timestamp(message.get("start_time"))) is not None:
-            laps.append((start, fit_metrics(message, summary=True)))
+            laps.append((start, fit_metrics(message, summary=True, running=running)))
         elif kind == 20 and (when := timestamp(message.get("timestamp"))) is not None:
-            records.append((when, fit_metrics(message, summary=False)))
+            records.append((when, fit_metrics(message, summary=False, running=running)))
         elif kind == 21:
             when = timestamp(message.get("timestamp"))
             event = message.get("event_type")
@@ -193,7 +205,7 @@ def decode(data: bytes) -> FitRun:
         ):
             raise AppError("fit_resource_limit")
         raise AppError("fit_invalid")
-    if len(sessions) != 1 or not sessions[0][2]:
+    if len(sessions) != 1 or (running and not sessions[0][2]):
         raise AppError("fit_unsupported_session")
     start, summary, _ = sessions[0]
     if not all(key in summary for key in ("elapsed_s", "timer_s")):
@@ -204,7 +216,8 @@ def decode(data: bytes) -> FitRun:
 if __name__ == "__main__":
     from dataclasses import asdict
 
-    limit, timeout = map(int, sys.argv[1:])
+    limit, timeout = map(int, sys.argv[1:3])
+    running = sys.argv[3:] != ["activity"]
     if sys.platform.startswith("linux"):
         import resource
 
@@ -215,7 +228,11 @@ if __name__ == "__main__":
         if len(raw) > 64 * 1024**2:
             raise AppError("fit_resource_limit")
         print(
-            json.dumps(asdict(decode(unpack(raw, limit))), separators=(",", ":"), allow_nan=False)
+            json.dumps(
+                asdict(decode(unpack(raw, limit), running=running)),
+                separators=(",", ":"),
+                allow_nan=False,
+            )
         )
     except AppError as exc:
         sys.stdout.write(exc.code)

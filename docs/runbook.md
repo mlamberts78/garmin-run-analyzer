@@ -19,7 +19,7 @@ docker compose up -d --build
 docker compose logs -f analyzer
 ```
 
-An empty Docker volume triggers a local bootstrap of the last `HISTORY_DAYS` days. The default is 42. Bootstrap stores summaries. It runs once after a successful listing. Normal polling then detects new runs and imports FIT detail. Docker retains the database and exports in the named `data` volume when you stop or recreate the containers.
+An empty Docker volume triggers a local bootstrap of the last `HISTORY_DAYS` days. The default is 42. Bootstrap stores summaries. It runs once after a successful listing. Normal polling then detects new activities and imports FIT detail. Docker retains the database and exports in the named `data` volume when you stop or recreate the containers.
 
 ```sh
 docker compose ps
@@ -38,9 +38,11 @@ The **MCP tunnel** card shows the latest 15-second readiness check and the last 
 
 Choose **Garmin imports → Import history → Import activities** to load activity summaries for the previous 42, 90, 180 or 365 days. This also updates older run labels when Garmin reports a specific type such as virtual running. The request can restore previously pruned summaries and protects the normal discovery watermark. Refresh to see the selected period, the number added or the latest error. If Garmin rejects the request, the worker retains it for retry.
 
-**Recent activities** includes every listed sport with a valid start time. Non-running activities open a summary with available measurements such as time, distance, heart rate and power. **Sync now** also refreshes Garmin's listings for these activities. Weekly run totals include only running activities.
+**Recent activities** includes every listed sport with a valid start time. New activities enter the detail queue during a poll or after **Sync now**. Weekly run totals include only running activities.
 
-Use **Fetch run details** to retrieve available laps and recording samples for historical summaries. An idle worker checks for requests every two seconds. To prioritize one incomplete run, open its **Import status** and choose **Retry run import**. The run page shows the latest known error and the earliest eligible retry time when available. Remaining imports and automatic retries continue during scheduled polls. Run detail pages plot available pace, heart rate, and power on the same time axis and mark lap starts. Use the pointer or arrow keys to inspect a sample. Filter the run table by data quality or change the page size to browse more activities.
+Use **Garmin imports → Fetch activity details** to queue existing summaries in bulk. If the remaining summaries are all runs, the button reads **Fetch run details**. To prioritize one activity, open it and choose **Fetch activity details** or **Retry run import** under **Import status**. An idle worker checks for requests every two seconds. Remaining imports and automatic retries continue during scheduled polls. Refresh to see available heart rate and power charts, laps and time series. Run detail pages also plot pace. Use the pointer or arrow keys to inspect a sample. The activity page shows the latest known error and retry time when available.
+
+**Full** for other sports requires Garmin details and usable FIT laps or recording samples. Activities with unavailable files or unsupported FIT sessions can remain **Partial**. Only supported measurements are retained, and the FIT reader currently supports single-session recordings. Filter **Recent activities** by data quality to review the queue or find complete reports.
 
 To use a different dashboard host port, edit the first number in `2000:2000`.
 

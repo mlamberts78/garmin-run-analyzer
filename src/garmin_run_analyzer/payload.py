@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 from .analysis import analyze, history_for
 from .config import AppError, Config
 from .fit import FitRun
-from .garmin import Run
+from .garmin import Activity, Run
 from .normalize import LIMITS, Metrics, pace, rounded
 from .util import compact
 
@@ -31,6 +31,41 @@ def validator() -> Draft202012Validator:
 def validate(value: dict[str, Any]) -> None:
     if not validator().is_valid(value):
         raise AppError("invalid_payload_schema")
+
+
+def fit_laps(fit: FitRun | None) -> list[dict[str, Any]]:
+    laps: list[dict[str, Any]] = []
+    if fit:
+        for start, metrics in sorted(fit.laps, key=lambda row: row[0]):
+            if fit.start <= start <= fit.start + fit.summary["elapsed_s"]:
+                laps.append(
+                    {
+                        "index": len(laps) + 1,
+                        "offset_s": rounded(start - fit.start),
+                        "metrics": metrics,
+                        "source": "garmin_fit",
+                    }
+                )
+    return laps
+
+
+def build_activity(
+    activity: Activity, details: Metrics, fit: FitRun | None, bin_seconds: int, warnings: list[str]
+) -> dict[str, Any]:
+    laps = fit_laps(fit)
+    bins = analyze(fit, bin_seconds, None)["series"] if fit else []
+    warnings = list(warnings)
+    if fit is not None and not (
+        any(row["values"] for row in bins) or any(lap["metrics"] for lap in laps)
+    ):
+        warnings.append("no_fit_records")
+    return {
+        "metrics": {**(fit.summary if fit else {}), **activity.metrics, **details},
+        "partial": fit is None or bool(warnings),
+        "warnings": warnings,
+        "laps": laps,
+        "time_series": {"bin_s": bin_seconds, "bins": bins},
+    }
 
 
 def build(
@@ -72,19 +107,6 @@ def build(
         and values["timer_s"] > values["elapsed_s"] + 1
     ):
         warnings.append("duration_inconsistent")
-    laps: list[dict[str, Any]] = []
-    if fit:
-        for t, lap in sorted(fit.laps, key=lambda row: row[0]):
-            if not (fit.start <= t <= fit.start + fit.summary["elapsed_s"]):
-                continue
-            laps.append(
-                {
-                    "index": len(laps) + 1,
-                    "offset_s": rounded(t - fit.start),
-                    "metrics": lap,
-                    "source": "garmin_fit",
-                }
-            )
     payload = {
         "schema_version": VERSION,
         "attribution": "Data provided by Garmin. Derived values calculated locally.",
@@ -111,7 +133,7 @@ def build(
         },
         "weather": None,
         "device_model": None,
-        "laps": laps,
+        "laps": fit_laps(fit),
         "time_series": {
             "bin_s": config.bin_seconds,
             "source": "local",

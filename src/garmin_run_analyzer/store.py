@@ -69,6 +69,15 @@ MIGRATIONS = (
     );
     CREATE INDEX other_activities_started ON other_activities(started);
     """,
+    """
+    ALTER TABLE other_activities ADD COLUMN payload TEXT;
+    ALTER TABLE other_activities ADD COLUMN details TEXT;
+    ALTER TABLE other_activities ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE other_activities ADD COLUMN next_attempt REAL;
+    ALTER TABLE other_activities ADD COLUMN import_stage TEXT;
+    ALTER TABLE other_activities ADD COLUMN import_error TEXT;
+    CREATE INDEX other_activities_import ON other_activities(next_attempt) WHERE next_attempt IS NOT NULL;
+    """,
 )
 
 SUMMARY_ONLY = (
@@ -169,16 +178,19 @@ class Store:
                 )
         return False
 
-    def discover_activity(self, activity: Activity, now: float) -> bool:
+    def discover_activity(
+        self, activity: Activity, now: float, *, fetch_details: bool = False
+    ) -> bool:
         if self.db.execute(
             "SELECT 1 FROM activities WHERE id=? AND kind!='pruned'", (activity.id,)
         ).fetchone():
             return False
         fields = (activity.kind, activity.start.timestamp(), compact(activity.metrics))
         cursor = self.db.execute(
-            """INSERT INTO other_activities(kind, started, metrics, id, discovered) VALUES (?, ?, ?, ?, ?)
+            """INSERT INTO other_activities(kind, started, metrics, id, discovered, next_attempt)
+               VALUES (?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO NOTHING""",
-            (*fields, activity.id, now),
+            (*fields, activity.id, now, now if fetch_details else None),
         )
         if cursor.rowcount == 1:
             return True
@@ -191,7 +203,9 @@ class Store:
 
     def activity_summary(self, activity_id: int) -> sqlite3.Row | None:
         row: sqlite3.Row | None = self.db.execute(
-            "SELECT * FROM other_activities WHERE id=?", (activity_id,)
+            """SELECT *, payload IS NULL OR json_extract(payload, '$.partial') AS retryable,
+               next_attempt AS details_retry_at FROM other_activities WHERE id=?""",
+            (activity_id,),
         ).fetchone()
         return row
 
@@ -210,12 +224,45 @@ class Store:
     ) -> list[sqlite3.Row]:
         priority = ",".join("?" for _ in priority_ids) or "NULL"
         return self.db.execute(
-            f"""SELECT * FROM activities WHERE completed IS NULL AND next_attempt<=?
-               ORDER BY id IN ({priority}) DESC, payload IS NOT NULL,
-               CASE WHEN payload IS NULL THEN started ELSE -started END,id
+            f"""SELECT * FROM (
+                 SELECT id,kind,started,metrics,details,discovered,attempts,payload,1 AS is_run
+                 FROM activities WHERE completed IS NULL AND next_attempt<=?
+                 UNION ALL
+                 SELECT id,kind,started,metrics,details,discovered,attempts,payload,0 AS is_run
+                 FROM other_activities WHERE next_attempt<=?
+               ) ORDER BY id IN ({priority}) DESC, is_run DESC, payload IS NOT NULL,
+               CASE WHEN is_run AND payload IS NULL THEN started ELSE -started END,id
                LIMIT ?""",
-            (now, *priority_ids, batch),
+            (now, now, *priority_ids, batch),
         ).fetchall()
+
+    def save_details(self, activity_id: int, details: Metrics, *, running: bool) -> None:
+        table = "activities" if running else "other_activities"
+        self.db.execute(f"UPDATE {table} SET details=? WHERE id=?", (compact(details), activity_id))
+
+    def defer_import(
+        self,
+        activity_id: int,
+        retry_at: float,
+        failure: tuple[str | None, str | None],
+        *,
+        running: bool,
+    ) -> None:
+        table = "activities" if running else "other_activities"
+        self.db.execute(
+            f"""UPDATE {table} SET attempts=attempts+1, next_attempt=?, import_stage=?,
+                     import_error=? WHERE id=?""",
+            (retry_at, *failure, activity_id),
+        )
+
+    def finish_activity(
+        self, activity_id: int, payload: dict[str, Any], failure: tuple[str | None, str | None]
+    ) -> None:
+        self.db.execute(
+            """UPDATE other_activities SET payload=?, details=NULL, next_attempt=NULL,
+                    import_stage=?, import_error=? WHERE id=?""",
+            (compact(payload), *failure, activity_id),
+        )
 
     def finish(
         self,
@@ -262,7 +309,10 @@ class Store:
                       {SUMMARY_ONLY} AS summary_only, completed IS NULL AS enriching, 1 AS is_run
                       FROM activities WHERE payload IS NOT NULL AND exported=1"""
         if include_other:
-            entries += """ UNION ALL SELECT id, kind, started, metrics, 1, 1, 0, 0
+            entries += """ UNION ALL SELECT id, kind, started,
+                             COALESCE(json_extract(payload, '$.metrics'), metrics),
+                             json_extract(payload, '$.partial'), payload IS NULL,
+                             next_attempt IS NOT NULL, 0
                            FROM other_activities"""
         return self.db.execute(
             f"""SELECT * FROM ({entries}) WHERE (? IS NULL OR kind=?)
@@ -278,6 +328,13 @@ class Store:
             self.db.execute(f"SELECT count(*) FROM activities WHERE {ENRICHABLE}").fetchone()[0]
         )
 
+    def activity_enrichable_count(self) -> int:
+        return int(
+            self.db.execute(
+                "SELECT count(*) FROM other_activities WHERE payload IS NULL AND next_attempt IS NULL"
+            ).fetchone()[0]
+        )
+
     def queue_enrichment(self, now: float) -> int:
         # Keep the current export available and give the detail fetch a new retry window.
         with self.db:
@@ -286,7 +343,12 @@ class Store:
                     WHERE {ENRICHABLE}""",
                 (now,),
             )
-            return cursor.rowcount
+            activities = self.db.execute(
+                """UPDATE other_activities SET discovered=?, next_attempt=?
+                    WHERE payload IS NULL AND next_attempt IS NULL""",
+                (now, now),
+            )
+            return cursor.rowcount + activities.rowcount
 
     def queue_run_retry(self, activity_id: int, now: float) -> bool:
         with self.db:
@@ -295,7 +357,14 @@ class Store:
                     WHERE id=? AND kind!='pruned' AND {RETRYABLE}""",
                 (now, activity_id),
             )
-            return cursor.rowcount == 1
+            if cursor.rowcount == 1:
+                return True
+            activity = self.db.execute(
+                """UPDATE other_activities SET discovered=?, attempts=0, next_attempt=?
+                    WHERE id=? AND (payload IS NULL OR json_extract(payload, '$.partial'))""",
+                (now, now, activity_id),
+            )
+            return activity.rowcount == 1
 
     def run_state(self, activity_id: int) -> sqlite3.Row | None:
         row: sqlite3.Row | None = self.db.execute(

@@ -34,7 +34,7 @@ class Pair:
         return self.load.total / self.heart.total if self.heart.total else 0
 
 
-def analyze(fit: FitRun, bin_seconds: int, run_type: str) -> dict[str, Any]:
+def analyze(fit: FitRun, bin_seconds: int, run_type: str | None) -> dict[str, Any]:
     elapsed = fit.summary["elapsed_s"]
     timer = fit.summary["timer_s"]
     finish = fit.start + elapsed
@@ -62,13 +62,15 @@ def analyze(fit: FitRun, bin_seconds: int, run_type: str) -> dict[str, Any]:
         for key, value in values.items():
             if key not in following:
                 continue
-            overall[key].add(value, right - left)
             offset = left - fit.start
             index = floor(offset / bin_seconds)
             boundary = fit.start + (index + 1) * bin_seconds
             bins[index][key].add(value, min(right, boundary) - left)
             if right > boundary:
                 bins[index + 1][key].add(value, right - boundary)
+            if run_type is None:
+                continue
+            overall[key].add(value, right - left)
             if key == "speed_mps":
                 minute = floor(offset / 60)
                 boundary = fit.start + (minute + 1) * 60
@@ -90,13 +92,6 @@ def analyze(fit: FitRun, bin_seconds: int, run_type: str) -> dict[str, Any]:
                     paired[half][key].load.add(value, seconds)
                     paired[half][key].heart.add(heart, seconds)
 
-    coverage = {}
-    for key, stats in overall.items():
-        coverage[key] = {
-            "samples": sum(key in values for _, values in records),
-            "covered_s": rounded(stats.seconds),
-            "timer_fraction": rounded(min(1, stats.seconds / timer)) if timer else None,
-        }
     series = [
         {
             "offset_s": index * bin_seconds,
@@ -111,6 +106,15 @@ def analyze(fit: FitRun, bin_seconds: int, run_type: str) -> dict[str, Any]:
         }
         for index, fields in sorted(bins.items())
     ]
+    if run_type is None:
+        return {"series": series}
+    coverage = {}
+    for key, stats in overall.items():
+        coverage[key] = {
+            "samples": sum(key in values for _, values in records),
+            "covered_s": rounded(stats.seconds),
+            "timer_fraction": rounded(min(1, stats.seconds / timer)) if timer else None,
+        }
     trend: dict[str, Any] = {}
     for half, label in enumerate(("first_half", "second_half")):
         means = {

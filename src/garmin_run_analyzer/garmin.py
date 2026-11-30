@@ -58,7 +58,7 @@ class Activity:
 
 class Source(Protocol):
     def list_activities(self, start: datetime, end: datetime) -> list[Run | Activity]: ...
-    def details(self, activity_id: int) -> Metrics: ...
+    def details(self, activity_id: int, *, activity_kind: str | None = None) -> Metrics: ...
     def download(self, activity_id: int) -> bytes: ...
 
 
@@ -290,7 +290,7 @@ class Garmin:
             offset += len(page)
         raise AppError("activity_page_limit_reached")
 
-    def details(self, activity_id: int) -> Metrics:
+    def details(self, activity_id: int, *, activity_kind: str | None = None) -> Metrics:
         value = self.call(lambda: self.client.get_activity(activity_id))
         if (
             not isinstance(value, dict)
@@ -301,6 +301,8 @@ class Garmin:
         summary = value.get("summaryDTO")
         if not isinstance(summary, dict) or not summary:
             raise AppError("activity_details_unavailable")
+        if activity_kind is not None:
+            return activity_metrics(summary, rowing=activity_kind in ROWING_TYPES, details=True)
         return rest_metrics(summary, details=True)
 
     def download(self, activity_id: int) -> bytes:
