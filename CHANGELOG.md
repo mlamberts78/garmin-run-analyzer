@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Search Gmail for the newest run report in every coaching task execution.
 - Allow intentional coaching email resends from the run dashboard.
 - Keep FIT input flowing to the Linux parser when pipe writes span multiple shutdown checks.
 - Process dashboard requests between Garmin polls and show outstanding details, mail errors, and retry times.
