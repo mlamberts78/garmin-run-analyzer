@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Retire SMTP and add tunnel readiness, history imports, and run filters to the dashboard.
 - Add private Garmin MCP tools for on-demand coaching in ChatGPT Work.
 - Search Gmail for the newest run report in every coaching task execution.
 - Allow intentional coaching email resends from the run dashboard.

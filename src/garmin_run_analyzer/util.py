@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sys
 import tempfile
 from collections.abc import Iterator
@@ -15,23 +14,15 @@ from .config import AppError
 
 ENRICHMENT_REQUEST = ".enrichment-request"
 ENRICHMENT_CLAIM = ".enrichment-request.processing"
-COACHING_REQUEST_PREFIX = ".coaching-request-"
-COACHING_REQUEST_NAME = re.compile(r"([1-9][0-9]{0,18})(?:-([0-9]{1,19}))?")
+HISTORY_WINDOWS = (42, 90, 180, 365)
 
 
-def coaching_request_path(data: Path, activity_id: int, generation: int | None) -> Path:
-    suffix = "" if generation is None else f"-{generation}"
-    return data / f"{COACHING_REQUEST_PREFIX}{activity_id}{suffix}"
+def history_request_path(data: Path, days: int) -> Path:
+    return data / f".history-request-{days}"
 
 
-def coaching_request_files(data: Path) -> Iterator[tuple[int, int | None, Path]]:
-    for path in data.glob(f"{COACHING_REQUEST_PREFIX}*"):
-        match = COACHING_REQUEST_NAME.fullmatch(path.name.removeprefix(COACHING_REQUEST_PREFIX))
-        if match:
-            activity_id = int(match[1])
-            generation = int(match[2]) if match[2] else None
-            if activity_id < 2**63 and (generation is None or generation < 2**63 - 1):
-                yield activity_id, generation, path
+def history_requests(data: Path) -> list[int]:
+    return [days for days in HISTORY_WINDOWS if history_request_path(data, days).is_file()]
 
 
 def operational_error_code(error: Exception) -> str:

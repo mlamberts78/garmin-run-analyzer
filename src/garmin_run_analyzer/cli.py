@@ -11,7 +11,6 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
-from itertools import chain
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -20,14 +19,16 @@ from zoneinfo import ZoneInfo
 from .config import AppError, Config
 from .fit import parse_activity
 from .garmin import Garmin, garmin_source
-from .mail import LocalTransport, SMTPTransport
 from .payload import build
 from .store import open_store
+from .tunnel_status import read_tunnel_status
 from .util import (
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
-    coaching_request_files,
+    HISTORY_WINDOWS,
     compact,
+    history_request_path,
+    history_requests,
     operational_error_code,
     parse_time,
     process_lock,
@@ -66,8 +67,6 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     commands.add_parser("doctor").add_argument("--online", action="store_true")
     commands.add_parser("preview").add_argument("--latest", action="store_true", required=True)
     commands.add_parser("bootstrap").add_argument("--days", type=int)
-    commands.add_parser("enqueue").add_argument("--latest", action="store_true", required=True)
-    commands.add_parser("retry-failed").add_argument("activity_id", type=int)
     dashboard = commands.add_parser("dashboard")
     dashboard.add_argument("--port", type=int, default=2000)
     dashboard.add_argument("--container", action="store_true", help=argparse.SUPPRESS)
@@ -75,7 +74,7 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     mcp.add_argument("--port", type=int, default=8765)
     mcp.add_argument("--container", action="store_true", help=argparse.SUPPRESS)
     commands.add_parser("watch").add_argument("--bootstrap-if-needed", action="store_true")
-    for name in ("once", "status", "test-mail", "health"):
+    for name in ("once", "status", "health"):
         commands.add_parser(name)
     return parser.parse_args(argv)
 
@@ -94,16 +93,18 @@ def garmin_client(cfg: Config, stop: Stop) -> Iterator[Garmin]:
 
 
 def read_status(cfg: Config) -> dict[str, Any]:
+    tunnel = read_tunnel_status(cfg.data)
     requests = {
         "details": any(
             (cfg.data / name).is_file() for name in (ENRICHMENT_REQUEST, ENRICHMENT_CLAIM)
         ),
-        "coaching": sum(1 for _ in coaching_request_files(cfg.data)),
+        "history": history_requests(cfg.data),
     }
     if not (cfg.data / "analyzer.sqlite3").exists():
         return {
             "initialized": False,
-            "delivery_mode": None,
+            "history_request_result": None,
+            "tunnel": tunnel,
             "requests": requests,
             "last_successful_poll": None,
             "last_listing_error": None,
@@ -119,17 +120,10 @@ def read_status(cfg: Config) -> dict[str, Any]:
                 ),
                 0,
             ),
-            "delivery": {
-                "pending": 0,
-                "failed": 0,
-                "sent": 0,
-                "oldest_pending_seconds": None,
-                "recent_failed": [],
-            },
             "recent_errors": [],
         }
     with open_store(cfg.data) as store:
-        return {**store.status(utcnow().timestamp()), "requests": requests}
+        return {**store.status(utcnow().timestamp()), "requests": requests, "tunnel": tunnel}
 
 
 def health(cfg: Config, status: dict[str, Any], *, same_pid_namespace: bool = True) -> str:
@@ -178,8 +172,6 @@ def doctor(cfg: Config, stop: Stop, online: bool) -> None:
     if exports.exists():
         check_directory(exports)
     cfg.secret("garmin_api_key")
-    if cfg.mode == "smtp":
-        cfg.check_smtp()
     status = read_status(cfg)
     if (cfg.data / "analyzer.sqlite3").exists():
         with open_store(cfg.data) as store:
@@ -219,9 +211,11 @@ def preview(cfg: Config, stop: Stop) -> None:
 
 def dashboard_requests(data: Path) -> set[tuple[Path, int]]:
     requests = set()
-    for path in chain(
-        (data / ENRICHMENT_REQUEST,), (path for _, _, path in coaching_request_files(data))
-    ):
+    paths = [
+        data / ENRICHMENT_REQUEST,
+        *(history_request_path(data, days) for days in HISTORY_WINDOWS),
+    ]
+    for path in paths:
         try:
             requests.add((path, path.stat().st_mtime_ns))
         except FileNotFoundError:
@@ -230,10 +224,13 @@ def dashboard_requests(data: Path) -> set[tuple[Path, int]]:
 
 
 def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None:
-    if not bootstrap_if_needed and not read_status(cfg)["initialized"]:
-        raise AppError("bootstrap_required")
+    if not bootstrap_if_needed:
+        if not (cfg.data / "analyzer.sqlite3").is_file():
+            raise AppError("bootstrap_required")
+        with process_lock(cfg.data / ".worker.lock"), open_store(cfg.data, write=True) as store:
+            if store.meta("initialized") is None:
+                raise AppError("bootstrap_required")
     path = cfg.data / "heartbeat.json"
-    transport = SMTPTransport(cfg) if cfg.mode == "smtp" else LocalTransport()
     next_poll = monotonic()
     seen_requests: set[tuple[Path, int]] = set()
     with process_lock(cfg.data / ".watch.lock"), garmin_client(cfg, stop) as source:
@@ -245,7 +242,6 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                 if not scheduled and not requests.difference(seen_requests):
                     stop.wait(min(REQUEST_CHECK_SECONDS, until_poll))
                     continue
-                seen_requests = requests
                 stop.progress, stop.last = path, 0
                 stop.wait(0)
                 sleep_phase = "sleeping"
@@ -254,7 +250,7 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                         process_lock(cfg.data / ".worker.lock"),
                         open_store(cfg.data, write=True) as store,
                     ):
-                        worker = Worker(cfg, store, source, transport, stop.wait)
+                        worker = Worker(cfg, store, source, stop.wait)
                         if not scheduled:
                             if store.meta("initialized") is not None:
                                 worker.process_dashboard_requests()
@@ -268,6 +264,11 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                         else:
                             worker.once()
                 except AppError as exc:
+                    if exc.code == "worker_lock_busy":
+                        heartbeat(path, "sleeping")
+                        stop.progress = None
+                        stop.wait(REQUEST_CHECK_SECONDS)
+                        continue
                     LOG.warning("cycle %s", exc.code)
                     sleep_phase = "cycle_error"
                 except sqlite3.Error as exc:
@@ -276,6 +277,7 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                 except OSError as exc:
                     LOG.error("cycle filesystem_error (%s)", operational_error_code(exc))
                     sleep_phase = "cycle_error"
+                seen_requests = requests
                 heartbeat(path, sleep_phase)
                 stop.progress = None
                 if scheduled:
@@ -286,35 +288,23 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
 
 def write_command(cfg: Config, args: argparse.Namespace, stop: Stop, command: str) -> int:
     check_directory(cfg.data)
-    if command != "bootstrap" and not read_status(cfg)["initialized"]:
+    if command != "bootstrap" and not (cfg.data / "analyzer.sqlite3").is_file():
         raise AppError("bootstrap_required")
-    with process_lock(cfg.data / ".worker.lock"), open_store(cfg.data, write=True) as store:
-        if command == "enqueue":
-            cfg.check_smtp()
-            activity_id, added = store.queue_latest(utcnow().timestamp())
-            print(compact({"activity_id": activity_id, "queued": added}))
-        elif command == "retry-failed":
-            cfg.check_smtp()
-            with store.db:
-                result = store.db.execute(
-                    "UPDATE outbox SET state='pending',attempts=0,next_attempt=0,error=NULL "
-                    "WHERE state='failed' AND activity_id=?",
-                    (args.activity_id,),
-                )
-            if not result.rowcount:
-                raise AppError("no_failed_delivery")
-            print(compact({"activity_id": args.activity_id, "queued": True}))
+    with (
+        process_lock(cfg.data / ".worker.lock"),
+        open_store(cfg.data, write=True) as store,
+        garmin_client(cfg, stop) as source,
+    ):
+        if command != "bootstrap" and store.meta("initialized") is None:
+            raise AppError("bootstrap_required")
+        worker = Worker(cfg, store, source, stop.wait)
+        if command == "bootstrap":
+            days = cfg.history if args.days is None else args.days
+            if not 1 <= days <= 365:
+                raise AppError("invalid_bootstrap_days")
+            print(compact({"added": worker.bootstrap(days)}))
         else:
-            transport = SMTPTransport(cfg) if cfg.mode == "smtp" else LocalTransport()
-            with garmin_client(cfg, stop) as source:
-                worker = Worker(cfg, store, source, transport, stop.wait)
-                if command == "bootstrap":
-                    days = cfg.history if args.days is None else args.days
-                    if not 1 <= days <= 365:
-                        raise AppError("invalid_bootstrap_days")
-                    print(compact({"added": worker.bootstrap(days)}))
-                else:
-                    return 0 if worker.once() else 1
+            return 0 if worker.once() else 1
     return 0
 
 
@@ -364,10 +354,6 @@ def main(argv: list[str] | None = None) -> int:
 
             check_directory(cfg.data)
             serve_mcp(cfg, port=args.port, container=args.container)
-        elif command == "test-mail":
-            check_directory(cfg.data)
-            SMTPTransport(cfg).send_test()
-            print('{"test_mail_accepted":true}')
         elif command == "watch":
             check_directory(cfg.data)
             watch(cfg, stop, bootstrap_if_needed=getattr(args, "bootstrap_if_needed", False))
@@ -377,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if command == "watch" else 130
     except AppError as exc:
         print(exc.code, file=sys.stderr)
-        return 3 if exc.code in {"no_qualifying_run", "no_stored_run", "no_failed_delivery"} else 1
+        return 3 if exc.code == "no_qualifying_run" else 1
     except sqlite3.Error:
         print("database_error", file=sys.stderr)
         return 1

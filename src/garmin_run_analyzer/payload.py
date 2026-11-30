@@ -161,12 +161,3 @@ def bounded_report(payload: dict[str, Any], limit: int) -> dict[str, Any]:
     if len(compact(reduced).encode("utf-8")) > limit:
         raise AppError("report_exceeds_limit")
     return reduced
-
-
-def email_body(payload: dict[str, Any], limit: int) -> str:
-    try:
-        return compact(bounded_report(payload, limit))
-    except AppError as exc:
-        if exc.code == "report_exceeds_limit":
-            raise AppError("email_payload_exceeds_limit") from None
-        raise

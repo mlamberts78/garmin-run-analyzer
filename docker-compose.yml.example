@@ -30,15 +30,6 @@ services:
       <<: *settings
       GARMIN_API_KEY: &garmin-api-key ""
       HISTORY_DAYS: "42"
-      DELIVERY_MODE: local
-      # Optional Gmail delivery. Leave local mode selected until you want to send runs.
-      SMTP_USER: ""
-      SMTP_FROM: ""
-      SMTP_TO: ""
-      SMTP_APP_PASSWORD: ""
-      # For STARTTLS instead of implicit TLS on port 465, uncomment both lines.
-      # SMTP_PORT: "587"
-      # SMTP_TLS_MODE: starttls
     pids_limit: 64
     mem_limit: 768m
     stop_grace_period: 90s
@@ -93,6 +84,7 @@ services:
       CONTROL_PLANE_TUNNEL_ID: ${OPENAI_TUNNEL_ID:-}
       MCP_SERVER_URL: http://mcp:8765/mcp
       MCP_STARTUP_WAIT_TIMEOUT: 30s
+      HEALTH_LISTEN_ADDR: ":8080"
       MCP_OAUTH_DISCOVERY: disabled
       MCP_LOCAL_TOKEN: ${MCP_ACCESS_TOKEN:-}
       MCP_EXTRA_HEADERS: "X-GRA-MCP-Token: env:MCP_LOCAL_TOKEN"

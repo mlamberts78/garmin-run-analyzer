@@ -6,7 +6,7 @@ import logging
 import re
 import sqlite3
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from math import ceil
@@ -15,6 +15,7 @@ from time import monotonic, sleep
 from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
+import anyio
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -31,6 +32,7 @@ from .garmin import Source, garmin_source
 from .normalize import Metrics, pace
 from .payload import bounded_report, build
 from .store import Store, open_store
+from .tunnel_status import monitor_tunnel
 from .util import operational_error_code, process_lock, utcnow
 
 LOG = logging.getLogger(__name__)
@@ -223,7 +225,9 @@ def tool_result(tool: Callable[..., dict[str, Any]], *args: object) -> dict[str,
         return {"source": "unavailable", "warnings": [code]}
 
 
-def create_mcp_app(reports: RunReports, token: str, port: int = 8765) -> Starlette:
+def create_mcp_app(
+    reports: RunReports, token: str, port: int = 8765, *, monitor: bool = False
+) -> Starlette:
     server = FastMCP(
         "Garmin Run Analyzer",
         instructions=(
@@ -255,6 +259,19 @@ def create_mcp_app(reports: RunReports, token: str, port: int = 8765) -> Starlet
         return tool_result(reports.get_run, activity_id)
 
     app = server.streamable_http_app()
+    if monitor:
+        lifespan = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def with_tunnel_status(app: Starlette):
+            async with lifespan(app), anyio.create_task_group() as tasks:
+                tasks.start_soon(monitor_tunnel, reports.config.data)
+                try:
+                    yield
+                finally:
+                    tasks.cancel_scope.cancel()
+
+        app.router.lifespan_context = with_tunnel_status
     expected = token.encode("ascii")
 
     def require_token(app: ASGIApp) -> ASGIApp:
@@ -282,7 +299,7 @@ def serve_mcp(config: Config, *, port: int, container: bool) -> None:
         raise AppError("invalid_mcp_access_token")
     config.secret("garmin_api_key")
     uvicorn.run(
-        create_mcp_app(RunReports(config), token, port),
+        create_mcp_app(RunReports(config), token, port, monitor=container),
         host="0.0.0.0" if container else "127.0.0.1",
         port=port,
         access_log=False,

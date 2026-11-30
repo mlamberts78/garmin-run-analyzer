@@ -14,9 +14,10 @@ from garmin_run_analyzer.config import Config
 from garmin_run_analyzer.dashboard import Dashboard, Handler, revision
 from garmin_run_analyzer.garmin import Run
 from garmin_run_analyzer.store import open_store
+from garmin_run_analyzer.tunnel_status import STATUS_FILE
 from garmin_run_analyzer.util import (
-    COACHING_REQUEST_PREFIX,
     ENRICHMENT_REQUEST,
+    history_request_path,
     process_lock,
     utcnow,
 )
@@ -79,9 +80,9 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
         with open_store(tmp_path, write=True) as store:
             with store.db:
                 store.set_meta("initialized", str(START.timestamp()))
-                store.discover(run, START.timestamp(), False)
+                store.discover(run, START.timestamp())
                 store.finish(run.id, START.timestamp(), sample)
-            store.export_pending(START.timestamp())
+            store.export_pending()
         status, headers, overview = request(server, "/")
         assert status == 200 and "Cache-Control: no-store" in headers
         assert "Healthy" in overview and f"/runs/{run.id}" in overview
@@ -127,9 +128,9 @@ def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypat
         with open_store(tmp_path, write=True) as store:
             with store.db:
                 store.set_meta("initialized", str(START.timestamp()))
-                store.discover(run, START.timestamp(), False)
+                store.discover(run, START.timestamp())
                 store.finish(run.id, START.timestamp(), sample)
-            store.export_pending(START.timestamp())
+            store.export_pending()
         _, headers, page = request(server, "/")
         assert "Referrer-Policy: same-origin" in headers
         assert "Fetch run details (1)" in page and "Summary only" in page
@@ -176,72 +177,45 @@ def test_dashboard_exposes_safe_error_code_for_failed_request(tmp_path, monkeypa
         )
 
 
-def test_dashboard_requests_coaching_only_for_a_stored_run_in_smtp_mode(tmp_path, monkeypatch):
+def test_dashboard_history_and_filters_with_tunnel_status(tmp_path, monkeypatch):
+    (tmp_path / STATUS_FILE).write_text(
+        json.dumps({"state": "ready", "checked_at": utcnow().isoformat()})
+    )
     sample = json.loads(Path("docs/examples/run.json").read_text())
     run = Run(sample["activity_id"], sample["activity_type"], START, {})
-    now = START.timestamp()
-    location = f"/runs/{run.id}"
-    action = f"{location}/coach"
-    marker = tmp_path / f"{COACHING_REQUEST_PREFIX}{run.id}"
     with configure(tmp_path, monkeypatch) as server:
-        form = {"csrf": server.csrf}
         with open_store(tmp_path, write=True) as store:
             with store.db:
-                store.set_meta("delivery_mode", "local")
-                store.discover(run, now, False)
-                store.finish(run.id, now, sample)
-            store.export_pending(now)
-        assert "Email is disabled in local mode" in request(server, location)[2]
-        assert request(server, action, body=form)[0] == 409 and not marker.exists()
-        with open_store(tmp_path, write=True) as store, store.db:
-            store.set_meta("delivery_mode", "smtp")
-
-        assert "Request coaching by email" in request(server, location)[2]
-        assert request(server, action, password=False, body=form)[0] == 401
-        assert request(server, action, body=form, origin="http://outside.invalid")[0] == 403
-        assert request(server, action, body={"csrf": "wrong"})[0] == 403
-        assert request(server, "/runs/999/coach", body=form)[0] == 404
-        assert request(server, "/runs/9999999999999999999/coach", body=form)[0] == 404
+                store.set_meta("initialized", str(START.timestamp()))
+                store.discover(run, START.timestamp())
+                store.finish(run.id, START.timestamp(), sample)
+            store.export_pending()
+        _, _, page = request(server, "/?quality=full&size=60")
+        assert "MCP tunnel" in page and "Ready" in page and "Import history" in page
+        assert 'name="size"' in page and 'value="60" selected' in page
+        assert f"/runs/{run.id}" in page
+        assert f"/runs/{run.id}" not in request(server, "/?quality=summary")[2]
+        assert request(server, "/?quality=invalid")[0] == 404
+        form = {"csrf": server.csrf, "days": "365"}
+        marker = history_request_path(tmp_path, 365)
+        assert request(server, "/history", body=form, password=False)[0] == 401
+        assert request(server, "/history", body=form, origin="http://outside.invalid")[0] == 403
+        assert request(server, "/history", body={**form, "days": "366"})[0] == 400
         assert not marker.exists()
-        with process_lock(tmp_path / ".worker.lock"):
-            code, headers, _ = request(server, action, body=form)
-        assert code == 303 and f"Location: {location}" in headers
-        assert marker.is_file() and "Coaching requested" in request(server, location)[2]
-        assert read_status(server.config)["requests"]["coaching"] == 1
+        code, headers, _ = request(server, "/history", body=form)
+        assert code == 303 and "Location: /?history=queued" in headers
+        assert marker.is_file() and "Waiting to import 365 days" in request(server, "/")[2]
+        assert request(server, f"/runs/{run.id}/coach", body={"csrf": server.csrf})[0] == 404
         with open_store(tmp_path, write=True) as store, store.db:
-            assert store.run_export(run.id)["state"] is None
-            store.queue(run.id, now)
-            retry = utcnow() + timedelta(hours=1)
-            store.db.execute(
-                "UPDATE outbox SET error='smtp_connection_timeout',next_attempt=?",
-                (retry.timestamp(),),
+            store.set_meta(
+                "history_request_result",
+                json.dumps({"at": START.isoformat(), "days": 365, "added": 1, "error": None}),
             )
         marker.unlink()
-        page = request(server, location)[2]
-        assert "Email queued" in page and "Next attempt after" in page
-        assert "smtp_connection_timeout" in page
-        assert request(server, action, body=form)[0] == 303 and not marker.exists()
-        with open_store(tmp_path, write=True) as store, store.db:
-            store.db.execute("UPDATE outbox SET state='failed',error='smtp_status_534'")
-        page = request(server, location)[2]
-        assert "smtp_status_534" in page and "Retry coaching email" in page
-        with open_store(tmp_path, write=True) as store, store.db:
-            store.db.execute("UPDATE outbox SET state='sent',error=NULL")
-        page = request(server, location)[2]
-        assert "Email accepted by the mail server" in page and "Scheduled" in page
-        assert "Send coaching email again" in page and 'name="generation" value="0"' in page
-        resend_marker = tmp_path / f"{COACHING_REQUEST_PREFIX}{run.id}-0"
-        assert request(server, action, body=form)[0] == 303 and not resend_marker.exists()
-        resend_form = {**form, "generation": "0"}
-        assert request(server, action, body=resend_form, origin="http://outside.invalid")[0] == 403
-        assert not resend_marker.exists()
-        assert request(server, action, body=resend_form)[0] == 303 and resend_marker.exists()
-        page = request(server, location)[2]
-        assert "Coaching requested" in page and "Send coaching email again" not in page
-        with open_store(tmp_path, write=True) as store:
-            assert store.handle_coaching_request(run.id, now, 0)
-        resend_marker.unlink()
-        with open_store(tmp_path, write=True) as store, store.db:
-            store.db.execute("UPDATE outbox SET state='sent'")
-        assert request(server, action, body=resend_form)[0] == 303 and not resend_marker.exists()
-        assert 'name="generation" value="1"' in request(server, location)[2]
+        assert "1 run added from 365 days" in request(server, "/")[2]
+        (tmp_path / STATUS_FILE).write_text(
+            json.dumps(
+                {"state": "ready", "checked_at": (utcnow() - timedelta(minutes=2)).isoformat()}
+            )
+        )
+        assert "Status expired" in request(server, "/")[2]

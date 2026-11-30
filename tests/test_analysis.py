@@ -16,7 +16,7 @@ from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.fit import decode, parse, unpack
 from garmin_run_analyzer.garmin import Run
 from garmin_run_analyzer.normalize import rest_metrics
-from garmin_run_analyzer.payload import build, email_body, validate, validator
+from garmin_run_analyzer.payload import bounded_report, build, validate, validator
 from garmin_run_analyzer.util import compact
 
 
@@ -172,17 +172,16 @@ def test_rolling_history_comparison():
     }
 
 
-def test_email_size_and_schema_share():
+def test_report_size_and_schema_share():
     fit = decode(synthetic_fit(seconds=2400))
     payload = build(Run(1, "running", START, {}), {}, fit, Config(), warnings=[], history=[])
-    body = email_body(payload, 4500)
-    assert 0 < len(body.encode("utf-8")) <= 4500
-    assert body == email_body(payload, 4500)
-    reduced = json.loads(body)
+    reduced = bounded_report(payload, 4500)
+    assert 0 < len(compact(reduced).encode("utf-8")) <= 4500
+    assert reduced == bounded_report(payload, 4500)
     validate(reduced)
     assert reduced["laps"] == payload["laps"]
     assert reduced["truncation"]["time_series_bins_omitted"] > 0
-    with pytest.raises(AppError, match="email_payload_exceeds_limit"):
-        email_body(payload, 5)
+    with pytest.raises(AppError, match="report_exceeds_limit"):
+        bounded_report(payload, 5)
     assert validator().schema == json.loads(Path("docs/payload.schema.json").read_text())
     validate(json.loads(Path("docs/examples/run.json").read_text()))

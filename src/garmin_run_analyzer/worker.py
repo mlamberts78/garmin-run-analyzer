@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import random
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -11,21 +10,20 @@ from pathlib import Path
 from .config import AppError, Config
 from .fit import FitRun, parse_activity
 from .garmin import Run, Source
-from .mail import Transport
 from .normalize import Metrics
-from .payload import VERSION, build, email_body
+from .payload import build
 from .store import Store
 from .util import (
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
     atomic_write,
-    coaching_request_files,
     compact,
+    history_request_path,
+    history_requests,
     utcnow,
 )
 
 LOG = logging.getLogger(__name__)
-DELIVERY_ATTEMPTS = 8
 GARMIN_IMPORT_BLOCKERS = {
     "garmin_http_401",
     "garmin_http_403",
@@ -40,14 +38,12 @@ class Worker:
         config: Config,
         store: Store,
         source: Source,
-        transport: Transport,
         wait: Callable[[float], None],
         clock: Callable[[], datetime] = utcnow,
     ):
         self.cfg = config
         self.store = store
         self.source = source
-        self.transport = transport
         self.wait = wait
         self.clock = clock
 
@@ -66,13 +62,13 @@ class Worker:
             history=self.store.history(run.start.timestamp()),
         )
 
-    def bootstrap(self, days: int) -> int:
-        self.publish_delivery_mode()
+    def bootstrap(self, days: int, *, before: datetime | None = None) -> int:
         started = self.clock()
         if self.store.garmin_retry_at() > started.timestamp():
             raise AppError("garmin_backoff")
         try:
-            runs = self.source.list_runs(started - timedelta(days=days), started)
+            end = before if before is not None else started
+            runs = self.source.list_runs(end - timedelta(days=days), end)
         except AppError as exc:
             with self.store.db:
                 self.store.defer_garmin(self.clock().timestamp(), exc)
@@ -81,7 +77,7 @@ class Worker:
         with self.store.db:
             for run in runs:
                 self.wait(0)
-                if self.store.discover(run, started.timestamp(), auto_mail=False):
+                if self.store.discover(run, started.timestamp(), restore_pruned=before is not None):
                     self.store.finish(
                         run.id,
                         started.timestamp(),
@@ -91,8 +87,7 @@ class Worker:
             if not self.store.meta("initialized"):
                 self.store.set_meta("initialized", str(started.timestamp()))
                 self.store.set_meta("watermark", str(started.timestamp()))
-        # Repair only local bootstrap exports during this command. Never enqueue existing runs here.
-        self.store.export_pending(started.timestamp(), bootstrap_only=True)
+        self.store.export_pending(bootstrap_only=True)
         return count
 
     def poll(self, now: datetime) -> bool:
@@ -122,7 +117,7 @@ class Worker:
             return False
         with self.store.db:
             for run in runs:
-                self.store.discover(run, now.timestamp(), auto_mail=self.cfg.mode == "smtp")
+                self.store.discover(run, now.timestamp())
             self.store.set_meta("watermark", str(now.timestamp()))
             self.store.db.execute(
                 "DELETE FROM meta WHERE key IN ('listing_error','poll_not_before')"
@@ -199,67 +194,6 @@ class Worker:
                 )
         return successful
 
-    def deliver(self, now: float) -> bool:
-        if self.cfg.mode != "smtp":
-            return True
-        successful = True
-        for row in self.store.delivery_due(now, self.cfg.batch):
-            self.wait(0)
-            key = row["activity_id"], row["version"]
-            attempt = row["attempts"] + 1
-            delay = min(21600, 60 * 2 ** min(attempt - 1, 9)) + random.uniform(0, 15)
-            try:
-                if row["version"] != VERSION or row["payload"] is None:
-                    raise AppError("unsupported_outbox_payload")
-                if attempt > DELIVERY_ATTEMPTS:
-                    raise AppError("smtp_attempts_exhausted")
-                body = email_body(json.loads(row["payload"]), self.cfg.email_limit)
-                with self.store.db:
-                    self.store.db.execute(
-                        "UPDATE outbox SET attempts=?,next_attempt=? WHERE activity_id=? AND version=?",
-                        (attempt, self.clock().timestamp() + delay, *key),
-                    )
-                resend = f"-r{row['generation']}" if row["generation"] else ""
-                self.transport.send(
-                    f"GARMIN-RUN {key[0]}",
-                    body,
-                    f"<garmin-run-{key[0]}-v{key[1]}{resend}@garmin-run-analyzer.invalid>",
-                )
-            except AppError as exc:
-                successful = False
-                busy = exc.code == "smtp_lock_busy"
-                attempts = row["attempts"] if busy else min(attempt, DELIVERY_ATTEMPTS)
-                retry_delay = 60 if busy else delay
-                failed = not busy and (
-                    attempt >= DELIVERY_ATTEMPTS
-                    or exc.code
-                    in {
-                        "email_payload_exceeds_limit",
-                        "invalid_payload_schema",
-                        "unsupported_outbox_payload",
-                    }
-                )
-                with self.store.db:
-                    self.store.db.execute(
-                        """UPDATE outbox SET state=?,error=?,attempts=?,next_attempt=?
-                           WHERE activity_id=? AND version=?""",
-                        (
-                            "failed" if failed else "pending",
-                            exc.code,
-                            attempts,
-                            self.clock().timestamp() + retry_delay,
-                            *key,
-                        ),
-                    )
-                self.report("delivery", exc.code)
-            else:
-                with self.store.db:
-                    self.store.db.execute(
-                        "UPDATE outbox SET state='sent',error=NULL,sent=? WHERE activity_id=? AND version=?",
-                        (self.clock().timestamp(), *key),
-                    )
-        return successful
-
     def queue_requested_enrichment(self, now: float) -> int:
         claim = self.cfg.data / ENRICHMENT_CLAIM
         if not claim.is_file():
@@ -271,50 +205,54 @@ class Worker:
         claim.unlink()
         return count
 
-    def publish_delivery_mode(self) -> None:
-        if self.store.meta("delivery_mode") != self.cfg.mode:
-            with self.store.db:
-                self.store.set_meta("delivery_mode", self.cfg.mode)
-
-    def queue_requested_coaching(self, now: float) -> None:
-        for activity_id, generation, path in coaching_request_files(self.cfg.data):
-            self.wait(0)
-            if self.cfg.mode == "local" or self.store.handle_coaching_request(
-                activity_id, now, generation
-            ):
-                path.unlink(missing_ok=True)
-
-    def export_and_deliver(self) -> bool:
-        now = self.clock().timestamp()
-        self.store.export_pending(now)
-        self.queue_requested_coaching(now)
-        return self.deliver(self.clock().timestamp())
-
     def process_dashboard_requests(self) -> None:
-        now = self.clock().timestamp()
-        self.publish_delivery_mode()
-        historical = self.queue_requested_enrichment(now)
-        # Deliver stored reports before making any Garmin requests.
-        self.queue_requested_coaching(now)
-        self.deliver(self.clock().timestamp())
-        if historical and self.store.meta("listing_error") not in GARMIN_IMPORT_BLOCKERS:
+        self.process_history_requests()
+        details = self.queue_requested_enrichment(self.clock().timestamp())
+        if details and self.store.meta("listing_error") not in GARMIN_IMPORT_BLOCKERS:
             self.imports(self.clock().timestamp())
-            self.export_and_deliver()
+        self.store.export_pending()
+
+    def process_history_requests(self) -> bool:
+        requested = history_requests(self.cfg.data)
+        watermark = self.store.meta("watermark")
+        if not requested or watermark is None:
+            return True
+        if self.store.garmin_retry_at() > self.clock().timestamp():
+            return False
+        days = max(requested)
+        added = None
+        error = None
+        try:
+            added = self.bootstrap(days, before=datetime.fromtimestamp(float(watermark), UTC))
+        except AppError as exc:
+            error = exc.code
+            self.report("history", error)
+        with self.store.db:
+            self.store.set_meta(
+                "history_request_result",
+                compact(
+                    {"days": days, "at": self.clock().isoformat(), "added": added, "error": error}
+                ),
+            )
+        if error is None:
+            for period in requested:
+                history_request_path(self.cfg.data, period).unlink(missing_ok=True)
+        return error is None
 
     def once(self) -> bool:
         now = self.clock()
-        self.publish_delivery_mode()
-        self.queue_requested_enrichment(now.timestamp())
         listed = self.poll(now)
+        history_ok = self.process_history_requests() if listed else False
+        self.queue_requested_enrichment(self.clock().timestamp())
         upstream = self.store.meta("listing_error")
         imported = (
             self.imports(self.clock().timestamp())
             if listed or upstream not in GARMIN_IMPORT_BLOCKERS
             else False
         )
-        delivered = self.export_and_deliver()
+        self.store.export_pending()
         self.store.prune(now.timestamp() - self.cfg.retain * 86400)
-        return listed and imported and delivered
+        return listed and imported and history_ok
 
 
 def heartbeat(path: Path, phase: str) -> None:

@@ -16,9 +16,9 @@ from mcp.client.streamable_http import streamable_http_client
 
 from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Run
-from garmin_run_analyzer.mail import LocalTransport
 from garmin_run_analyzer.mcp_server import TOKEN_HEADER, RunReports, create_mcp_app
 from garmin_run_analyzer.store import open_store
+from garmin_run_analyzer.tunnel_status import probe_tunnel
 from garmin_run_analyzer.util import process_lock
 from garmin_run_analyzer.worker import Worker
 
@@ -57,7 +57,7 @@ class FakeGarmin:
 
 def bootstrap(config, source):
     with open_store(config.data, write=True) as store:
-        Worker(config, store, source, LocalTransport(), lambda _: None, lambda: NOW).bootstrap(42)
+        Worker(config, store, source, lambda _: None, lambda: NOW).bootstrap(42)
     source.listings.clear()
 
 
@@ -78,11 +78,10 @@ def test_mcp_reads_new_run_before_poll_and_reuses_saved_report(tmp_path):
         assert store.meta("watermark") == str(NOW.timestamp())
         assert store.run_payload(456) is None
         assert store.db.execute("SELECT count(*) FROM activities").fetchone()[0] == 1
-        assert store.db.execute("SELECT count(*) FROM outbox").fetchone()[0] == 0
-        store.discover(source.runs[-1], NOW.timestamp(), False)
+        store.discover(source.runs[-1], NOW.timestamp())
         store.finish(456, NOW.timestamp(), latest["report"])
     with open_store(tmp_path, write=True) as store:
-        store.export_pending(NOW.timestamp())
+        store.export_pending()
     assert (
         RunReports(config, source.connect, lambda: NOW).get_latest_run()["report"]
         == latest["report"]
@@ -122,7 +121,7 @@ def test_mcp_and_worker_share_garmin_backoff(tmp_path):
     assert result["warnings"] == ["garmin_backoff"] and len(source.listings) == 1
     source.error = None
     with open_store(tmp_path, write=True) as store:
-        worker = Worker(config, store, source, LocalTransport(), lambda _: None, lambda: NOW)
+        worker = Worker(config, store, source, lambda _: None, lambda: NOW)
         assert not worker.poll(NOW)
         assert not worker.imports(NOW.timestamp())
         assert len(source.listings) == 1 and source.downloads == []
@@ -158,6 +157,12 @@ def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, mo
     app = create_mcp_app(RunReports(config, source.connect, lambda: NOW), TOKEN)
 
     async def exercise():
+        def tunnel_reply(request):
+            assert str(request.url) == "http://mcp-tunnel:8080/readyz"
+            return httpx.Response(503, text="synthetic private diagnostics")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(tunnel_reply)) as health:
+            assert await probe_tunnel(health) == "not_ready"
         transport = httpx.ASGITransport(app=app)
         url = "http://mcp:8765/mcp"
         async with (

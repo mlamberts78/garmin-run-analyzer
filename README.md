@@ -1,6 +1,6 @@
 # Garmin Run Analyzer
 
-Garmin Run Analyzer is a private, single-user Linux worker for running activities. It polls the official Garmin Connect Personal API, enriches runs with FIT data, and saves privacy-filtered JSON. SQLite keeps the history, retry state, and deduplication records. Local mode is the default. SMTP can deliver selected exports to your Gmail inbox for a separately configured ChatGPT Work workflow.
+Garmin Run Analyzer is a private, single-user Linux worker for running activities. It polls the official Garmin Connect Personal API, enriches runs with FIT data, and saves privacy-filtered JSON. SQLite keeps the history, retry state, and deduplication records. The optional MCP profile provides interactive coaching in ChatGPT Work.
 
 ## First run
 
@@ -17,16 +17,14 @@ docker compose up -d --build
 docker compose logs -f analyzer
 ```
 
-On the first start, the analyzer loads 42 days of summaries without queuing mail. Docker keeps the database, exports, and coaching prompt in the `data` volume. Git ignores your local Compose file. Open `http://<server-ip>:2000` from your network and sign in as `analyzer`. On the Docker host, use [127.0.0.1:2000](http://127.0.0.1:2000). [Private dashboard](docs/runbook.md#private-dashboard)
+On the first start, the analyzer loads 42 days of summaries. Docker keeps the database, exports, and coaching prompt in the `data` volume. Git ignores your local Compose file. Open `http://<server-ip>:2000` from your network and sign in as `analyzer`. On the Docker host, use [127.0.0.1:2000](http://127.0.0.1:2000). [Private dashboard](docs/runbook.md#private-dashboard)
 
 ## What happens after a run
 
-For on-demand coaching without email, enable the optional MCP profile and ask ChatGPT Work for your latest run. The tool checks Garmin after your watch syncs, including between scheduled polls. [Connect ChatGPT Work to Garmin via MCP](docs/mcp.md)
+For on-demand coaching, enable the optional MCP profile and ask ChatGPT Work for your latest run. The tool checks Garmin after your watch syncs, including between scheduled polls. [Connect ChatGPT Work to Garmin via MCP](docs/mcp.md)
 
 1. **Garmin Connect** receives the activity when your watch syncs. The analyzer checks Garmin every 15 minutes by default. It imports each new run and calculates the available measurements, trends, and training comparisons locally. Garmin can take longer to make the FIT file available. The analyzer retries delayed data and can publish a partial report if data is still missing.
-2. **Dashboard** shows the report under **Recent runs** as soon as the worker stores it. Open the run for its measurements, laps, time series, training history, and JSON download. Choose **Fetch run details** on the overview to start retrieving available FIT data for historical summaries. An idle worker checks for dashboard requests every two seconds.
-3. **Local mode** is the default. For written coaching, download the run JSON and give it to ChatGPT together with the Dutch instructions under **Coaching prompt**.
-4. **Email mode** (`DELIVERY_MODE: smtp`) automatically queues new run reports for your Gmail inbox. Open a stored run and choose **Request coaching by email** or **Send coaching email again**. The run page shows the latest delivery status. The email contains the run data as JSON. A separately configured ChatGPT Work task writes the coaching feedback, which you can open from **Scheduled** in ChatGPT. [Gmail setup](docs/runbook.md#optional-gmail-delivery) · [ChatGPT Work setup](docs/chatgpt.md)
+2. **Dashboard** shows the report under **Recent runs** as soon as the worker stores it. Open the run for its measurements, laps, time series, training history, and JSON download. Use **Import runs** for more history and **Fetch run details** to retrieve available FIT data for historical summaries. Check tunnel readiness or filter the run table on the overview. An idle worker checks for dashboard requests every two seconds.
 
 ## Commands
 
@@ -37,22 +35,19 @@ For commands against an active service, use `docker compose exec analyzer garmin
 | `doctor` | Checks configuration, private directories, key readability, and the local database. |
 | `doctor --online` | Also checks Garmin authentication and a read-only activity list request. |
 | `preview --latest` | Fetches the latest qualifying run inside the lookback and prints one sanitized JSON document. |
-| `bootstrap --days 42` | Initializes or extends local summary history. Existing watermarks and deliveries are preserved. |
-| `once` | Runs listing, import, export, and any eligible SMTP delivery. |
+| `bootstrap --days 42` | Initializes or extends local summary history and preserves the existing listing watermark. |
+| `once` | Runs listing, import and export. |
 | `watch` | Repeats the cycle on the configured interval. The Compose file uses `watch --bootstrap-if-needed` to initialize an empty database. |
-| `status` | Shows the poll watermark, worker condition, dashboard requests, recent operational errors, and outbox age. |
-| `enqueue --latest` | Queues the newest stored payload once when SMTP is enabled. |
-| `test-mail` | Sends only a synthetic `GARMIN-RUN-TEST` message on explicit invocation with SMTP credentials. |
-| `retry-failed <activity_id>` | Explicitly resets a terminally failed delivery after fixing the condition. |
+| `status` | Shows the poll watermark, worker condition, dashboard requests, recent operational errors, and tunnel readiness. |
 | `health` | Checks worker liveness, listing freshness, and upstream degradation locally. |
 | `dashboard` | Serves the dashboard at port 2000 using the configured dashboard password. |
 | `mcp` | Serves authenticated, read-only run tools for the private OpenAI tunnel. |
 
-Exit codes are 0 for success, 1 for operational failure, 2 for invalid CLI usage, 3 when a requested run or failed delivery is absent, and 130 on interrupted one-shot commands. Operational errors go to stderr. `once` can return 1 after committing independent successful work.
+Exit codes are 0 for success, 1 for operational failure, 2 for invalid CLI usage, 3 when a requested run is absent, and 130 on interrupted one-shot commands. Operational errors go to stderr. `once` can return 1 after committing independent successful work.
 
 ## Development and reference
 
-Use Python 3.12 and uv. The lock pins runtime and development packages. Tests use mocked HTTP and SMTP and FIT binaries generated by Garmin's encoder.
+Use Python 3.12 and uv. The lock pins runtime and development packages. Tests use mocked HTTP and FIT binaries generated by Garmin's encoder.
 
 ```sh
 uv sync --locked --extra dev

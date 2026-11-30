@@ -5,7 +5,7 @@ The optional `mcp` Compose profile connects ChatGPT Work to the official Garmin 
 ## Start on Rocky
 
 1. In OpenAI Platform, create a Secure MCP Tunnel associated with the same ChatGPT workspace where you will create the plugin. Create a restricted tunnel runtime key with Tunnels Read + Use. Creating or managing the tunnel requires Tunnels Read + Manage. Keep the tunnel ID and runtime key for the next step. [OpenAI Secure MCP Tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
-2. Update your checkout with `git pull --ff-only`. For an existing installation, merge the `mcp` and `mcp-tunnel` services and the top-level `networks` section from `docker-compose.yml.example` into your local `docker-compose.yml`. Add the `&garmin-api-key` anchor before the existing Garmin key value in the analyzer environment, matching the template. Keep your current dashboard credentials and delivery settings during setup. Use the updated example directly for a new installation.
+2. Update your checkout with `git pull --ff-only`. For an existing installation, merge the `mcp` and `mcp-tunnel` services and the top-level `networks` section from `docker-compose.yml.example` into your local `docker-compose.yml`. Add the `&garmin-api-key` anchor before the existing Garmin key value in the analyzer environment, matching the template. Keep your current dashboard credentials. For an existing MCP setup, add `HEALTH_LISTEN_ADDR: ":8080"` to the `mcp-tunnel` environment to enable the dashboard status card. Use the updated example directly for a new installation.
 3. Create or edit the ignored `.env` in the checkout. Keep it accessible only to you. Generate the internal token with `openssl rand -hex 32`. Store the credentials locally using these names.
 
    ```dotenv
@@ -30,7 +30,6 @@ Both MCP containers use a separate Docker network and publish no ports. The tunn
 1. In ChatGPT on the web, select **Plugins → + → Add custom MCP server**. Name the plugin Garmin Run Analyzer, choose **Tunnel**, and select the tunnel associated with your workspace. The tunnel handles the upstream token. Select **No authentication** for the ChatGPT plugin itself if prompted. Keep the plugin private to your intended workspace. [Add a custom MCP server](https://developers.openai.com/api/docs/guides/custom-mcp-server)
 2. Confirm that tool discovery lists `get_latest_run`, `list_recent_runs`, and `get_run`. In a Work conversation, select the Garmin plugin and ask, “Analyseer mijn laatste run. Was mijn tempo stabiel en wat raad je aan voor mijn volgende training?” Compare the reported activity ID and date with Garmin Connect. Ask a follow-up about that same run and check the ID again.
 3. Check the **PORTS** column of `docker compose --profile mcp ps`. `mcp` and `mcp-tunnel` must show no host port mappings. A container port by itself is not a host mapping. If the tunnel is absent from ChatGPT, check the workspace association and tunnel permissions. If it is visible but discovery fails, check the service logs and that both services use the same internal token. [OpenAI tunnel troubleshooting](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels#troubleshooting)
-4. Once Work has successfully retrieved your synced run, pause your Gmail task in **Scheduled**. To stop automatic email deliveries, set `DELIVERY_MODE: local` in the analyzer environment and apply it with `docker compose up -d analyzer`.
 
 ## Tools and coaching instructions
 
@@ -40,6 +39,6 @@ Both MCP containers use a separate Docker network and publish no ports. The tunn
 | `list_recent_runs` | Lists up to 20 stored runs with activity ID, local start time, distance, timer time, pace and data quality. The default is five. |
 | `get_run` | Retrieves a report by activity ID, including a recent live snapshot while it is waiting for the normal import. |
 
-Keep your personal coaching profile in Work. Replace its Gmail selection instructions with this Dutch text.
+Keep your personal coaching profile in Work. Use these Dutch data-source instructions.
 
 > Gebruik Garmin Run Analyzer als databron. Roep `get_latest_run` aan als ik naar mijn laatste run vraag. Noem de datum, starttijd en het activiteit-ID. Meld het als Garmin niet live gecontroleerd kon worden of een deel van de meetgegevens ontbreekt. Als ik naar mijn zojuist gelopen training vraag en de beschikbare run ouder is, vraag me te controleren of Garmin Connect klaar is met synchroniseren. Gebruik bij vervolgvragen `get_run` met hetzelfde activiteit-ID. Gebruik `list_recent_runs` als je eerdere trainingen wilt vergelijken. Beantwoord vervolgvragen ook als je deze run eerder hebt geanalyseerd.

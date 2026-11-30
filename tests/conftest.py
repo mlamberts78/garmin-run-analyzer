@@ -77,14 +77,9 @@ def offline(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     monkeypatch.setattr("socket.socket.connect", blocked)
     monkeypatch.setattr("socket.create_connection", blocked)
-    monkeypatch.setenv("DELIVERY_MODE", "local")
     monkeypatch.setenv("TZ", "Europe/Amsterdam")
     for key in (
-        "SMTP_FROM",
-        "SMTP_TO",
-        "SMTP_USER",
         "GARMIN_API_KEY",
-        "SMTP_APP_PASSWORD",
         "DASHBOARD_PASSWORD",
     ):
         monkeypatch.delenv(key, raising=False)

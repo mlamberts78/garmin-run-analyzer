@@ -21,7 +21,7 @@ Development verification ran on Windows with CPython 3.12.1, uv 0.13.10, and Doc
 
 `$graPythonInstall` denotes the locally installed Python 3.12 executable. The uv commands used a workspace-local `UV_CACHE_DIR` and `UV_PROJECT_ENVIRONMENT` for the verification environments. For a clean checkout, use the portable `uv sync` and `uv run` commands in the README.
 
-Docker Engine was unavailable on this host. The Linux image build, container smoke test and POSIX SIGTERM test still need verification. No production account, data or credentials were accessed, no real email was sent, and no service was deployed. The Linux runbook lists the separate owner-run Garmin authentication, Fenix 8 FIT, Gmail and ChatGPT Work checks. [Linux runbook](runbook.md)
+Docker Engine was unavailable on this host. The Linux image build, container smoke test and POSIX SIGTERM test still need verification. These checks used synthetic data. The Linux runbook and MCP guide describe the current owner-run Garmin, FIT and ChatGPT Work checks. [Linux runbook](runbook.md) · [MCP guide](mcp.md)
 
 ## Source tree
 

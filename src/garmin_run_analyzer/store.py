@@ -11,7 +11,6 @@ from typing import Any
 from .config import AppError
 from .garmin import Run
 from .normalize import Metrics
-from .payload import VERSION
 from .util import atomic_write, compact
 
 MIGRATIONS = (
@@ -49,14 +48,18 @@ MIGRATIONS = (
                          code TEXT NOT NULL);
     """,
     "ALTER TABLE outbox ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
+    """
+    DROP TABLE outbox;
+    ALTER TABLE activities DROP COLUMN auto_mail;
+    DELETE FROM meta WHERE key='delivery_mode';
+    DELETE FROM errors WHERE stage='delivery';
+    """,
 )
 
 SUMMARY_ONLY = (
     "EXISTS (SELECT 1 FROM json_each(payload,'$.warnings') WHERE value='bootstrap_summary')"
 )
-ENRICHABLE = f"""exported=1 AND completed IS NOT NULL AND auto_mail=0 AND {SUMMARY_ONLY}
-    AND NOT EXISTS (SELECT 1 FROM outbox WHERE outbox.activity_id=activities.id
-                    AND outbox.state IN ('pending','failed'))"""
+ENRICHABLE = f"exported=1 AND completed IS NOT NULL AND {SUMMARY_ONLY}"
 
 
 @contextmanager
@@ -114,11 +117,14 @@ class Store:
             )
             self.db.execute("DELETE FROM errors WHERE id <= (SELECT max(id)-100 FROM errors)")
 
-    def discover(self, run: Run, now: float, auto_mail: bool) -> bool:
+    def discover(self, run: Run, now: float, *, restore_pruned: bool = False) -> bool:
         cursor = self.db.execute(
-            """INSERT OR IGNORE INTO activities(id,kind,started,discovered,metrics,auto_mail)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (run.id, run.kind, run.start.timestamp(), now, compact(run.metrics), auto_mail),
+            """INSERT INTO activities(id,kind,started,discovered,metrics) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, started=excluded.started,
+                discovered=excluded.discovered, metrics=excluded.metrics, details=NULL,
+                attempts=0, next_attempt=0, completed=NULL, exported=0
+               WHERE ? AND activities.kind='pruned'""",
+            (run.id, run.kind, run.start.timestamp(), now, compact(run.metrics), restore_pruned),
         )
         return cursor.rowcount == 1
 
@@ -151,11 +157,11 @@ class Store:
             (now, compact(payload), compact(metrics), activity_id),
         )
 
-    def export_pending(self, now: float, *, bootstrap_only: bool = False) -> int:
+    def export_pending(self, *, bootstrap_only: bool = False) -> int:
         self.exports.mkdir(mode=0o700, exist_ok=True)
         count = 0
         rows = self.db.execute(
-            f"""SELECT id, payload, auto_mail FROM activities WHERE payload IS NOT NULL AND exported=0
+            f"""SELECT id, payload FROM activities WHERE payload IS NOT NULL AND exported=0
                AND (?=0 OR {SUMMARY_ONLY})""",
             (bootstrap_only,),
         )
@@ -163,25 +169,19 @@ class Store:
             atomic_write(self.exports / f"{row['id']}.json", row["payload"] + "\n")
             with self.db:
                 self.db.execute("UPDATE activities SET exported=1 WHERE id=?", (row["id"],))
-                if row["auto_mail"]:
-                    self.queue(row["id"], now)
             count += 1
         return count
 
-    def queue(self, activity_id: int, now: float) -> bool:
-        cursor = self.db.execute(
-            "INSERT OR IGNORE INTO outbox(activity_id,version,queued) VALUES (?, ?, ?)",
-            (activity_id, VERSION, now),
-        )
-        return cursor.rowcount == 1
-
-    def recent_runs(self, page_size: int, offset: int) -> list[sqlite3.Row]:
+    def recent_runs(self, page_size: int, offset: int, quality: str = "all") -> list[sqlite3.Row]:
         return self.db.execute(
             f"""SELECT id, kind, started, metrics, json_extract(payload, '$.partial') AS partial,
                       {SUMMARY_ONLY} AS summary_only, completed IS NULL AS enriching
                FROM activities WHERE payload IS NOT NULL AND exported=1
+               AND (?='all' OR CASE WHEN completed IS NULL THEN 'queued'
+                    WHEN {SUMMARY_ONLY} THEN 'summary' WHEN json_extract(payload, '$.partial')
+                    THEN 'partial' ELSE 'full' END = ?)
                ORDER BY started DESC,id DESC LIMIT ? OFFSET ?""",
-            (page_size, offset),
+            (quality, quality, page_size, offset),
         ).fetchall()
 
     def enrichable_count(self) -> int:
@@ -201,13 +201,9 @@ class Store:
 
     def run_export(self, activity_id: int) -> sqlite3.Row | None:
         row: sqlite3.Row | None = self.db.execute(
-            """SELECT activities.payload, activities.completed, activities.next_attempt AS details_retry_at,
-                      outbox.state, outbox.error, outbox.generation,
-                      outbox.next_attempt AS delivery_retry_at
-               FROM activities LEFT JOIN outbox
-                 ON outbox.activity_id=activities.id AND outbox.version=?
-               WHERE activities.id=? AND activities.exported=1 AND activities.payload IS NOT NULL""",
-            (VERSION, activity_id),
+            """SELECT payload, completed, next_attempt AS details_retry_at
+               FROM activities WHERE id=? AND exported=1 AND payload IS NOT NULL""",
+            (activity_id,),
         ).fetchone()
         return row
 
@@ -222,54 +218,9 @@ class Store:
         ).fetchone()
         return str(row[0]) if row else None
 
-    def handle_coaching_request(self, activity_id: int, now: float, generation: int | None) -> bool:
-        row = self.db.execute(
-            "SELECT completed,exported FROM activities WHERE id=? AND payload IS NOT NULL",
-            (activity_id,),
-        ).fetchone()
-        if row is None:
-            return True
-        if row["completed"] is None or not row["exported"]:
-            return False
-        with self.db:
-            if generation is None:
-                self.queue(activity_id, now)
-            else:
-                self.db.execute(
-                    """UPDATE outbox SET generation=generation+1, queued=?, state='pending',
-                              next_attempt=0, attempts=0, error=NULL, sent=NULL
-                       WHERE activity_id=? AND version=? AND generation=?
-                         AND state IN ('sent','failed')""",
-                    (now, activity_id, VERSION, generation),
-                )
-        return True
-
-    def queue_latest(self, now: float) -> tuple[int, bool]:
-        row = self.db.execute(
-            """SELECT id,completed FROM activities WHERE exported=1 AND payload IS NOT NULL
-               ORDER BY started DESC,id DESC LIMIT 1"""
-        ).fetchone()
-        if row is None:
-            raise AppError("no_stored_run")
-        if row["completed"] is None:
-            raise AppError("run_import_in_progress")
-        with self.db:
-            return row[0], self.queue(row[0], now)
-
-    def delivery_due(self, now: float, batch: int) -> list[sqlite3.Row]:
-        return self.db.execute(
-            """SELECT outbox.*, activities.payload FROM outbox JOIN activities
-                 ON activities.id = outbox.activity_id
-               WHERE outbox.state='pending' AND outbox.next_attempt<=?
-               ORDER BY outbox.queued,outbox.activity_id LIMIT ?""",
-            (now, batch),
-        ).fetchall()
-
     def prune(self, before: float) -> None:
         for row in self.db.execute(
-            """SELECT id FROM activities WHERE completed<? AND payload IS NOT NULL AND exported=1
-               AND NOT EXISTS (SELECT 1 FROM outbox WHERE outbox.activity_id=activities.id
-                               AND outbox.state IN ('pending','failed'))""",
+            """SELECT id FROM activities WHERE completed<? AND payload IS NOT NULL AND exported=1""",
             (before,),
         ).fetchall():
             (self.exports / f"{row[0]}.json").unlink(missing_ok=True)
@@ -283,9 +234,6 @@ class Store:
         def iso(value: str | None) -> str | None:
             return datetime.fromtimestamp(float(value), UTC).isoformat() if value else None
 
-        oldest = self.db.execute("SELECT min(queued) FROM outbox WHERE state='pending'").fetchone()[
-            0
-        ]
         counts = self.db.execute(
             f"""SELECT count(*), count(*) FILTER (WHERE completed IS NULL),
                count(*) FILTER (WHERE payload IS NOT NULL AND exported=0),
@@ -294,11 +242,9 @@ class Store:
                count(*) FILTER (WHERE completed IS NULL AND exported=1 AND {SUMMARY_ONLY})
                FROM activities"""
         ).fetchone()
-        states = {key: 0 for key in ("pending", "failed", "sent")}
-        states.update(self.db.execute("SELECT state,count(*) FROM outbox GROUP BY state"))
         return {
             "initialized": self.meta("initialized") is not None,
-            "delivery_mode": self.meta("delivery_mode"),
+            "history_request_result": json.loads(self.meta("history_request_result") or "null"),
             "last_successful_poll": iso(self.meta("watermark")),
             "last_listing_error": self.meta("listing_error"),
             "lookback_gap": json.loads(self.meta("lookback_gap") or "null"),
@@ -315,17 +261,6 @@ class Store:
                     counts,
                 )
             ),
-            "delivery": {
-                **states,
-                "oldest_pending_seconds": max(0, int(now - oldest)) if oldest is not None else None,
-                "recent_failed": [
-                    dict(row)
-                    for row in self.db.execute(
-                        "SELECT activity_id,version,attempts,error FROM outbox WHERE state='failed' "
-                        "ORDER BY next_attempt DESC LIMIT 10"
-                    )
-                ],
-            },
             "recent_errors": [
                 {"at": iso(str(t)), "stage": stage, "code": code}
                 for t, stage, code in self.db.execute(
