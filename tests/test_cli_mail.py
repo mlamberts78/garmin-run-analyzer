@@ -12,6 +12,7 @@ from garmin_run_analyzer import cli
 from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Run
 from garmin_run_analyzer.mail import SMTPTransport
+from garmin_run_analyzer.store import open_store
 from garmin_run_analyzer.util import process_lock
 
 
@@ -112,6 +113,11 @@ def test_cli_doctor_status_and_preview(synthetic_key, monkeypatch, capsys):
     assert not (path / "analyzer.sqlite3").exists()
     assert cli.main(["status"]) == 0
     assert json.loads(capsys.readouterr().out)["initialized"] is False
+    previous = Run(41, "running", START - timedelta(days=2), {"distance_m": 5000})
+    with open_store(path, write=True) as store, store.db:
+        store.discover(previous, START.timestamp(), False)
+    assert cli.main(["preview", "--latest"]) == 0
+    assert json.loads(capsys.readouterr().out)["history"]["windows"][0]["run_count"] == 1
 
 
 def test_test_mail_subject_and_local_mode_guard(tmp_path, monkeypatch, capsys):

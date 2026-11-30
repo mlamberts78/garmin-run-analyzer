@@ -57,6 +57,9 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     commands.add_parser("bootstrap").add_argument("--days", type=int)
     commands.add_parser("enqueue").add_argument("--latest", action="store_true", required=True)
     commands.add_parser("retry-failed").add_argument("activity_id", type=int)
+    dashboard = commands.add_parser("dashboard")
+    dashboard.add_argument("--port", type=int, default=8765)
+    dashboard.add_argument("--container", action="store_true", help=argparse.SUPPRESS)
     for name in ("once", "watch", "status", "test-mail", "health"):
         commands.add_parser(name)
     return parser.parse_args(argv)
@@ -101,7 +104,7 @@ def read_status(cfg: Config) -> dict[str, Any]:
         return store.status(utcnow().timestamp())
 
 
-def health(cfg: Config, status: dict[str, Any]) -> str:
+def health(cfg: Config, status: dict[str, Any], *, same_pid_namespace: bool = True) -> str:
     try:
         worker = json.loads((cfg.data / "heartbeat.json").read_text(encoding="utf-8"))
         age = utcnow().timestamp() - worker["at"]
@@ -113,7 +116,11 @@ def health(cfg: Config, status: dict[str, Any]) -> str:
             return "worker_stalled_or_stopped"
         if not isinstance(worker["pid"], int) or worker["pid"] < 1:
             return "worker_stalled_or_stopped"
-        if sys.platform.startswith("linux") and not Path(f"/proc/{worker['pid']}").exists():
+        if (
+            same_pid_namespace
+            and sys.platform.startswith("linux")
+            and not Path(f"/proc/{worker['pid']}").exists()
+        ):
             return "worker_stalled_or_stopped"
         # A stale working-phase heartbeat cannot be made healthy by a recent successful listing.
         lease = cfg.data / ".watch.lock"
@@ -177,7 +184,11 @@ def preview(cfg: Config, stop: Stop) -> None:
         fit = parse_fit(source.download(run.id), cfg, stop.wait)
         if abs(fit.start - run.start.timestamp()) > 120:
             raise AppError("fit_activity_mismatch")
-        print(compact(build(run, information, fit, cfg, warnings=[], history=[])))
+        history = []
+        if (cfg.data / "analyzer.sqlite3").exists():
+            with open_store(cfg.data) as store:
+                history = store.history(run.start.timestamp())
+        print(compact(build(run, information, fit, cfg, warnings=[], history=history)))
 
 
 def watch(cfg: Config, stop: Stop) -> None:
@@ -275,6 +286,19 @@ def main(argv: list[str] | None = None) -> int:
             doctor(cfg, stop, args.online)
         elif command == "preview":
             preview(cfg, stop)
+        elif command == "dashboard":
+            from .dashboard import serve
+
+            check_directory(cfg.data)
+
+            def dashboard_status() -> dict[str, Any]:
+                status = read_status(cfg)
+                return {
+                    **status,
+                    "worker": health(cfg, status, same_pid_namespace=not args.container),
+                }
+
+            serve(cfg, args.port, args.container, stop.event, dashboard_status)
         elif command == "test-mail":
             check_directory(cfg.data)
             with process_lock(cfg.data / ".worker.lock"):

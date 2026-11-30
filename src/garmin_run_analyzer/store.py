@@ -159,6 +159,20 @@ class Store:
         )
         return cursor.rowcount == 1
 
+    def recent_runs(self, page_size: int, offset: int) -> list[sqlite3.Row]:
+        return self.db.execute(
+            """SELECT id, kind, started, metrics, json_extract(payload, '$.partial') AS partial
+               FROM activities WHERE payload IS NOT NULL AND exported=1
+               ORDER BY started DESC,id DESC LIMIT ? OFFSET ?""",
+            (page_size, offset),
+        ).fetchall()
+
+    def run_payload(self, activity_id: int) -> str | None:
+        row = self.db.execute(
+            "SELECT payload FROM activities WHERE id=? AND exported=1", (activity_id,)
+        ).fetchone()
+        return str(row[0]) if row is not None and row[0] is not None else None
+
     def queue_latest(self, now: float) -> tuple[int, bool]:
         row = self.db.execute(
             """SELECT id FROM activities WHERE exported=1 AND payload IS NOT NULL

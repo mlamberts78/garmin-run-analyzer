@@ -21,6 +21,8 @@ The outbox key is the activity ID and schema version. The bounded retry schedule
 
 The retention clock starts at payload completion. Normalized payloads and their history measurements expire together, except for pending or failed deliveries. Deduplication IDs and delivery records survive retention. Weekly counts before the available history boundary can be incomplete. Files and SQLite, including its WAL and backups, are private health data.
 
+The optional dashboard service publishes a loopback-only port and authenticates against its own file-based password. It reads sanitized run payloads and analyzer state through read-only SQLite connections. It saves the coaching prompt atomically in the runtime directory. The dashboard checks the shared worker lease and heartbeat across the two container PID namespaces. Prompt changes stay local until the user copies the saved text into ChatGPT Work.
+
 ## Payload v1
 
 Every summary metric carries a numeric value and source, or two `null`s. Units are part of the field name. REST details override list summaries when present. FIT fills gaps. Average pace is `1000 / average_speed_mps`. If average speed is unavailable it can be derived from distance over timer time, with source `local`. The `step_length_m` field is Garmin's one-footfall stride length. Sources distinguish Garmin REST, FIT, and local calculations. Laps contain only allowed FIT summary metrics. Time-series and trend calculations use FIT records. A partial flag signals summary-only imports, unavailable files/details, missing core fields, or missing FIT records. Optional sensors can be absent on a complete run.

@@ -24,7 +24,7 @@ dev = ["pytest==9.2.0", "ruff==0.17.6", "mypy==2.4.1", "types-requests==2.33.0.2
 garmin-run-analyzer = "garmin_run_analyzer.cli:main"
 
 [tool.setuptools.package-data]
-garmin_run_analyzer = ["payload.schema.json"]
+garmin_run_analyzer = ["payload.schema.json", "dashboard.css", "coaching_prompt.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

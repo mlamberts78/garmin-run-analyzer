@@ -15,6 +15,12 @@ Create a Garmin Personal API key in the account portal and review the terms. On 
 
 `GRA_RUNTIME_DIR`, `APP_UID` and `APP_GID` are Compose interpolation inputs. `GRA_RUNTIME_DIR` must resolve to the absolute private runtime directory outside the checkout. `compose.yaml` passes all other settings individually into the container. Shell environment variables of the same names can override values from the file. Garmin and SMTP credential values belong in their two mounted files. Leave `DELIVERY_MODE=local` during acceptance.
 
+Pass `--env-file` on every Compose invocation from this checkout, including `logs`, `ps`, and `stop`. Compose reads the project before it can find the running container, so it still needs `GRA_RUNTIME_DIR` for an existing service.
+
+```sh
+docker compose --env-file ../runtime/analyzer.env logs -f analyzer
+```
+
 ```sh
 docker compose --env-file ../runtime/analyzer.env config --quiet
 docker compose --env-file ../runtime/analyzer.env build
@@ -28,6 +34,27 @@ docker compose --env-file ../runtime/analyzer.env exec analyzer garmin-run-analy
 ```
 
 The online doctor request is the account authentication gate. Preview and inspect the latest run locally against Garmin Connect. Confirm the start offset, distance, timer/moving/elapsed time, cadence, laps and available Fenix 8 metrics. Check that exported fields contain no route, device serial, owner identity or free text. Sync a fresh run and confirm one new export and an empty outbox in local mode. Keep a preview or export under the same private data permissions if you redirect stdout to a file.
+
+## Private dashboard
+
+The dashboard is an optional Compose service. It shows the analyzer's status, saved activities and their available measurements. Summary-only bootstrap imports display as partial. The prompt editor stores your own text in `runtime/data/coaching-prompt.md`. Copy the saved text into your ChatGPT Work workflow when you want your coaching instructions to change there.
+
+From the checkout, create an owner-only dashboard password file once. Match the configured `APP_UID` and `APP_GID` if they differ from the defaults. Use a strong password and save it to your password manager. Keep the secret out of `analyzer.env`.
+
+```sh
+sudo install -o 10001 -g 10001 -m 0600 /dev/null ../runtime/secrets/dashboard_password
+sudoedit ../runtime/secrets/dashboard_password
+docker compose --env-file ../runtime/analyzer.env build analyzer
+docker compose --env-file ../runtime/analyzer.env --profile dashboard up -d
+```
+
+From your workstation, start a tunnel to the server. Replace `user@marc-rocky` with the SSH login you use. Then open `http://127.0.0.1:8765` and sign in as `analyzer` using the dashboard password.
+
+```sh
+ssh -N -L 8765:127.0.0.1:8765 user@marc-rocky
+```
+
+`DASHBOARD_PORT` sets the server-side loopback port. If you change it, adjust the destination port on the SSH command. The dashboard reads the same database as the analyzer and has a separate password. Keep it bound to loopback. To stop just the dashboard, use `docker compose --env-file ../runtime/analyzer.env --profile dashboard stop dashboard`.
 
 ## Optional Gmail delivery
 
@@ -61,17 +88,19 @@ Existing local-only runs are not auto-queued after switching modes. To disable d
 
 ## Backup, restore and rollback
 
-Stop the worker and finish all one-shot commands to keep exports and database in sync. Take a SQLite online-backup API snapshot through Python even with the service stopped. The SQLite backup API includes committed WAL state. Store the archive in a restricted encrypted backup location outside the checkout and use its own retention policy.
+Stop the worker and optional dashboard, and finish all one-shot commands to keep exports, prompt and database in sync. Take a SQLite online-backup API snapshot through Python even with the service stopped. The SQLite backup API includes committed WAL state. Store the archive in a restricted encrypted backup location outside the checkout and use its own retention policy.
 
 ```sh
-docker compose --env-file ../runtime/analyzer.env stop analyzer
+docker compose --env-file ../runtime/analyzer.env --profile dashboard stop
 docker compose --env-file ../runtime/analyzer.env run --rm --entrypoint python analyzer -c \
   'import os, sqlite3; os.umask(0o077); a=sqlite3.connect("file:/data/analyzer.sqlite3?mode=ro", uri=True); b=sqlite3.connect("/data/.snapshot.sqlite3"); a.backup(b); b.close(); a.close()'
 sudo install -d -m 0700 /appl/garmin-run-analyzer/backups
-sudo sh -c 'umask 077; tar -czf "/appl/garmin-run-analyzer/backups/state-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" -C ../runtime/data .snapshot.sqlite3 exports'
+sudo sh -c 'umask 077; cd ../runtime/data || exit; set -- .snapshot.sqlite3 exports; if [ -f coaching-prompt.md ]; then set -- "$@" coaching-prompt.md; fi; tar -czf "/appl/garmin-run-analyzer/backups/state-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" "$@"'
 sudo rm ../runtime/data/.snapshot.sqlite3
 docker compose --env-file ../runtime/analyzer.env up -d
 ```
+
+Include `--profile dashboard` in the final `up` command if you used the dashboard before the backup.
 
 Back up credentials separately in a secret manager. The archive intentionally omits the token cache and live lock/heartbeat files. To restore, stop all analyzer instances and set the environment to local mode. Inspect the trusted archive with `tar -tzf`, extract it to a new mode-`0700` staging directory under `runtime`, and rename `.snapshot.sqlite3` to `analyzer.sqlite3`. Set the staged tree to the mapped UID/GID, with `0700` directories and `0600` files. Rename the current `data` directory to a private rollback location and move the staged directory into its place. Run offline `doctor` and `status`, then `once` locally to verify imported state and repaired exports. Re-enable SMTP only after reconciling restored pending deliveries against Gmail.
 

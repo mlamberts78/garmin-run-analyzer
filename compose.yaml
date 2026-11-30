@@ -61,3 +61,39 @@ services:
       options:
         max-size: "5m"
         max-file: "3"
+  dashboard:
+    profiles: [dashboard]
+    image: garmin-run-analyzer:1.0.0
+    command: [dashboard, --container]
+    user: "${APP_UID:-10001}:${APP_GID:-10001}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    init: true
+    pids_limit: 32
+    mem_limit: 192m
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-8765}:8765"
+    environment:
+      TZ: "${TZ:-Europe/Amsterdam}"
+      POLL_SECONDS: "${POLL_SECONDS:-900}"
+      REQUEST_TIMEOUT_SECONDS: "${REQUEST_TIMEOUT_SECONDS:-15}"
+      FIT_TIMEOUT_SECONDS: "${FIT_TIMEOUT_SECONDS:-25}"
+    volumes:
+      - type: bind
+        source: "${GRA_RUNTIME_DIR:?Set GRA_RUNTIME_DIR to the absolute runtime directory}/data"
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${GRA_RUNTIME_DIR:?Set GRA_RUNTIME_DIR to the absolute runtime directory}/secrets/dashboard_password"
+        target: /run/secrets/dashboard_password
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

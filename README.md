@@ -19,6 +19,8 @@ docker compose --env-file ../runtime/analyzer.env exec analyzer garmin-run-analy
 
 Bootstrap saves historical summaries without queuing mail. Once initialized, the worker imports all newly discovered qualifying runs in the reconciliation window. Use `runtime/data/exports/<activity_id>.json` to review a run or manually provide it to ChatGPT.
 
+The optional dashboard shows worker status, recent runs, measurements, and downloadable JSON. It also saves an editable coaching prompt. The dashboard listens on the server's loopback address and supports access through an SSH tunnel. [Set up the dashboard](docs/runbook.md#private-dashboard)
+
 ## Commands
 
 For commands against an active service, use `docker compose --env-file ../runtime/analyzer.env exec analyzer garmin-run-analyzer <command>`. With the service stopped, use `docker compose --env-file ../runtime/analyzer.env run --rm analyzer <command>`.
@@ -36,6 +38,7 @@ For commands against an active service, use `docker compose --env-file ../runtim
 | `test-mail` | Sends only a synthetic `GARMIN-RUN-TEST` message on explicit invocation with SMTP credentials. |
 | `retry-failed <activity_id>` | Explicitly resets a terminally failed delivery after fixing the condition. |
 | `health` | Checks worker liveness, listing freshness, and upstream degradation locally. |
+| `dashboard --port 8765` | Serves the dashboard on local loopback using a file-based dashboard password. |
 
 Exit codes are 0 for success, 1 for operational failure, 2 for invalid CLI usage, 3 when a requested run or failed delivery is absent, and 130 on interrupted one-shot commands. Operational errors go to stderr. `once` can return 1 after committing independent successful work.
 

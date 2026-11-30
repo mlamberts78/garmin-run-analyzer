@@ -21,6 +21,7 @@ jobs:
       - name: Validate Compose and build the image
         run: |
           docker compose --env-file config/analyzer.env.example config --quiet
+          docker compose --env-file config/analyzer.env.example --profile dashboard config --quiet
           docker compose --env-file config/analyzer.env.example build
       - name: Smoke-test the image offline
         run: |
