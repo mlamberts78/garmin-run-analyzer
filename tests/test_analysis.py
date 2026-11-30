@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 import zipfile
 from dataclasses import replace
 from datetime import timedelta
@@ -47,6 +48,49 @@ def test_real_synthetic_fit_cli_worker_and_privacy():
     result["time_series"]["bins"][0]["values"]["email"] = "private@example.invalid"
     with pytest.raises(AppError, match="invalid_payload_schema"):
         validate(result)
+
+
+def test_fit_pipe_drains_after_first_wait_interval(monkeypatch):
+    raw = synthetic_fit(seconds=7200)
+    assert len(raw) > 64 * 1024
+    start = subprocess.Popen
+
+    def delayed_parser(command, **kwargs):
+        script = (
+            "import runpy, time; time.sleep(0.6); "
+            "runpy.run_module('garmin_run_analyzer.fit', run_name='__main__', alter_sys=True)"
+        )
+        return start([command[0], "-c", script, *command[3:]], **kwargs)
+
+    monkeypatch.setattr("garmin_run_analyzer.fit.subprocess.Popen", delayed_parser)
+    fit = parse(raw, Config(fit_timeout=6), lambda _: None)
+    assert fit.start == START.timestamp()
+    assert len(fit.records) == 3601
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_fit_parser_reaps_child_with_blocked_input(monkeypatch, cancelled):
+    start = subprocess.Popen
+    children = []
+
+    def stalled_parser(command, **kwargs):
+        child = start([command[0], "-c", "import time; time.sleep(10)"], **kwargs)
+        children.append(child)
+        return child
+
+    checks = 0
+
+    def check_shutdown(_):
+        nonlocal checks
+        checks += 1
+        if cancelled and checks == 2:
+            raise AppError("test_shutdown")
+
+    monkeypatch.setattr("garmin_run_analyzer.fit.subprocess.Popen", stalled_parser)
+    expected = "test_shutdown" if cancelled else "fit_timeout"
+    with pytest.raises(AppError, match=expected):
+        parse(b"x" * (128 * 1024), Config(fit_timeout=2), check_shutdown)
+    assert len(children) == 1 and children[0].returncode not in (None, 0)
 
 
 def test_zip_limits_and_bad_integrity():

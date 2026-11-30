@@ -9,6 +9,8 @@ import sys
 import zipfile
 import zlib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as wait_for_futures
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
@@ -72,41 +74,42 @@ def unpack(data: bytes, limit: int) -> bytes:
 def parse(data: bytes, config: Config, wait: Callable[[float], None]) -> FitRun:
     if len(data) > config.max_download:
         raise AppError("fit_download_limit")
-    # Pipe input/output to an isolated process. It is killed on timeout or shutdown.
+    # Keep one pipe exchange open while the main thread checks the deadline and shutdown.
     deadline = monotonic() + config.fit_timeout
-    with subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "garmin_run_analyzer.fit",
-            str(config.max_fit),
-            str(config.fit_timeout),
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        env={
-            key: value
-            for key, value in os.environ.items()
-            if key not in {"GARMIN_API_KEY", "SMTP_APP_PASSWORD", "DASHBOARD_PASSWORD"}
-        },
-    ) as child:
+    with (
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "garmin_run_analyzer.fit",
+                str(config.max_fit),
+                str(config.fit_timeout),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={
+                key: value
+                for key, value in os.environ.items()
+                if key not in {"GARMIN_API_KEY", "SMTP_APP_PASSWORD", "DASHBOARD_PASSWORD"}
+            },
+        ) as child,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
         try:
-            pending: bytes | None = data
+            communication = executor.submit(child.communicate, data)
             while True:
                 wait(0)
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise AppError("fit_timeout")
-                try:
-                    output, _ = child.communicate(pending, timeout=min(0.25, remaining))
+                done, _ = wait_for_futures((communication,), timeout=min(0.25, remaining))
+                if done:
+                    output, _ = communication.result()
                     break
-                except subprocess.TimeoutExpired:
-                    pending = None
         finally:
             if child.poll() is None:
                 child.kill()
-                child.communicate()
     if child.returncode != 0:
         allowed = {
             b"fit_invalid",
