@@ -44,6 +44,10 @@ def test_smtp_tls_envelope_and_ambiguous_delivery(tmp_path, monkeypatch, mode, p
             if context:
                 verify(context)
             events.append("connect_tls" if context else "connect")
+            self.esmtp_features = {"auth": "PLAIN"}
+
+        def ehlo_or_helo_if_needed(self):
+            pass
 
         def ehlo(self):
             events.append("ehlo")
@@ -79,6 +83,86 @@ def test_smtp_tls_envelope_and_ambiguous_delivery(tmp_path, monkeypatch, mode, p
     assert events == (
         ["connect_tls"] if mode == "implicit" else ["connect", "ehlo", "starttls", "ehlo"]
     ) + ["login", "send", "close"]
+
+
+@pytest.mark.parametrize(
+    "reply,expected",
+    [
+        (None, "accepted"),
+        (
+            b"5.7.90 Application-specific password required. Private reply.",
+            "smtp_app_password_required",
+        ),
+        (
+            b"5.7.90 Please log in with your web browser. Private reply.",
+            "smtp_browser_sign_in_required",
+        ),
+        (b"Private unrecognized 534 reply.", "smtp_status_534"),
+    ],
+)
+def test_gmail_uses_advertised_login_and_reports_safe_534_reason(
+    tmp_path, monkeypatch, capsys, reply, expected
+):
+    for key, value in {
+        "GRA_DATA_DIR": str(tmp_path),
+        "SMTP_PORT": "587",
+        "SMTP_TLS_MODE": "starttls",
+        "SMTP_USER": "sender@example.invalid",
+        "SMTP_FROM": "sender@example.invalid",
+        "SMTP_TO": "recipient@example.invalid",
+        "SMTP_APP_PASSWORD": "synthetic-app-password",
+    }.items():
+        monkeypatch.setenv(key, value)
+    events = []
+
+    class Connection:
+        def __init__(self, host, port, *, timeout):
+            assert (host, port) == ("smtp.gmail.com", 587) and timeout > 0
+            self.esmtp_features = {}
+            self.secure = False
+            events.append("connect")
+
+        def ehlo(self):
+            if self.secure:
+                self.esmtp_features["auth"] = "LOGIN PLAIN XOAUTH2"
+
+        def starttls(self, *, context):
+            assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+            self.secure = True
+            events.append("tls")
+
+        def ehlo_or_helo_if_needed(self):
+            assert self.secure and self.esmtp_features
+
+        def auth_login(self, challenge):
+            return self.user if challenge == b"Username:" else self.password
+
+        def auth(self, mechanism, callback, *, initial_response_ok):
+            assert self.secure and mechanism == "LOGIN" and not initial_response_ok
+            assert callback(b"Username:") == "sender@example.invalid"
+            assert callback(b"Password:") == "synthetic-app-password"
+            events.append("auth")
+            if reply is not None:
+                raise smtplib.SMTPAuthenticationError(534, reply)
+            return 235, b"Accepted"
+
+        def send_message(self, message, *, from_addr, to_addrs):
+            assert message["Subject"] == "GARMIN-RUN-TEST"
+            events.append("send")
+            return {}
+
+        def close(self):
+            events.append("close")
+
+    monkeypatch.setattr(smtplib, "SMTP", Connection)
+    result = cli.main(["test-mail"])
+    captured = capsys.readouterr()
+    if reply is None:
+        assert result == 0 and json.loads(captured.out) == {"test_mail_accepted": True}
+        assert events == ["connect", "tls", "auth", "send", "close"]
+    else:
+        assert result == 1 and captured.err == expected + "\n"
+        assert events == ["connect", "tls", "auth", "close"]
 
 
 def test_cli_doctor_status_and_preview(synthetic_key, monkeypatch, capsys):

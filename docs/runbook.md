@@ -44,6 +44,8 @@ docker compose run --rm analyzer test-mail
 
 `test-mail` can run during a Garmin poll. If it reports `smtp_lock_busy`, another SMTP send is in progress. Retry after that send completes. DNS, timeout, refused connection, and TLS problems have separate `smtp_*` codes. A certificate error can indicate a trust-store or certificate problem. `smtp_status_535` means the server rejected authentication. Check the Gmail address and app password in that case.
 
+For `smtp.gmail.com`, the analyzer uses `AUTH LOGIN` when Gmail advertises it on the verified TLS connection. If Gmail reports `smtp_app_password_required`, create an app password for the Google account in `SMTP_USER` and put it in `SMTP_APP_PASSWORD`. If it reports `smtp_browser_sign_in_required`, complete the account sign-in in your browser before retrying. Other variants of reply 534 appear as `smtp_status_534`. [Gmail SMTP error codes](https://support.google.com/mail/answer/3726730) · [Google app passwords](https://support.google.com/accounts/answer/185833)
+
 If port 465 times out or refuses the connection, check outbound SMTP access from the Docker host. Gmail also supports STARTTLS. To try it, set both `SMTP_PORT: "587"` and `SMTP_TLS_MODE: starttls` in the analyzer environment in `docker-compose.yml` and rerun `test-mail`. [Gmail server settings](https://support.google.com/mail/answer/7104828)
 
 Confirm the synthetic test arrives. Set `DELIVERY_MODE: smtp` in `docker-compose.yml`, then apply the change and explicitly queue the latest stored activity if desired. Earlier local runs stay local unless queued explicitly. [ChatGPT Work trigger and coaching prompt](chatgpt.md)

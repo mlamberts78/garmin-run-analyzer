@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Used advertised SMTP LOGIN on Gmail and reported actionable account requirements for known 534 replies.
+
 - Allowed synthetic test mail during Garmin polling and reported specific SMTP connection failures.
 
 - Added a Dutch coaching prompt and on-demand FIT details for historical run summaries.

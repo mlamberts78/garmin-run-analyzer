@@ -71,13 +71,20 @@ class SMTPTransport:
                 client.starttls(context=context)
                 client.ehlo()
             stage = "authenticate"
-            client.login(cfg.smtp_user, password)
+            self._authenticate(client, password)
             stage = "send"
             refused = client.send_message(message, from_addr=cfg.smtp_from, to_addrs=[cfg.smtp_to])
             if refused:
                 raise AppError("smtp_recipient_refused")
         except smtplib.SMTPResponseException as exc:
-            raise AppError(f"smtp_status_{exc.smtp_code}", status=exc.smtp_code) from None
+            code = f"smtp_status_{exc.smtp_code}"
+            if stage == "authenticate" and exc.smtp_code == 534:
+                detail = str(exc.smtp_error).casefold()
+                if "application-specific password required" in detail:
+                    code = "smtp_app_password_required"
+                elif "web browser" in detail or "5.7.14" in detail:
+                    code = "smtp_browser_sign_in_required"
+            raise AppError(code, status=exc.smtp_code) from None
         except smtplib.SMTPRecipientsRefused:
             raise AppError("smtp_recipient_refused") from None
         except (OSError, ValueError) as exc:
@@ -90,6 +97,17 @@ class SMTPTransport:
                 except OSError:
                     # Closing a socket after DATA acceptance cannot invalidate that acceptance.
                     pass
+
+    def _authenticate(self, client: smtplib.SMTP, password: str) -> None:
+        cfg = self.config
+        if cfg.smtp_host.casefold() == "smtp.gmail.com":
+            client.ehlo_or_helo_if_needed()
+            # A disconnect during AUTH PLAIN prevents smtplib.login from trying LOGIN.
+            if "LOGIN" in client.esmtp_features.get("auth", "").upper().split():
+                client.user, client.password = cfg.smtp_user, password
+                client.auth("LOGIN", client.auth_login, initial_response_ok=False)
+                return
+        client.login(cfg.smtp_user, password)
 
 
 def smtp_failure(error: OSError | ValueError, stage: str) -> str:
