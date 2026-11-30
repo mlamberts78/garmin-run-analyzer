@@ -21,6 +21,8 @@ On the first start, the analyzer loads 42 days of summaries without queuing mail
 
 ## What happens after a run
 
+For on-demand coaching without email, enable the optional MCP profile and ask ChatGPT Work for your latest run. The tool checks Garmin after your watch syncs, including between scheduled polls. [Connect ChatGPT Work to Garmin via MCP](docs/mcp.md)
+
 1. **Garmin Connect** receives the activity when your watch syncs. The analyzer checks Garmin every 15 minutes by default. It imports each new run and calculates the available measurements, trends, and training comparisons locally. Garmin can take longer to make the FIT file available. The analyzer retries delayed data and can publish a partial report if data is still missing.
 2. **Dashboard** shows the report under **Recent runs** as soon as the worker stores it. Open the run for its measurements, laps, time series, training history, and JSON download. Choose **Fetch run details** on the overview to start retrieving available FIT data for historical summaries. An idle worker checks for dashboard requests every two seconds.
 3. **Local mode** is the default. For written coaching, download the run JSON and give it to ChatGPT together with the Dutch instructions under **Coaching prompt**.
@@ -44,6 +46,7 @@ For commands against an active service, use `docker compose exec analyzer garmin
 | `retry-failed <activity_id>` | Explicitly resets a terminally failed delivery after fixing the condition. |
 | `health` | Checks worker liveness, listing freshness, and upstream degradation locally. |
 | `dashboard` | Serves the dashboard at port 2000 using the configured dashboard password. |
+| `mcp` | Serves authenticated, read-only run tools for the private OpenAI tunnel. |
 
 Exit codes are 0 for success, 1 for operational failure, 2 for invalid CLI usage, 3 when a requested run or failed delivery is absent, and 130 on interrupted one-shot commands. Operational errors go to stderr. `once` can return 1 after committing independent successful work.
 

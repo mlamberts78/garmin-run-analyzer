@@ -1,0 +1,291 @@
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import re
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from math import ceil
+from threading import Lock
+from time import monotonic, sleep
+from typing import Annotated, Any
+from zoneinfo import ZoneInfo
+
+import uvicorn
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
+from pydantic import Field
+from starlette.applications import Starlette
+from starlette.datastructures import Headers
+from starlette.responses import Response
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from .config import AppError, Config
+from .fit import FitRun, parse_activity
+from .garmin import Source, garmin_source
+from .normalize import Metrics, pace
+from .payload import bounded_report, build
+from .store import Store, open_store
+from .util import operational_error_code, process_lock, utcnow
+
+LOG = logging.getLogger(__name__)
+REPORT_LIMIT = 100 * 1024
+TOKEN_HEADER = "x-gra-mcp-token"
+LiveSource = Callable[[Config, Callable[[float], None]], AbstractContextManager[Source]]
+
+
+class RunReports:
+    def __init__(
+        self,
+        config: Config,
+        source: LiveSource = garmin_source,
+        clock: Callable[[], datetime] = utcnow,
+    ):
+        self.config = config
+        self.source = source
+        self.clock = clock
+        self.latest_lock = Lock()
+        self.latest_result: tuple[float, dict[str, Any]] | None = None
+        self.live_snapshot: tuple[float, dict[str, Any]] | None = None
+
+    @contextmanager
+    def stored(self) -> Iterator[Store | None]:
+        if not (self.config.data / "analyzer.sqlite3").is_file():
+            yield None
+            return
+        with open_store(self.config.data) as store:
+            yield store
+
+    def get_latest_run(self) -> dict[str, Any]:
+        with self.latest_lock:
+            if self.latest_result and monotonic() < self.latest_result[0]:
+                return self.latest_result[1]
+            try:
+                with process_lock(self.config.data / ".worker.lock"):
+                    result = self.refresh_latest()
+            except AppError as exc:
+                if exc.code != "worker_lock_busy":
+                    raise
+                result = self.cached_latest(None, exc.code, 2)
+            if result["source"] == "live":
+                self.live_snapshot = (monotonic() + 900, result["report"])
+            delay = 2 if "worker_lock_busy" in result["warnings"] else 30
+            self.latest_result = (monotonic() + delay, result)
+            return result
+
+    def cached_latest(
+        self, checked_at: str | None, warning: str, retry_after: int | None = None
+    ) -> dict[str, Any]:
+        with self.stored() as store:
+            raw = store.latest_run_payload() if store else None
+        return {
+            "source": "cached" if raw else "unavailable",
+            "garmin_checked_at": checked_at,
+            "warnings": [warning],
+            "retry_after_seconds": retry_after,
+            "report": bounded_report(json.loads(raw), REPORT_LIMIT) if raw else None,
+        }
+
+    def update_backoff(self, error: AppError) -> int | None:
+        if not error.retry_after and error.status != 429:
+            return None
+        now = self.clock().timestamp()
+        with open_store(self.config.data, write=True) as store, store.db:
+            store.defer_garmin(now, error)
+            return ceil(store.garmin_retry_at() - now)
+
+    def refresh_latest(self) -> dict[str, Any]:
+        now = self.clock()
+        with self.stored() as store:
+            retry_at = store.garmin_retry_at() if store else 0
+        if retry_at > now.timestamp():
+            return self.cached_latest(None, "garmin_backoff", ceil(retry_at - now.timestamp()))
+
+        deadline = monotonic() + 65
+
+        def wait(seconds: float) -> None:
+            if monotonic() + seconds >= deadline:
+                raise AppError("garmin_live_timeout")
+            if seconds:
+                sleep(seconds)
+
+        config = replace(
+            self.config,
+            timeout=min(self.config.timeout, 5),
+            fit_timeout=min(self.config.fit_timeout, 15),
+        )
+        with self.source(config, wait) as source:
+            try:
+                runs = source.list_runs(now - timedelta(days=7), now)
+                wait(0)
+            except AppError as exc:
+                return self.cached_latest(None, exc.code, self.update_backoff(exc))
+            checked_at = self.clock().isoformat()
+            if not runs:
+                return self.cached_latest(checked_at, "no_run_in_garmin_last_seven_days")
+
+            run = max(runs, key=lambda item: (item.start, item.id))
+            with self.stored() as store:
+                raw = store.run_payload(run.id) if store else None
+                history = store.history(run.start.timestamp()) if store else []
+            report = json.loads(raw) if raw else None
+            warnings: list[str] = []
+            retry_after = None
+            if report is None or report["partial"]:
+                details: Metrics = {}
+                fit: FitRun | None = None
+                try:
+                    details = source.details(run.id)
+                except AppError as exc:
+                    warnings.extend(("details_unavailable", exc.code))
+                    retry_after = self.update_backoff(exc)
+                    if exc.status in {401, 403, 429} or retry_after:
+                        warnings.append("fit_unavailable")
+                if "fit_unavailable" not in warnings:
+                    try:
+                        wait(0)
+                        fit = parse_activity(
+                            source.download(run.id), run.start.timestamp(), config, wait
+                        )
+                    except AppError as exc:
+                        warnings.extend(("fit_unavailable", exc.code))
+                        retry_after = self.update_backoff(exc)
+                report = build(
+                    run,
+                    details,
+                    fit,
+                    self.config,
+                    warnings=[
+                        warning
+                        for warning in ("details_unavailable", "fit_unavailable")
+                        if warning in warnings
+                    ],
+                    history=history,
+                )
+        return {
+            "source": "live",
+            "garmin_checked_at": checked_at,
+            "warnings": list(dict.fromkeys(warnings)),
+            "retry_after_seconds": retry_after,
+            "report": bounded_report(report, REPORT_LIMIT),
+        }
+
+    def list_recent_runs(self, limit: int) -> dict[str, Any]:
+        with self.stored() as store:
+            rows = store.recent_runs(limit, 0) if store else []
+        zone = ZoneInfo(self.config.timezone)
+        runs = []
+        for row in rows:
+            metrics = json.loads(row["metrics"])
+            runs.append(
+                {
+                    "activity_id": row["id"],
+                    "activity_type": row["kind"],
+                    "start_time": datetime.fromtimestamp(row["started"], UTC)
+                    .astimezone(zone)
+                    .isoformat(),
+                    "distance_m": metrics.get("distance_m"),
+                    "timer_s": metrics.get("timer_s"),
+                    "average_pace_s_per_km": pace(metrics.get("speed_mps")),
+                    "partial": bool(row["partial"]),
+                }
+            )
+        return {"source": "stored", "runs": runs}
+
+    def get_run(self, activity_id: int) -> dict[str, Any]:
+        with self.stored() as store:
+            raw = store.run_payload(activity_id) if store else None
+        report = json.loads(raw) if raw else None
+        snapshot = self.live_snapshot
+        if (
+            snapshot
+            and monotonic() < snapshot[0]
+            and snapshot[1]["activity_id"] == activity_id
+            and (report is None or report["partial"])
+        ):
+            return {"source": "live_snapshot", "report": snapshot[1]}
+        if report is not None:
+            return {"source": "stored", "report": bounded_report(report, REPORT_LIMIT)}
+        return {"source": "unavailable", "report": None, "warnings": ["run_not_found"]}
+
+
+def tool_result(tool: Callable[..., dict[str, Any]], *args: object) -> dict[str, Any]:
+    try:
+        return tool(*args)
+    except (AppError, OSError, sqlite3.Error, ValueError) as exc:
+        code = operational_error_code(exc)
+        LOG.warning("mcp %s %s", tool.__name__, code)
+        return {"source": "unavailable", "warnings": [code]}
+
+
+def create_mcp_app(reports: RunReports, token: str, port: int = 8765) -> Starlette:
+    server = FastMCP(
+        "Garmin Run Analyzer",
+        instructions=(
+            "Use get_latest_run for the user's latest run. Mention the run date, whether Garmin "
+            "confirmed it, and any partial data. Use get_run for follow-up questions by activity ID."
+        ),
+        stateless_http=True,
+        json_response=True,
+        max_request_body_size=16 * 1024,
+        transport_security=TransportSecuritySettings(
+            allowed_hosts=[f"mcp:{port}", f"localhost:{port}", f"127.0.0.1:{port}"],
+        ),
+    )
+    read_only = ToolAnnotations(readOnlyHint=True, destructiveHint=False)
+
+    @server.tool(annotations=read_only)
+    def get_latest_run() -> dict[str, Any]:
+        """Check Garmin for the most recent run and return its report and freshness."""
+        return tool_result(reports.get_latest_run)
+
+    @server.tool(annotations=read_only)
+    def list_recent_runs(limit: Annotated[int, Field(ge=1, le=20)] = 5) -> dict[str, Any]:
+        """List up to twenty stored runs with their dates, activity IDs and basic metrics."""
+        return tool_result(reports.list_recent_runs, limit)
+
+    @server.tool(annotations=read_only)
+    def get_run(activity_id: Annotated[int, Field(gt=0, lt=2**63)]) -> dict[str, Any]:
+        """Read a run report by activity ID for follow-up questions or comparisons."""
+        return tool_result(reports.get_run, activity_id)
+
+    app = server.streamable_http_app()
+    expected = token.encode("ascii")
+
+    def require_token(app: ASGIApp) -> ASGIApp:
+        async def authenticated(scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["type"] == "http":
+                tokens = Headers(scope=scope).getlist(TOKEN_HEADER)
+                if len(tokens) != 1 or not hmac.compare_digest(
+                    tokens[0].encode("latin-1"), expected
+                ):
+                    await Response(status_code=401)(scope, receive, send)
+                    return
+            await app(scope, receive, send)
+
+        return authenticated
+
+    app.add_middleware(require_token)
+    return app
+
+
+def serve_mcp(config: Config, *, port: int, container: bool) -> None:
+    if not 1 <= port <= 65535:
+        raise AppError("invalid_mcp_port")
+    token = config.secret("mcp_access_token")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
+        raise AppError("invalid_mcp_access_token")
+    config.secret("garmin_api_key")
+    uvicorn.run(
+        create_mcp_app(RunReports(config), token, port),
+        host="0.0.0.0" if container else "127.0.0.1",
+        port=port,
+        access_log=False,
+        proxy_headers=False,
+        timeout_graceful_shutdown=90,
+    )

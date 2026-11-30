@@ -132,10 +132,10 @@ def build(
     return payload
 
 
-def email_body(payload: dict[str, Any], limit: int) -> str:
+def bounded_report(payload: dict[str, Any], limit: int) -> dict[str, Any]:
     validate(payload)
-    if len(body := compact(payload).encode("utf-8")) <= limit:
-        return body.decode("utf-8")
+    if len(compact(payload).encode("utf-8")) <= limit:
+        return payload
     reduced = deepcopy(payload)
     bins = payload["time_series"]["bins"]
     stride = 1
@@ -158,7 +158,15 @@ def email_body(payload: dict[str, Any], limit: int) -> str:
         reduced["laps"] = kept
         reduced["truncation"]["laps_omitted"] = len(laps) - len(kept)
     validate(reduced)
-    body = compact(reduced).encode("utf-8")
-    if len(body) > limit:
-        raise AppError("email_payload_exceeds_limit")
-    return body.decode("utf-8")
+    if len(compact(reduced).encode("utf-8")) > limit:
+        raise AppError("report_exceeds_limit")
+    return reduced
+
+
+def email_body(payload: dict[str, Any], limit: int) -> str:
+    try:
+        return compact(bounded_report(payload, limit))
+    except AppError as exc:
+        if exc.code == "report_exceeds_limit":
+            raise AppError("email_payload_exceeds_limit") from None
+        raise

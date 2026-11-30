@@ -22,6 +22,7 @@ jobs:
         run: |
           cp docker-compose.yml.example docker-compose.yml
           docker compose config --quiet
+          docker compose --profile mcp config --quiet
           docker compose build
       - name: Smoke-test the image offline
         run: |
@@ -79,4 +80,38 @@ jobs:
           with urllib.request.urlopen(request, timeout=2) as response:
               assert b"Coaching requested" in response.read()
           assert Path("/data", COACHING_REQUEST_PREFIX + run_path.rsplit("/", 1)[1]).is_file()
+          PY
+      - name: Smoke-test the private MCP container offline
+        run: |
+          mcp=$(docker compose run --no-deps -d -e GARMIN_API_KEY=synthetic-ci-key \
+            -e MCP_ACCESS_TOKEN=synthetic-mcp-ci-token-for-tests mcp)
+          trap 'docker rm -f "$mcp" >/dev/null' EXIT
+          test -z "$(docker port "$mcp")"
+          docker exec -i "$mcp" python - <<'PY'
+          import asyncio
+          import httpx
+          from mcp import ClientSession
+          from mcp.client.streamable_http import streamable_http_client
+
+          async def check():
+              url = "http://127.0.0.1:8765/mcp"
+              async with httpx.AsyncClient(timeout=2) as client:
+                  for attempt in range(20):
+                      try:
+                          assert (await client.post(url)).status_code == 401
+                          break
+                      except httpx.ConnectError:
+                          if attempt == 19:
+                              raise
+                          await asyncio.sleep(0.25)
+                  client.headers["X-GRA-MCP-Token"] = "synthetic-mcp-ci-token-for-tests"
+                  async with streamable_http_client(url, http_client=client) as (read, write, _):
+                      async with ClientSession(read, write) as session:
+                          await session.initialize()
+                          tools = await session.list_tools()
+                          assert {tool.name for tool in tools.tools} == {"get_latest_run", "list_recent_runs", "get_run"}
+                          result = await session.call_tool("list_recent_runs", {"limit": 1})
+                          assert result.structuredContent["runs"][0]["partial"] is True
+
+          asyncio.run(check())
           PY

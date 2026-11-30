@@ -191,7 +191,7 @@ def test_cli_doctor_status_and_preview(synthetic_key, monkeypatch, capsys):
         def close(self):
             pass
 
-    monkeypatch.setattr(cli, "Garmin", Garmin)
+    monkeypatch.setattr("garmin_run_analyzer.garmin.Garmin", Garmin)
     assert cli.main(["doctor"]) == 0
     assert json.loads(capsys.readouterr().out)["garmin"] == "offline" and not seen
     assert cli.main(["doctor", "--online"]) == 0

@@ -91,7 +91,13 @@ def parse(data: bytes, config: Config, wait: Callable[[float], None]) -> FitRun:
             env={
                 key: value
                 for key, value in os.environ.items()
-                if key not in {"GARMIN_API_KEY", "SMTP_APP_PASSWORD", "DASHBOARD_PASSWORD"}
+                if key
+                not in {
+                    "GARMIN_API_KEY",
+                    "SMTP_APP_PASSWORD",
+                    "DASHBOARD_PASSWORD",
+                    "MCP_ACCESS_TOKEN",
+                }
             },
         ) as child,
         ThreadPoolExecutor(max_workers=1) as executor,
@@ -129,6 +135,15 @@ def timestamp(value: object) -> float | None:
     if not isinstance(value, datetime):
         return None
     return value.replace(tzinfo=UTC).timestamp()
+
+
+def parse_activity(
+    data: bytes, expected_start: float, config: Config, wait: Callable[[float], None]
+) -> FitRun:
+    fit = parse(data, config, wait)
+    if abs(fit.start - expected_start) > 120:
+        raise AppError("fit_activity_mismatch")
+    return fit
 
 
 def decode(data: bytes) -> FitRun:

@@ -9,8 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .config import AppError, Config
-from .fit import FitRun
-from .fit import parse as parse_fit
+from .fit import FitRun, parse_activity
 from .garmin import Run, Source
 from .mail import Transport
 from .normalize import Metrics
@@ -70,7 +69,14 @@ class Worker:
     def bootstrap(self, days: int) -> int:
         self.publish_delivery_mode()
         started = self.clock()
-        runs = self.source.list_runs(started - timedelta(days=days), started)
+        if self.store.garmin_retry_at() > started.timestamp():
+            raise AppError("garmin_backoff")
+        try:
+            runs = self.source.list_runs(started - timedelta(days=days), started)
+        except AppError as exc:
+            with self.store.db:
+                self.store.defer_garmin(self.clock().timestamp(), exc)
+            raise
         count = 0
         with self.store.db:
             for run in runs:
@@ -96,7 +102,7 @@ class Worker:
         last = datetime.fromtimestamp(float(watermark), UTC)
         if now < last:
             raise AppError("clock_before_watermark")
-        if float(self.store.meta("poll_not_before") or 0) > now.timestamp():
+        if self.store.garmin_retry_at() > now.timestamp():
             return False
         ideal = last - timedelta(days=self.cfg.overlap)
         earliest = now - timedelta(days=self.cfg.lookback)
@@ -111,10 +117,7 @@ class Worker:
         except AppError as exc:
             with self.store.db:
                 self.store.set_meta("listing_error", exc.code)
-                if exc.retry_after:
-                    self.store.set_meta(
-                        "poll_not_before", str(self.clock().timestamp() + exc.retry_after)
-                    )
+                self.store.defer_garmin(self.clock().timestamp(), exc)
             self.report("listing", exc.code)
             return False
         with self.store.db:
@@ -127,12 +130,13 @@ class Worker:
         return True
 
     def fetch_fit(self, run: Run) -> FitRun:
-        result = parse_fit(self.source.download(run.id), self.cfg, self.wait)
-        if abs(result.start - run.start.timestamp()) > 120:
-            raise AppError("fit_activity_mismatch")
-        return result
+        return parse_activity(
+            self.source.download(run.id), run.start.timestamp(), self.cfg, self.wait
+        )
 
     def imports(self, now: float) -> bool:
+        if self.store.garmin_retry_at() > now:
+            return False
         successful = True
         for row in self.store.import_due(now, self.cfg.batch):
             self.wait(0)
@@ -152,7 +156,7 @@ class Worker:
                     try:
                         details = self.source.details(run.id)
                     except AppError as exc:
-                        if not expired or exc.status in {401, 403, 429}:
+                        if not expired or exc.status in {401, 403, 429} or exc.retry_after:
                             raise
                         warnings.append("details_unavailable")
                         self.report(stage, exc.code)
@@ -169,7 +173,7 @@ class Worker:
             except AppError as exc:
                 successful = False
                 self.report(stage, exc.code)
-                if exc.status in {401, 403, 429} or not expired:
+                if exc.status in {401, 403, 429} or exc.retry_after or not expired:
                     delay = max(exc.retry_after, min(3600, 60 * 2 ** min(row["attempts"], 6)))
                     if not expired:
                         delay = max(
@@ -180,14 +184,10 @@ class Worker:
                             "UPDATE activities SET attempts=attempts+1,next_attempt=? WHERE id=?",
                             (self.clock().timestamp() + delay, run.id),
                         )
-                    if exc.status in {401, 403, 429}:
+                    if exc.status in {401, 403, 429} or exc.retry_after:
                         with self.store.db:
                             self.store.set_meta("listing_error", exc.code)
-                            if exc.retry_after:
-                                self.store.set_meta(
-                                    "poll_not_before",
-                                    str(self.clock().timestamp() + exc.retry_after),
-                                )
+                            self.store.defer_garmin(self.clock().timestamp(), exc)
                         break
                     continue
                 warnings.append("fit_unavailable")

@@ -28,7 +28,7 @@ services:
     command: [watch, --bootstrap-if-needed]
     environment:
       <<: *settings
-      GARMIN_API_KEY: ""
+      GARMIN_API_KEY: &garmin-api-key ""
       HISTORY_DAYS: "42"
       DELIVERY_MODE: local
       # Optional Gmail delivery. Leave local mode selected until you want to send runs.
@@ -62,6 +62,49 @@ services:
       - "2000:2000"
     pids_limit: 32
     mem_limit: 192m
+
+  mcp:
+    <<: *service
+    profiles: [mcp]
+    depends_on: [analyzer]
+    command: [mcp, --container]
+    environment:
+      <<: *settings
+      GARMIN_API_KEY: *garmin-api-key
+      MCP_ACCESS_TOKEN: ${MCP_ACCESS_TOKEN:-}
+    networks: [mcp-link]
+    pids_limit: 64
+    mem_limit: 768m
+    stop_grace_period: 100s
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+
+  mcp-tunnel:
+    image: ghcr.io/openai/tunnel-client:v0.0.21@sha256:983df88cd56d49ae3863ae52b751d106c95aba8a03783c87ac2304b4e0cd154a
+    profiles: [mcp]
+    depends_on: [mcp]
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      CONTROL_PLANE_API_KEY: ${OPENAI_TUNNEL_API_KEY:-}
+      CONTROL_PLANE_TUNNEL_ID: ${OPENAI_TUNNEL_ID:-}
+      MCP_SERVER_URL: http://mcp:8765/mcp
+      MCP_STARTUP_WAIT_TIMEOUT: 30s
+      MCP_OAUTH_DISCOVERY: disabled
+      MCP_LOCAL_TOKEN: ${MCP_ACCESS_TOKEN:-}
+      MCP_EXTRA_HEADERS: "X-GRA-MCP-Token: env:MCP_LOCAL_TOKEN"
+    networks: [mcp-link]
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+networks:
+  mcp-link:
 
 volumes:
   data:

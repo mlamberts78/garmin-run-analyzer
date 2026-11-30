@@ -18,8 +18,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .config import AppError, Config
-from .fit import parse as parse_fit
-from .garmin import Garmin
+from .fit import parse_activity
+from .garmin import Garmin, garmin_source
 from .mail import LocalTransport, SMTPTransport
 from .payload import build
 from .store import open_store
@@ -71,6 +71,9 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     dashboard = commands.add_parser("dashboard")
     dashboard.add_argument("--port", type=int, default=2000)
     dashboard.add_argument("--container", action="store_true", help=argparse.SUPPRESS)
+    mcp = commands.add_parser("mcp")
+    mcp.add_argument("--port", type=int, default=8765)
+    mcp.add_argument("--container", action="store_true", help=argparse.SUPPRESS)
     commands.add_parser("watch").add_argument("--bootstrap-if-needed", action="store_true")
     for name in ("once", "status", "test-mail", "health"):
         commands.add_parser(name)
@@ -86,11 +89,8 @@ def check_directory(path: Path) -> None:
 
 @contextmanager
 def garmin_client(cfg: Config, stop: Stop) -> Iterator[Garmin]:
-    client = Garmin(cfg, stop.wait)
-    try:
+    with garmin_source(cfg, stop.wait) as client:
         yield client
-    finally:
-        client.session.close()
 
 
 def read_status(cfg: Config) -> dict[str, Any]:
@@ -209,9 +209,7 @@ def preview(cfg: Config, stop: Stop) -> None:
             raise AppError("no_qualifying_run")
         run = runs[-1]
         information = source.details(run.id)
-        fit = parse_fit(source.download(run.id), cfg, stop.wait)
-        if abs(fit.start - run.start.timestamp()) > 120:
-            raise AppError("fit_activity_mismatch")
+        fit = parse_activity(source.download(run.id), run.start.timestamp(), cfg, stop.wait)
         history = []
         if (cfg.data / "analyzer.sqlite3").exists():
             with open_store(cfg.data) as store:
@@ -361,6 +359,11 @@ def main(argv: list[str] | None = None) -> int:
                 }
 
             serve(cfg, args.port, args.container, stop.event, dashboard_status)
+        elif command == "mcp":
+            from .mcp_server import serve_mcp
+
+            check_directory(cfg.data)
+            serve_mcp(cfg, port=args.port, container=args.container)
         elif command == "test-mail":
             check_directory(cfg.data)
             SMTPTransport(cfg).send_test()

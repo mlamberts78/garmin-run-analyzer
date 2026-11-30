@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add private Garmin MCP tools for on-demand coaching in ChatGPT Work.
 - Search Gmail for the newest run report in every coaching task execution.
 - Allow intentional coaching email resends from the run dashboard.
 - Keep FIT input flowing to the Linux parser when pipe writes span multiple shutdown checks.

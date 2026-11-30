@@ -1,5 +1,7 @@
 # ChatGPT Work-coaching
 
+For interactive coaching directly from Garmin, see [Garmin MCP setup](mcp.md). The Gmail workflow below is available for email-triggered coaching.
+
 Gebruik een e-mailtrigger als jouw ChatGPT-account en werkruimte die functie ondersteunen. Beperk de trigger tot je eigen afzender en onderwerpen met de vorm `GARMIN-RUN <numeriek activiteit-ID>`. `GARMIN-RUN-TEST` hoort buiten het filter te vallen. Bewaar je coachingprofiel in ChatGPT. Je kunt een lokaal JSON-bestand ook handmatig aanleveren. Controleer vóór automatische doorgifte de voorwaarden van Garmin en welke persoonsgegevens Gmail en ChatGPT ontvangen.
 
 ## Automatic feedback through Gmail

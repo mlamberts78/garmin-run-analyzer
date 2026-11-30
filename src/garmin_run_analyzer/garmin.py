@@ -5,7 +5,8 @@ import math
 import os
 import random
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -48,6 +49,15 @@ class Source(Protocol):
     def list_runs(self, start: datetime, end: datetime) -> list[Run]: ...
     def details(self, activity_id: int) -> Metrics: ...
     def download(self, activity_id: int) -> bytes: ...
+
+
+@contextmanager
+def garmin_source(config: Config, wait: Callable[[float], None]) -> Iterator[Garmin]:
+    source = Garmin(config, wait)
+    try:
+        yield source
+    finally:
+        source.session.close()
 
 
 def retry_after(value: str, now: datetime) -> float:

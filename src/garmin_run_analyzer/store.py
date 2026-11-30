@@ -99,6 +99,14 @@ class Store:
     def set_meta(self, key: str, value: str) -> None:
         self.db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, value))
 
+    def garmin_retry_at(self) -> float:
+        return float(self.meta("poll_not_before") or 0)
+
+    def defer_garmin(self, now: float, error: AppError) -> None:
+        delay = error.retry_after or (60 if error.status == 429 else 0)
+        if delay:
+            self.set_meta("poll_not_before", str(max(self.garmin_retry_at(), now + delay)))
+
     def error(self, now: float, stage: str, code: str) -> None:
         with self.db:
             self.db.execute(
@@ -206,6 +214,13 @@ class Store:
     def run_payload(self, activity_id: int) -> str | None:
         row = self.run_export(activity_id)
         return str(row["payload"]) if row is not None else None
+
+    def latest_run_payload(self) -> str | None:
+        row = self.db.execute(
+            """SELECT payload FROM activities WHERE exported=1 AND payload IS NOT NULL
+               ORDER BY started DESC,id DESC LIMIT 1"""
+        ).fetchone()
+        return str(row[0]) if row else None
 
     def handle_coaching_request(self, activity_id: int, now: float, generation: int | None) -> bool:
         row = self.db.execute(

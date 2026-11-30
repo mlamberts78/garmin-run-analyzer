@@ -1,0 +1,201 @@
+from __future__ import annotations
+
+import json
+import socket
+from asyncio import new_event_loop
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import timedelta
+from threading import Event
+
+import anyio
+import httpx
+from conftest import START, synthetic_fit
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+from garmin_run_analyzer.config import AppError, Config
+from garmin_run_analyzer.garmin import Run
+from garmin_run_analyzer.mail import LocalTransport
+from garmin_run_analyzer.mcp_server import TOKEN_HEADER, RunReports, create_mcp_app
+from garmin_run_analyzer.store import open_store
+from garmin_run_analyzer.util import process_lock
+from garmin_run_analyzer.worker import Worker
+
+NOW = START + timedelta(hours=1)
+TOKEN = "synthetic-access-token-for-the-mcp-tests"
+SOCKET_CONNECT = socket.socket.connect
+
+
+class FakeGarmin:
+    def __init__(self):
+        self.runs = [Run(123, "running", START, {"distance_m": 450})]
+        self.listings = []
+        self.downloads = []
+        self.error = None
+        self.fit_error = None
+
+    def list_runs(self, start, end):
+        self.listings.append((start, end))
+        if self.error:
+            raise self.error
+        return [run for run in self.runs if start <= run.start <= end]
+
+    def details(self, activity_id):
+        return {"cadence_spm": 173}
+
+    def download(self, activity_id):
+        self.downloads.append(activity_id)
+        if self.fit_error:
+            raise self.fit_error
+        return synthetic_fit(next(run.start for run in self.runs if run.id == activity_id))
+
+    @contextmanager
+    def connect(self, config, wait):
+        yield self
+
+
+def bootstrap(config, source):
+    with open_store(config.data, write=True) as store:
+        Worker(config, store, source, LocalTransport(), lambda _: None, lambda: NOW).bootstrap(42)
+    source.listings.clear()
+
+
+def test_mcp_reads_new_run_before_poll_and_reuses_saved_report(tmp_path):
+    config = Config(data=tmp_path)
+    source = FakeGarmin()
+    bootstrap(config, source)
+    source.runs.append(Run(456, "road_running", START + timedelta(minutes=20), {}))
+    reports = RunReports(config, source.connect, lambda: NOW)
+
+    latest = reports.get_latest_run()
+    assert source.listings == [(NOW - timedelta(days=7), NOW)]
+    assert latest["source"] == "live" and latest["garmin_checked_at"] == NOW.isoformat()
+    assert latest["report"]["activity_id"] == 456 and latest["report"]["partial"] is False
+    assert reports.get_run(456) == {"source": "live_snapshot", "report": latest["report"]}
+    assert [run["activity_id"] for run in reports.list_recent_runs(5)["runs"]] == [123]
+    with open_store(tmp_path, write=True) as store, store.db:
+        assert store.meta("watermark") == str(NOW.timestamp())
+        assert store.run_payload(456) is None
+        assert store.db.execute("SELECT count(*) FROM activities").fetchone()[0] == 1
+        assert store.db.execute("SELECT count(*) FROM outbox").fetchone()[0] == 0
+        store.discover(source.runs[-1], NOW.timestamp(), False)
+        store.finish(456, NOW.timestamp(), latest["report"])
+    with open_store(tmp_path, write=True) as store:
+        store.export_pending(NOW.timestamp())
+    assert (
+        RunReports(config, source.connect, lambda: NOW).get_latest_run()["report"]
+        == latest["report"]
+    )
+    assert source.downloads == [456]
+
+
+def test_live_partial_report_and_cached_fallback_keep_activity_identity(tmp_path):
+    config = Config(data=tmp_path)
+    source = FakeGarmin()
+    bootstrap(config, source)
+    source.runs.append(Run(456, "running", START + timedelta(minutes=20), {}))
+    source.fit_error = AppError("garmin_http_404", status=404)
+    result = RunReports(config, source.connect, lambda: NOW).get_latest_run()
+    assert result["source"] == "live" and result["report"]["activity_id"] == 456
+    assert result["report"]["partial"] and "fit_unavailable" in result["report"]["warnings"]
+    assert "garmin_http_404" in result["warnings"]
+
+    source.error = AppError("garmin_connection_error")
+    result = RunReports(config, source.connect, lambda: NOW).get_latest_run()
+    assert result["source"] == "cached" and result["report"]["activity_id"] == 123
+    assert result["garmin_checked_at"] is None and result["warnings"] == ["garmin_connection_error"]
+    with process_lock(tmp_path / ".worker.lock"):
+        result = RunReports(config, source.connect, lambda: NOW).get_latest_run()
+    assert result["source"] == "cached" and result["warnings"] == ["worker_lock_busy"]
+
+
+def test_mcp_and_worker_share_garmin_backoff(tmp_path):
+    config = Config(data=tmp_path)
+    source = FakeGarmin()
+    bootstrap(config, source)
+    source.error = AppError("garmin_http_429", status=429, retry_after=125)
+    result = RunReports(config, source.connect, lambda: NOW).get_latest_run()
+    assert result["retry_after_seconds"] == 125
+    assert result["warnings"] == ["garmin_http_429"]
+    result = RunReports(config, source.connect, lambda: NOW).get_latest_run()
+    assert result["warnings"] == ["garmin_backoff"] and len(source.listings) == 1
+    source.error = None
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(config, store, source, LocalTransport(), lambda _: None, lambda: NOW)
+        assert not worker.poll(NOW)
+        assert not worker.imports(NOW.timestamp())
+        assert len(source.listings) == 1 and source.downloads == []
+        assert worker.poll(NOW + timedelta(seconds=126))
+        assert store.garmin_retry_at() == 0
+
+
+def test_concurrent_latest_calls_share_the_live_result(tmp_path, monkeypatch):
+    source = FakeGarmin()
+    reports = RunReports(Config(data=tmp_path), source.connect, lambda: NOW)
+    entered, proceed = Event(), Event()
+    list_runs = source.list_runs
+
+    def delayed_listing(start, end):
+        entered.set()
+        assert proceed.wait(5)
+        return list_runs(start, end)
+
+    monkeypatch.setattr(source, "list_runs", delayed_listing)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(reports.get_latest_run)
+        assert entered.wait(5)
+        second = pool.submit(reports.get_latest_run)
+        proceed.set()
+        assert first.result(timeout=10) == second.result(timeout=10)
+    assert len(source.listings) == 1 and source.downloads == [123]
+
+
+def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, monkeypatch):
+    config = Config(data=tmp_path)
+    source = FakeGarmin()
+    bootstrap(config, source)
+    app = create_mcp_app(RunReports(config, source.connect, lambda: NOW), TOKEN)
+
+    async def exercise():
+        transport = httpx.ASGITransport(app=app)
+        url = "http://mcp:8765/mcp"
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=transport) as client,
+        ):
+            assert (await client.post(url)).status_code == 401
+            assert (await client.post(url, headers={TOKEN_HEADER: "wrong"})).status_code == 401
+            client.headers[TOKEN_HEADER] = TOKEN
+            assert (
+                await client.post(url, json={}, headers={"Origin": "http://outside.invalid"})
+            ).status_code == 403
+            assert (await client.post("http://other:8765/mcp", json={})).status_code == 421
+            async with (
+                streamable_http_client(url, http_client=client) as (read, write, _),
+                ClientSession(read, write) as session,
+            ):
+                await session.initialize()
+                tools = (await session.list_tools()).tools
+                assert {tool.name for tool in tools} == {
+                    "get_latest_run",
+                    "list_recent_runs",
+                    "get_run",
+                }
+                assert all(tool.annotations and tool.annotations.readOnlyHint for tool in tools)
+                invalid = await session.call_tool("list_recent_runs", {"limit": 21})
+                assert invalid.isError
+                result = await session.call_tool("get_latest_run", {})
+                assert not result.isError
+                assert result.structuredContent["report"]["activity_id"] == 123
+                result = await session.call_tool("get_run", {"activity_id": 123})
+                assert result.structuredContent["source"] == "live_snapshot"
+                assert "position_lat" not in json.dumps(result.structuredContent)
+
+    def loop_factory():
+        # Windows asyncio opens a loopback socket pair during loop creation.
+        with monkeypatch.context() as patch:
+            patch.setattr(socket.socket, "connect", SOCKET_CONNECT)
+            return new_event_loop()
+
+    anyio.run(exercise, backend_options={"loop_factory": loop_factory})
