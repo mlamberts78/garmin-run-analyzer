@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+from errno import EACCES
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -12,7 +13,7 @@ from garmin_run_analyzer.config import Config
 from garmin_run_analyzer.dashboard import Dashboard, Handler, revision
 from garmin_run_analyzer.garmin import Run
 from garmin_run_analyzer.store import open_store
-from garmin_run_analyzer.util import process_lock
+from garmin_run_analyzer.util import COACHING_REQUEST_PREFIX, ENRICHMENT_REQUEST, process_lock
 
 
 class Request:
@@ -132,9 +133,74 @@ def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypat
         assert request(server, "/enrich", body=form, origin="http://outside.invalid")[0] == 403
         assert request(server, "/enrich", body={"csrf": "incorrect"})[0] == 403
         with process_lock(tmp_path / ".worker.lock"):
-            assert request(server, "/enrich", body=form)[0] == 409
-        code, headers, _ = request(server, "/enrich", body=form)
+            code, headers, _ = request(server, "/enrich", body=form)
         assert code == 303 and "Location: /?details=queued" in headers
         assert "Details queued" in request(server, "/?details=queued")[2]
+        assert "Historical details requested" in request(server, "/")[2]
         assert json.loads(request(server, f"/runs/{run.id}.json")[2]) == sample
-        assert "Location: /?details=none" in request(server, "/enrich", body=form)[1]
+        assert "Location: /?details=queued" in request(server, "/enrich", body=form)[1]
+        assert (tmp_path / ENRICHMENT_REQUEST).is_file()
+        with open_store(tmp_path) as store:
+            assert store.enrichable_count() == 1
+
+
+def test_dashboard_exposes_safe_error_code_for_failed_request(tmp_path, monkeypatch, caplog):
+    def fail(*_):
+        raise PermissionError(EACCES, "private error text", "/private/path")
+
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True):
+            pass
+        monkeypatch.setattr("garmin_run_analyzer.dashboard.atomic_write", fail)
+        status, _, page = request(server, "/enrich", body={"csrf": server.csrf})
+        assert status == 503 and "EACCES" in page and "EACCES" in caplog.text
+        assert all(
+            secret not in page + caplog.text for secret in ("private error text", "/private/path")
+        )
+
+
+def test_dashboard_requests_coaching_only_for_a_stored_run_in_smtp_mode(tmp_path, monkeypatch):
+    sample = json.loads(Path("docs/examples/run.json").read_text())
+    run = Run(sample["activity_id"], sample["activity_type"], START, {})
+    now = START.timestamp()
+    location = f"/runs/{run.id}"
+    action = f"{location}/coach"
+    marker = tmp_path / f"{COACHING_REQUEST_PREFIX}{run.id}"
+    with configure(tmp_path, monkeypatch) as server:
+        form = {"csrf": server.csrf}
+        with open_store(tmp_path, write=True) as store:
+            with store.db:
+                store.set_meta("delivery_mode", "local")
+                store.discover(run, now, False)
+                store.finish(run.id, now, sample)
+            store.export_pending(now)
+        assert "Email is disabled in local mode" in request(server, location)[2]
+        assert request(server, action, body=form)[0] == 409 and not marker.exists()
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.set_meta("delivery_mode", "smtp")
+
+        assert "Request coaching by email" in request(server, location)[2]
+        assert request(server, action, password=False, body=form)[0] == 401
+        assert request(server, action, body=form, origin="http://outside.invalid")[0] == 403
+        assert request(server, action, body={"csrf": "wrong"})[0] == 403
+        assert request(server, "/runs/999/coach", body=form)[0] == 404
+        assert request(server, "/runs/9999999999999999999/coach", body=form)[0] == 404
+        assert not marker.exists()
+        with process_lock(tmp_path / ".worker.lock"):
+            code, headers, _ = request(server, action, body=form)
+        assert code == 303 and f"Location: {location}" in headers
+        assert marker.is_file() and "Coaching requested" in request(server, location)[2]
+        with open_store(tmp_path, write=True) as store, store.db:
+            assert store.run_export(run.id)["state"] is None
+            store.queue(run.id, now)
+        marker.unlink()
+        assert "Email queued" in request(server, location)[2]
+        assert request(server, action, body=form)[0] == 303 and not marker.exists()
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.db.execute("UPDATE outbox SET state='failed',error='smtp_status_534'")
+        assert "smtp_status_534" in request(server, location)[2]
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.db.execute("UPDATE outbox SET state='sent',error=NULL")
+        page = request(server, location)[2]
+        assert "Email accepted by the mail server" in page and "Scheduled" in page
+        assert "Request coaching by email" not in page

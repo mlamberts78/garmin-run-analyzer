@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Let the worker queue historical details from a durable dashboard request and expose safe dashboard error codes.
+- Added per-run coaching email requests, delivery status, and Garmin-to-ChatGPT setup instructions.
+
 - Fixed dashboard form submissions by preserving the request origin on same-origin posts.
 
 - Used advertised SMTP LOGIN on Gmail and reported actionable account requirements for known 534 replies.

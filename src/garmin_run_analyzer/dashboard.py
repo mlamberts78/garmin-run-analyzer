@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 import sqlite3
@@ -21,11 +22,18 @@ from zoneinfo import ZoneInfo
 from .config import AppError, Config
 from .normalize import pace
 from .store import open_store
-from .util import atomic_write, process_lock, utcnow
+from .util import (
+    COACHING_REQUEST_PREFIX,
+    ENRICHMENT_CLAIM,
+    ENRICHMENT_REQUEST,
+    atomic_write,
+    operational_error_code,
+)
 
+LOG = logging.getLogger(__name__)
 PAGE_SIZE = 15
 PROMPT_BYTES = 24 * 1024
-RUN_PATH = re.compile(r"/runs/([1-9][0-9]{0,18})(\.json)?")
+RUN_PATH = re.compile(r"/runs/([1-9][0-9]{0,18})(\.json|/coach)?")
 HOST = re.compile(r"(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::[0-9]{1,5})?", re.IGNORECASE)
 RUN_NAMES = {
     "running": "Run",
@@ -180,21 +188,68 @@ def overview(config: Config, status: dict[str, Any], page: int, csrf: str, feedb
         else ""
     )
     action = ""
-    if summary_count:
+    if any((config.data / name).is_file() for name in (ENRICHMENT_REQUEST, ENRICHMENT_CLAIM)):
+        action = '<p class="muted">Historical details requested. The worker will pick up the request on a poll.</p>'
+    elif summary_count:
         action = f'''<form method="post" action="/enrich">
 <input type="hidden" name="csrf" value="{text(csrf)}">
 <button type="submit">Fetch run details ({summary_count})</button></form>
 <p class="muted">Retrieve available laps and recording samples for historical summaries. No email is queued.</p>'''
     message = f'<p class="message" role="status">{text(feedback)}</p>' if feedback else ""
+    delivery_note = {
+        "local": "Local mode keeps the reports in this dashboard. Download a run’s JSON and use the saved coaching prompt in ChatGPT for feedback.",
+        "smtp": "Email mode automatically sends newly discovered runs to the configured inbox. Open a stored run to request email or check delivery. A separate ChatGPT Work task can turn that email into coaching feedback.",
+    }.get(status["delivery_mode"], "The worker will report its delivery mode when it starts.")
+    interval = f"{config.poll // 60} min" if config.poll % 60 == 0 else f"{config.poll} s"
     return layout(
         "Overview",
         f"""<div class="heading"><h1>Run overview</h1><a class="button secondary" href="/">Refresh</a></div>
 <section class="cards" aria-label="Analyzer status">{summary}</section>{problems}{message}
-<section class="panel activity"><div class="heading"><h2>Recent runs</h2>{action}</div>{recent}{pagination}</section>""",
+<section class="panel activity"><div class="heading"><h2>Recent runs</h2>{action}</div>{recent}{pagination}</section>
+<section class="panel"><h2>How it works</h2><p>The worker checks Garmin every {interval}. Open a run for its measurements, training history and available FIT details.</p>
+<p>{delivery_note}</p></section>""",
     )
 
 
-def run_detail(payload: dict[str, Any], zone: ZoneInfo) -> str:
+def coaching_panel(
+    activity_id: int,
+    run: sqlite3.Row,
+    mode: str | None,
+    requested: bool,
+    csrf: str,
+) -> str:
+    state = run["state"]
+    action = ""
+    if state == "sent":
+        status = "Email accepted by the mail server. Check ChatGPT Work → Scheduled for the coaching result if your task is configured."
+    elif state in {"pending", "failed"}:
+        status = "Email queued." if state == "pending" else "Email delivery failed."
+        if state == "pending" and mode == "local":
+            status += " Delivery is paused in local mode."
+        if run["error"]:
+            status += f" Last delivery error {run['error']}."
+    elif mode == "smtp":
+        if requested:
+            status = (
+                "Coaching requested. The worker will queue the email when the run report is ready."
+            )
+        elif run["completed"] is None:
+            status = (
+                "Run details are being fetched. Request coaching when the updated report is ready."
+            )
+        else:
+            status = "Send this run’s current report to your inbox for your ChatGPT Work task."
+            action = f'''<form method="post" action="/runs/{activity_id}/coach">
+<input type="hidden" name="csrf" value="{text(csrf)}"><button type="submit">Request coaching by email</button></form>'''
+    elif mode == "local":
+        status = "Email is disabled in local mode."
+    else:
+        status = "The worker has yet to report its delivery mode."
+    return f"""<section class="panel"><h2>Coaching</h2><p>{text(status)}</p>{action}
+<p class="muted">You can also download this run’s JSON and give it to ChatGPT with your <a href="/prompt">saved coaching prompt</a>. Coaching feedback stays in ChatGPT.</p></section>"""
+
+
+def run_detail(payload: dict[str, Any], zone: ZoneInfo, coaching: str) -> str:
     run_id = payload["activity_id"]
     title = RUN_NAMES.get(payload["activity_type"], "Run")
     metrics = payload["metrics"]
@@ -299,7 +354,7 @@ def run_detail(payload: dict[str, Any], zone: ZoneInfo) -> str:
         title,
         f"""<a class="back" href="/">All runs</a><div class="heading"><div><h1>{text(title)}</h1>
 <p class="muted">{text(clock_time(payload["start_time"], zone))} · Activity {text(run_id)}</p></div>
-<a class="button secondary" href="/runs/{run_id}.json">Download JSON</a></div>{warnings}
+<a class="button secondary" href="/runs/{run_id}.json">Download JSON</a></div>{warnings}{coaching}
 <section class="panel"><h2>Measurements</h2><dl class="metrics">{summary}</dl></section>
 {trend_view}<section class="panel"><h2>Previous training volume</h2>{table(("Days", "Runs", "Distance", "Timer"), history)}{comparison_view}</section>
 <details class="panel"><summary>Laps ({len(laps)})</summary>{lap_view}</details>
@@ -432,10 +487,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not re.fullmatch(r"[1-9][0-9]{0,4}", page) or int(page) > 10000:
                     self.not_found()
                     return
-                feedback = {
-                    "queued": "Details queued. Check again after the next polling cycle.",
-                    "none": "No historical summaries are available to queue.",
-                }.get(query.get("details", [""])[0], "")
+                feedback = (
+                    "Details queued. Check again after the next polling cycle."
+                    if query.get("details") == ["queued"]
+                    else ""
+                )
                 self.reply(
                     overview(
                         self.server.config,
@@ -455,12 +511,12 @@ class Handler(BaseHTTPRequestHandler):
                     content_type="text/plain; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'},
                 )
-            elif match := RUN_PATH.fullmatch(route.path):
-                self.show_run(int(match[1]), download=bool(match[2]))
+            elif (match := RUN_PATH.fullmatch(route.path)) and match[2] != "/coach":
+                self.show_run(int(match[1]), download=match[2] == ".json")
             else:
                 self.not_found()
-        except (AppError, OSError, sqlite3.Error, ValueError):
-            self.unavailable()
+        except (AppError, OSError, sqlite3.Error, ValueError) as exc:
+            self.unavailable(exc)
 
     def show_run(self, activity_id: int, *, download: bool) -> None:
         data = self.server.config.data
@@ -468,11 +524,12 @@ class Handler(BaseHTTPRequestHandler):
             self.not_found()
             return
         with open_store(data) as store:
-            raw = store.run_payload(activity_id)
-        if raw is None:
+            run = store.run_export(activity_id)
+            mode = store.meta("delivery_mode") if not download else None
+        if run is None:
             self.not_found()
             return
-        payload = json.loads(raw)
+        payload = json.loads(run["payload"])
         if download:
             self.reply(
                 json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
@@ -482,12 +539,22 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
         else:
-            self.reply(run_detail(payload, ZoneInfo(self.server.config.timezone)))
+            coaching = coaching_panel(
+                activity_id,
+                run,
+                mode,
+                (data / f"{COACHING_REQUEST_PREFIX}{activity_id}").is_file(),
+                self.server.csrf,
+            )
+            self.reply(run_detail(payload, ZoneInfo(self.server.config.timezone), coaching))
 
     def do_POST(self) -> None:
         if not self.permitted():
             return
-        if self.path not in {"/prompt", "/enrich"}:
+        run_action = RUN_PATH.fullmatch(self.path)
+        if self.path not in {"/prompt", "/enrich"} and (
+            not run_action or run_action[2] != "/coach"
+        ):
             self.not_found()
             return
         if self.headers.get("Origin") != f"http://{self.headers['Host']}":
@@ -524,6 +591,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/enrich":
                 self.enrich()
                 return
+            if run_action:
+                self.request_coaching(int(run_action[1]))
+                return
             new_prompt = form["prompt"][0].replace("\r\n", "\n")
             if not new_prompt.endswith("\n"):
                 new_prompt += "\n"
@@ -549,32 +619,41 @@ class Handler(BaseHTTPRequestHandler):
             self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/prompt?saved=1"})
         except (KeyError, UnicodeError, ValueError):
             self.reply("Invalid form submission.", status=HTTPStatus.BAD_REQUEST)
-        except (AppError, OSError, sqlite3.Error):
-            self.unavailable()
+        except (AppError, OSError, sqlite3.Error) as exc:
+            self.unavailable(exc)
 
     def enrich(self) -> None:
         data = self.server.config.data
         if not (data / "analyzer.sqlite3").is_file():
             self.not_found()
             return
-        try:
-            with process_lock(data / ".worker.lock"), open_store(data, write=True) as store:
-                added = store.queue_enrichment(utcnow().timestamp())
-        except AppError as exc:
-            if exc.code != "worker_lock_busy":
-                raise
-            self.reply(
-                layout(
-                    "Worker busy",
-                    '<h1>The worker is busy</h1><p>Try again after the current poll.</p><a href="/">Return to overview</a>',
-                ),
-                status=HTTPStatus.CONFLICT,
-            )
+        atomic_write(data / ENRICHMENT_REQUEST, "")
+        self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/?details=queued"})
+
+    def request_coaching(self, activity_id: int) -> None:
+        data = self.server.config.data
+        if activity_id >= 2**63 or not (data / "analyzer.sqlite3").is_file():
+            self.not_found()
             return
-        destination = "queued" if added else "none"
-        self.reply(
-            "", status=HTTPStatus.SEE_OTHER, headers={"Location": f"/?details={destination}"}
-        )
+        with open_store(data) as store:
+            run = store.run_export(activity_id)
+            mode = store.meta("delivery_mode")
+        if run is None:
+            self.not_found()
+            return
+        location = f"/runs/{activity_id}"
+        if run["state"] is None:
+            if mode != "smtp" or run["completed"] is None:
+                self.reply(
+                    layout(
+                        "Coaching unavailable",
+                        f'<h1>Coaching request unavailable</h1><p>Coaching email requires SMTP mode and a finished run import.</p><a href="{location}">Return to run</a>',
+                    ),
+                    status=HTTPStatus.CONFLICT,
+                )
+                return
+            atomic_write(data / f"{COACHING_REQUEST_PREFIX}{activity_id}", "")
+        self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": location})
 
     def not_found(self) -> None:
         self.reply(
@@ -582,11 +661,13 @@ class Handler(BaseHTTPRequestHandler):
             status=HTTPStatus.NOT_FOUND,
         )
 
-    def unavailable(self) -> None:
+    def unavailable(self, error: Exception) -> None:
+        code = operational_error_code(error)
+        LOG.warning("dashboard %s data unavailable (%s)", self.command, code)
         self.reply(
             layout(
                 "Data unavailable",
-                "<h1>Data temporarily unavailable</h1><p>Try again in a moment.</p>",
+                f'<h1>Data temporarily unavailable</h1><p>Error <code>{text(code)}</code></p><a href="/">Return to overview</a>',
             ),
             status=HTTPStatus.SERVICE_UNAVAILABLE,
         )

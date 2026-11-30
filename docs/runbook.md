@@ -32,6 +32,8 @@ Open `http://<server-ip>:2000` from any machine on your local network, or use [1
 
 The dashboard shows worker status, recent activities, individual measurements, training history, and downloadable JSON. Initial bootstrap entries are marked **Summary only**. Their available run totals and averages are shown, while laps and time-series samples require the activity FIT file. Use **Fetch run details** on the overview to queue the available summaries. The worker processes these on upcoming polls and gives new activities priority. Historical enrichment does not queue email and skips runs already in the email outbox. If Garmin has no usable FIT data, the entry stays partial and shows a reason.
 
+Open an activity to see its report and the **Coaching** section. In SMTP mode, **Request coaching by email** queues that activity's current report on an upcoming poll. For an older summary, request the FIT details first if you want to include them. Wait until the detail import finishes before requesting email. The run page shows the request, pending delivery, server acceptance, or delivery error. Use **Scheduled** in ChatGPT to read the coaching result when a Gmail task is configured. In local mode, download the run JSON and provide it to ChatGPT with the saved coaching prompt. [ChatGPT Work setup](chatgpt.md)
+
 The prompt editor stores text in the Docker volume. Its default is in Dutch and can also be downloaded separately. Copy the saved prompt into ChatGPT Work to apply it there. To use a different host port, edit the first number in `2000:2000`.
 
 ## Optional Gmail delivery
@@ -48,11 +50,10 @@ For `smtp.gmail.com`, the analyzer uses `AUTH LOGIN` when Gmail advertises it on
 
 If port 465 times out or refuses the connection, check outbound SMTP access from the Docker host. Gmail also supports STARTTLS. To try it, set both `SMTP_PORT: "587"` and `SMTP_TLS_MODE: starttls` in the analyzer environment in `docker-compose.yml` and rerun `test-mail`. [Gmail server settings](https://support.google.com/mail/answer/7104828)
 
-Confirm the synthetic test arrives. Set `DELIVERY_MODE: smtp` in `docker-compose.yml`, then apply the change and explicitly queue the latest stored activity if desired. Earlier local runs stay local unless queued explicitly. [ChatGPT Work trigger and coaching prompt](chatgpt.md)
+Confirm the synthetic test arrives. Set `DELIVERY_MODE: smtp` in `docker-compose.yml`, then apply the change. To send an earlier local run, open it in the dashboard and choose **Request coaching by email**. You can also queue the most recent stored run explicitly with `enqueue --latest`. [ChatGPT Work trigger and coaching prompt](chatgpt.md)
 
 ```sh
 docker compose up -d analyzer
-docker compose exec analyzer garmin-run-analyzer enqueue --latest
 ```
 
 The worker sends queued reports during a poll. To pause SMTP, set `DELIVERY_MODE: local` and apply it with `docker compose up -d analyzer`. You can always download an activity's JSON in the dashboard.
@@ -60,6 +61,7 @@ The worker sends queued reports during a poll. To pause SMTP, set `DELIVERY_MODE
 ## Operation and recovery
 
 - `docker compose logs -f analyzer` follows the worker log. Use `docker compose logs -f dashboard` for the web service.
+- When the dashboard cannot read data or save a request, the page and the dashboard log show a diagnostic code. For a detail or coaching request that remains pending beyond the poll interval, check the run page and analyzer log for errors.
 - `status` shows the last complete listing, gaps in data coverage, errors, import and export counts, and delivery state. `doctor` checks the configuration and database. Add `--online` for an authenticated Garmin list check. If a one-shot command reports `worker_lock_busy`, retry between polls.
 - `health` checks worker liveness and listing freshness. Docker Compose reports an unhealthy service. The restart policy acts on process exit. Check status and logs if the worker repeatedly fails.
 - A terminal outbox failure retains its payload. After checking Gmail for prior acceptance and correcting the error, run `docker compose exec analyzer garmin-run-analyzer retry-failed <activity_id>`. The Message-ID remains stable.
@@ -76,7 +78,8 @@ mkdir -p backups
 (umask 077; docker compose run --rm --no-deps -T --entrypoint sh analyzer -ec '
   cd /data
   set -- analyzer.sqlite3
-  for item in analyzer.sqlite3-wal exports coaching-prompt.md; do
+  for item in analyzer.sqlite3-wal exports coaching-prompt.md \
+    .enrichment-request .enrichment-request.processing .coaching-request-*; do
     if [ -e "$item" ]; then set -- "$@" "$item"; fi
   done
   tar -cf - "$@"

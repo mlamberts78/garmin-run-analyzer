@@ -19,7 +19,13 @@ from garmin_run_analyzer.cli import main
 from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Run
 from garmin_run_analyzer.store import open_store
-from garmin_run_analyzer.util import process_lock, utcnow
+from garmin_run_analyzer.util import (
+    COACHING_REQUEST_PREFIX,
+    ENRICHMENT_CLAIM,
+    ENRICHMENT_REQUEST,
+    process_lock,
+    utcnow,
+)
 from garmin_run_analyzer.worker import Worker
 
 
@@ -244,6 +250,35 @@ def test_failed_enrichment_keeps_summary_during_retry_grace(tmp_path):
         assert not mail.calls
 
 
+def test_enrichment_request_survives_failed_queue_write(tmp_path, monkeypatch):
+    cfg = Config(data=tmp_path)
+    clock, source, mail = Clock(START), Source(), Mail()
+    source.runs = [Run(1, "running", START - timedelta(days=1), {})]
+    request = tmp_path / ENRICHMENT_REQUEST
+    claim = tmp_path / ENRICHMENT_CLAIM
+
+    def interrupted(_):
+        raise OSError("synthetic queue interruption")
+
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, source, mail, lambda _: None, clock)
+        worker.bootstrap(42)
+        request.touch()
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "queue_enrichment", interrupted)
+            with pytest.raises(OSError, match="synthetic queue interruption"):
+                worker.once()
+        assert claim.is_file() and not request.exists()
+        assert store.enrichable_count() == 1
+
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, source, mail, lambda _: None, clock)
+        assert worker.once()
+        assert not claim.exists() and not request.exists()
+        assert source.downloads == [1] and not mail.calls
+        assert not json.loads(store.run_payload(1))["partial"]
+
+
 def test_smtp_retry_retention_and_stable_id(tmp_path):
     cfg = Config(data=tmp_path, mode="smtp", retain=1)
     clock, src, mail = Clock(START), Source(), Mail()
@@ -263,6 +298,49 @@ def test_smtp_retry_retention_and_stable_id(tmp_path):
         assert store.queue_latest(clock.now.timestamp()) == (1, False)
         assert len({call[2] for call in mail.calls}) == 1
         assert worker.deliver(clock.now.timestamp()) and len(mail.calls) == 8
+
+
+def test_coaching_request_waits_for_details_and_replays_without_duplicating_mail(tmp_path):
+    cfg = Config(data=tmp_path, mode="smtp")
+    clock, src, mail = Clock(START), Source(), Mail()
+    src.runs = [Run(1, "running", START - timedelta(days=1), {})]
+    request = tmp_path / f"{COACHING_REQUEST_PREFIX}1"
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, src, mail, lambda _: None, clock)
+        worker.bootstrap(42)
+        assert store.meta("delivery_mode") == "smtp" and not mail.calls
+        (tmp_path / ENRICHMENT_REQUEST).touch()
+        request.touch()
+        src.bad_file = "missing"
+        clock.now += timedelta(minutes=1)
+        assert not worker.once()
+        assert request.exists() and not mail.calls
+        assert store.run_export(1)["state"] is None
+
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, src, mail, lambda _: None, clock)
+        clock.now += timedelta(minutes=15)
+        src.bad_file = None
+        assert worker.once() and not request.exists()
+        assert store.run_export(1)["state"] == "sent"
+        request.touch()  # Replay left behind by a crash after the outbox commit.
+        assert worker.once() and not request.exists()
+        assert [call[0] for call in mail.calls] == ["GARMIN-RUN 1"]
+        assert "bootstrap_summary" not in json.loads(mail.calls[0][1])["warnings"]
+
+
+def test_local_mode_discards_unqueued_coaching_request(tmp_path):
+    cfg = Config(data=tmp_path, mode="smtp")
+    clock, src, mail = Clock(START), Source(), Mail()
+    src.runs = [Run(1, "running", START - timedelta(days=1), {})]
+    request = tmp_path / f"{COACHING_REQUEST_PREFIX}1"
+    with open_store(tmp_path, write=True) as store:
+        Worker(cfg, store, src, mail, lambda _: None, clock).bootstrap(42)
+        request.touch()
+        assert Worker(replace(cfg, mode="local"), store, src, mail, lambda _: None, clock).once()
+        assert store.meta("delivery_mode") == "local" and not request.exists()
+        assert Worker(cfg, store, src, mail, lambda _: None, clock).once()
+        assert store.run_export(1)["state"] is None and not mail.calls
 
 
 def test_smtp_contention_defers_without_consuming_delivery_attempt(tmp_path, monkeypatch):

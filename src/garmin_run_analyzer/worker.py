@@ -16,7 +16,14 @@ from .mail import Transport
 from .normalize import Metrics
 from .payload import VERSION, build, email_body
 from .store import Store
-from .util import atomic_write, compact, utcnow
+from .util import (
+    COACHING_REQUEST_PREFIX,
+    ENRICHMENT_CLAIM,
+    ENRICHMENT_REQUEST,
+    atomic_write,
+    compact,
+    utcnow,
+)
 
 LOG = logging.getLogger(__name__)
 DELIVERY_ATTEMPTS = 8
@@ -55,6 +62,7 @@ class Worker:
         )
 
     def bootstrap(self, days: int) -> int:
+        self.publish_delivery_mode()
         started = self.clock()
         runs = self.source.list_runs(started - timedelta(days=days), started)
         count = 0
@@ -245,8 +253,37 @@ class Worker:
                     )
         return successful
 
+    def queue_requested_enrichment(self, now: float) -> None:
+        claim = self.cfg.data / ENRICHMENT_CLAIM
+        if not claim.is_file():
+            try:
+                (self.cfg.data / ENRICHMENT_REQUEST).replace(claim)
+            except FileNotFoundError:
+                return
+        self.store.queue_enrichment(now)
+        claim.unlink()
+
+    def publish_delivery_mode(self) -> None:
+        if self.store.meta("delivery_mode") != self.cfg.mode:
+            with self.store.db:
+                self.store.set_meta("delivery_mode", self.cfg.mode)
+
+    def queue_requested_coaching(self, now: float) -> None:
+        for path in self.cfg.data.glob(f"{COACHING_REQUEST_PREFIX}*"):
+            suffix = path.name.removeprefix(COACHING_REQUEST_PREFIX)
+            if not (suffix.isascii() and suffix.isdecimal() and len(suffix) <= 19):
+                continue
+            activity_id = int(suffix)
+            if not 0 < activity_id < 2**63:
+                continue
+            self.wait(0)
+            if self.cfg.mode == "local" or self.store.handle_coaching_request(activity_id, now):
+                path.unlink(missing_ok=True)
+
     def once(self) -> bool:
         now = self.clock()
+        self.publish_delivery_mode()
+        self.queue_requested_enrichment(now.timestamp())
         listed = self.poll(now)
         upstream = self.store.meta("listing_error")
         imported = (
@@ -256,7 +293,9 @@ class Worker:
             not in {"garmin_http_401", "garmin_http_403", "garmin_http_429", "garmin_token_expired"}
             else False
         )
-        self.store.export_pending(self.clock().timestamp())
+        ready_at = self.clock().timestamp()
+        self.store.export_pending(ready_at)
+        self.queue_requested_coaching(ready_at)
         delivered = self.deliver(self.clock().timestamp())
         self.store.prune(now.timestamp() - self.cfg.retain * 86400)
         return listed and imported and delivered

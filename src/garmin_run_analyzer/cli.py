@@ -22,7 +22,7 @@ from .garmin import Garmin
 from .mail import LocalTransport, SMTPTransport
 from .payload import build
 from .store import open_store
-from .util import compact, parse_time, process_lock, utcnow
+from .util import compact, operational_error_code, parse_time, process_lock, utcnow
 from .worker import Worker, heartbeat
 
 LOG = logging.getLogger(__name__)
@@ -86,6 +86,7 @@ def read_status(cfg: Config) -> dict[str, Any]:
     if not (cfg.data / "analyzer.sqlite3").exists():
         return {
             "initialized": False,
+            "delivery_mode": None,
             "last_successful_poll": None,
             "last_listing_error": None,
             "lookback_gap": None,
@@ -221,11 +222,11 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                 except AppError as exc:
                     LOG.warning("cycle %s", exc.code)
                     sleep_phase = "cycle_error"
-                except sqlite3.Error:
-                    LOG.error("cycle database_error")
+                except sqlite3.Error as exc:
+                    LOG.error("cycle database_error (%s)", operational_error_code(exc))
                     sleep_phase = "cycle_error"
-                except OSError:
-                    LOG.error("cycle filesystem_error")
+                except OSError as exc:
+                    LOG.error("cycle filesystem_error (%s)", operational_error_code(exc))
                     sleep_phase = "cycle_error"
                 heartbeat(path, sleep_phase)
                 stop.progress = None

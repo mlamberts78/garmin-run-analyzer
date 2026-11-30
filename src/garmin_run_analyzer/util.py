@@ -7,9 +7,25 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from errno import errorcode
 from pathlib import Path
 
 from .config import AppError
+
+ENRICHMENT_REQUEST = ".enrichment-request"
+ENRICHMENT_CLAIM = ".enrichment-request.processing"
+COACHING_REQUEST_PREFIX = ".coaching-request-"
+
+
+def operational_error_code(error: Exception) -> str:
+    if isinstance(error, AppError):
+        return error.code
+    sqlite_code = getattr(error, "sqlite_errorname", None)
+    if sqlite_code:
+        return str(sqlite_code)
+    if isinstance(error, OSError) and error.errno is not None:
+        return errorcode.get(error.errno, type(error).__name__)
+    return type(error).__name__
 
 
 def utcnow() -> datetime:

@@ -27,19 +27,56 @@ jobs:
         run: |
           docker compose run --rm --no-deps -T -e GARMIN_API_KEY=synthetic-ci-key analyzer doctor \
             | python -c 'import json,sys; result=json.load(sys.stdin); assert result["database"] == "uninitialized" and result["garmin"] == "offline"'
+          docker compose run --rm --no-deps -T --entrypoint python analyzer -c '
+          import json, sys
+          from pathlib import Path
+          from garmin_run_analyzer.garmin import Run
+          from garmin_run_analyzer.store import open_store
+          from garmin_run_analyzer.util import parse_time
+          payload = json.load(sys.stdin)
+          payload["partial"] = True
+          payload["warnings"].append("bootstrap_summary")
+          start = parse_time(payload["start_time"])
+          run = Run(payload["activity_id"], payload["activity_type"], start, {})
+          with open_store(Path("/data"), write=True) as store:
+              with store.db:
+                  store.set_meta("initialized", str(start.timestamp()))
+                  store.set_meta("delivery_mode", "smtp")
+                  store.discover(run, start.timestamp(), False)
+                  store.finish(run.id, start.timestamp(), payload)
+              store.export_pending(start.timestamp())
+          ' < docs/examples/run.json
           dashboard=$(docker compose run --no-deps -d -e DASHBOARD_PASSWORD=synthetic-ci-password dashboard)
           trap 'docker rm -f "$dashboard" >/dev/null' EXIT
           docker exec -i "$dashboard" python - <<'PY'
-          import base64, time, urllib.request
+          import base64, re, time, urllib.parse, urllib.request
+          from pathlib import Path
+          from garmin_run_analyzer.util import COACHING_REQUEST_PREFIX, ENRICHMENT_REQUEST
           credentials = base64.b64encode(b"analyzer:synthetic-ci-password").decode()
-          request = urllib.request.Request("http://127.0.0.1:2000/", headers={"Authorization": "Basic " + credentials, "Host": "dashboard.lan:2000"})
+          url = "http://127.0.0.1:2000"
+          headers = {"Authorization": "Basic " + credentials, "Host": "dashboard.lan:2000"}
+          request = urllib.request.Request(url + "/", headers=headers)
           for attempt in range(20):
               try:
                   with urllib.request.urlopen(request, timeout=2) as response:
-                      assert b"Run overview" in response.read()
+                      assert response.headers["Referrer-Policy"] == "same-origin"
+                      page = response.read()
+                      assert b"Fetch run details (1)" in page
                   break
               except urllib.error.URLError:
                   if attempt == 19:
                       raise
                   time.sleep(0.25)
+          token = re.search(rb'name="csrf" value="([a-f0-9]+)"', page).group(1).decode()
+          run_path = re.search(rb'href="(/runs/[0-9]+)"', page).group(1).decode()
+          form = urllib.parse.urlencode({"csrf": token}).encode()
+          post_headers = {**headers, "Origin": "http://dashboard.lan:2000"}
+          request = urllib.request.Request(url + "/enrich", data=form, headers=post_headers)
+          with urllib.request.urlopen(request, timeout=2) as response:
+              assert b"Details queued" in response.read()
+          assert Path("/data", ENRICHMENT_REQUEST).is_file()
+          request = urllib.request.Request(url + run_path + "/coach", data=form, headers=post_headers)
+          with urllib.request.urlopen(request, timeout=2) as response:
+              assert b"Coaching requested" in response.read()
+          assert Path("/data", COACHING_REQUEST_PREFIX + run_path.rsplit("/", 1)[1]).is_file()
           PY

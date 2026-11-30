@@ -19,6 +19,13 @@ docker compose logs -f analyzer
 
 On the first start, the analyzer loads 42 days of summaries without queuing mail. Docker keeps the database, exports, and coaching prompt in the `data` volume. Git ignores your local Compose file. Open `http://<server-ip>:2000` from your network and sign in as `analyzer`. On the Docker host, use [127.0.0.1:2000](http://127.0.0.1:2000). [Private dashboard](docs/runbook.md#private-dashboard)
 
+## What happens after a run
+
+1. **Garmin Connect** receives the activity when your watch syncs. The analyzer checks Garmin every 15 minutes by default. It imports each new run and calculates the available measurements, trends, and training comparisons locally. Garmin can take longer to make the FIT file available. The analyzer retries delayed data and can publish a partial report if data is still missing.
+2. **Dashboard** shows the report under **Recent runs** as soon as the worker stores it. Open the run for its measurements, laps, time series, training history, and JSON download. For a historical entry marked **Summary only**, choose **Fetch run details** on the overview to import available FIT data on upcoming polls.
+3. **Local mode** is the default. For written coaching, download the run JSON and give it to ChatGPT together with the Dutch instructions under **Coaching prompt**.
+4. **Email mode** (`DELIVERY_MODE: smtp`) automatically queues new run reports for your Gmail inbox. To send a previously stored run, open it and choose **Request coaching by email**. The run page also shows delivery status. The email contains the run data as JSON. A separately configured ChatGPT Work task writes the coaching feedback, which you can open from **Scheduled** in ChatGPT. [Gmail setup](docs/runbook.md#optional-gmail-delivery) · [ChatGPT Work setup](docs/chatgpt.md)
+
 ## Commands
 
 For commands against an active service, use `docker compose exec analyzer garmin-run-analyzer <command>`. With the service stopped, use `docker compose run --rm analyzer <command>`.

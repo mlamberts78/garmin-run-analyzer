@@ -188,11 +188,32 @@ class Store:
             )
             return cursor.rowcount
 
-    def run_payload(self, activity_id: int) -> str | None:
-        row = self.db.execute(
-            "SELECT payload FROM activities WHERE id=? AND exported=1", (activity_id,)
+    def run_export(self, activity_id: int) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = self.db.execute(
+            """SELECT activities.payload, activities.completed, outbox.state, outbox.error
+               FROM activities LEFT JOIN outbox
+                 ON outbox.activity_id=activities.id AND outbox.version=?
+               WHERE activities.id=? AND activities.exported=1 AND activities.payload IS NOT NULL""",
+            (VERSION, activity_id),
         ).fetchone()
-        return str(row[0]) if row is not None and row[0] is not None else None
+        return row
+
+    def run_payload(self, activity_id: int) -> str | None:
+        row = self.run_export(activity_id)
+        return str(row["payload"]) if row is not None else None
+
+    def handle_coaching_request(self, activity_id: int, now: float) -> bool:
+        row = self.db.execute(
+            "SELECT completed,exported FROM activities WHERE id=? AND payload IS NOT NULL",
+            (activity_id,),
+        ).fetchone()
+        if row is None:
+            return True
+        if row["completed"] is None or not row["exported"]:
+            return False
+        with self.db:
+            self.queue(activity_id, now)
+        return True
 
     def queue_latest(self, now: float) -> tuple[int, bool]:
         row = self.db.execute(
@@ -246,6 +267,7 @@ class Store:
         states.update(self.db.execute("SELECT state,count(*) FROM outbox GROUP BY state"))
         return {
             "initialized": self.meta("initialized") is not None,
+            "delivery_mode": self.meta("delivery_mode"),
             "last_successful_poll": iso(self.meta("watermark")),
             "last_listing_error": self.meta("listing_error"),
             "lookback_gap": json.loads(self.meta("lookback_gap") or "null"),
