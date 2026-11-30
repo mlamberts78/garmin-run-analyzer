@@ -16,10 +16,13 @@ from .store import Store
 from .util import (
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
+    SYNC_CLAIM,
+    SYNC_REQUEST,
     atomic_write,
     compact,
     history_request_path,
     history_requests,
+    run_retry_requests,
     utcnow,
 )
 
@@ -129,11 +132,11 @@ class Worker:
             self.source.download(run.id), run.start.timestamp(), self.cfg, self.wait
         )
 
-    def imports(self, now: float) -> bool:
+    def imports(self, now: float, priority_ids: tuple[int, ...] = ()) -> bool:
         if self.store.garmin_retry_at() > now:
             return False
         successful = True
-        for row in self.store.import_due(now, self.cfg.batch):
+        for row in self.store.import_due(now, self.cfg.batch, priority_ids):
             self.wait(0)
             run = Run(
                 row["id"],
@@ -146,6 +149,7 @@ class Worker:
             fit = None
             warnings = []
             stage = "details"
+            failure: tuple[str | None, str | None] = (None, None)
             try:
                 if details is None:
                     try:
@@ -154,6 +158,7 @@ class Worker:
                         if not expired or exc.status in {401, 403, 429} or exc.retry_after:
                             raise
                         warnings.append("details_unavailable")
+                        failure = (stage, exc.code)
                         self.report(stage, exc.code)
                     else:
                         with self.store.db:
@@ -163,10 +168,13 @@ class Worker:
                             )
                 stage = "fit"
                 fit = self.fetch_fit(run)
-                if not fit.records and not expired:
-                    raise AppError("fit_records_unavailable")
+                if not fit.records:
+                    if not expired:
+                        raise AppError("fit_records_unavailable")
+                    failure = (stage, "fit_records_unavailable")
             except AppError as exc:
                 successful = False
+                failure = (stage, exc.code)
                 self.report(stage, exc.code)
                 if exc.status in {401, 403, 429} or exc.retry_after or not expired:
                     delay = max(exc.retry_after, min(3600, 60 * 2 ** min(row["attempts"], 6)))
@@ -176,8 +184,9 @@ class Worker:
                         )
                     with self.store.db:
                         self.store.db.execute(
-                            "UPDATE activities SET attempts=attempts+1,next_attempt=? WHERE id=?",
-                            (self.clock().timestamp() + delay, run.id),
+                            """UPDATE activities SET attempts=attempts+1, next_attempt=?,
+                                      import_stage=?, import_error=? WHERE id=?""",
+                            (self.clock().timestamp() + delay, *failure, run.id),
                         )
                     if exc.status in {401, 403, 429} or exc.retry_after:
                         with self.store.db:
@@ -191,6 +200,7 @@ class Worker:
                     run.id,
                     self.clock().timestamp(),
                     self.payload(run, details or {}, fit, warnings),
+                    failure=failure,
                 )
         return successful
 
@@ -206,11 +216,53 @@ class Worker:
         return count
 
     def process_dashboard_requests(self) -> None:
-        self.process_history_requests()
-        details = self.queue_requested_enrichment(self.clock().timestamp())
-        if details and self.store.meta("listing_error") not in GARMIN_IMPORT_BLOCKERS:
-            self.imports(self.clock().timestamp())
+        listed = self.poll_for_sync(self.clock(), scheduled=False)
+        if listed is not False:
+            self.process_history_requests()
+        now = self.clock().timestamp()
+        priority = self.queue_run_retries(now)
+        details = self.queue_requested_enrichment(now)
+        if (
+            listed
+            or priority
+            or (details and self.store.meta("listing_error") not in GARMIN_IMPORT_BLOCKERS)
+        ):
+            self.imports(self.clock().timestamp(), priority)
         self.store.export_pending()
+
+    def queue_run_retries(self, now: float) -> tuple[int, ...]:
+        queued: list[int] = []
+        for activity_id, request in run_retry_requests(self.cfg.data):
+            if len(queued) >= self.cfg.batch:
+                break
+            if self.store.queue_run_retry(activity_id, now):
+                queued.append(activity_id)
+            request.unlink(missing_ok=True)
+        return tuple(queued)
+
+    def poll_for_sync(self, now: datetime, *, scheduled: bool) -> bool | None:
+        claim = self.cfg.data / SYNC_CLAIM
+        requested = claim.is_file()
+        if not requested:
+            try:
+                (self.cfg.data / SYNC_REQUEST).replace(claim)
+                requested = True
+            except FileNotFoundError:
+                pass
+        if not scheduled and not requested:
+            return None
+        listed = self.poll(now)
+        if requested:
+            error = None
+            if not listed:
+                error = self.store.meta("listing_error") or "garmin_backoff"
+            with self.store.db:
+                self.store.set_meta(
+                    "sync_request_result", compact({"at": self.clock().isoformat(), "error": error})
+                )
+            if listed:
+                claim.unlink(missing_ok=True)
+        return listed
 
     def process_history_requests(self) -> bool:
         requested = history_requests(self.cfg.data)
@@ -241,12 +293,14 @@ class Worker:
 
     def once(self) -> bool:
         now = self.clock()
-        listed = self.poll(now)
+        listed = self.poll_for_sync(now, scheduled=True) is True
         history_ok = self.process_history_requests() if listed else False
-        self.queue_requested_enrichment(self.clock().timestamp())
+        requested_at = self.clock().timestamp()
+        priority = self.queue_run_retries(requested_at)
+        self.queue_requested_enrichment(requested_at)
         upstream = self.store.meta("listing_error")
         imported = (
-            self.imports(self.clock().timestamp())
+            self.imports(self.clock().timestamp(), priority)
             if listed or upstream not in GARMIN_IMPORT_BLOCKERS
             else False
         )

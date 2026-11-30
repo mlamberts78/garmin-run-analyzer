@@ -1,5 +1,5 @@
 # ChatGPT Work coaching
 
-Use [Garmin MCP](mcp.md) to ask about your latest synced run or follow up about a run by activity ID. Keep your personal training profile and goals in Work. Use the **Coaching prompt** page in the dashboard to edit or download the Dutch instructions, then paste them into your Work conversation.
+Use [Garmin MCP](mcp.md) to ask about your latest synced run or follow up about a run by activity ID. Ask a question directly in ChatGPT with the Garmin plugin enabled. You can mention a training goal in the conversation when it matters to the question.
 
-For manual analysis, open a run on the dashboard, select **Download JSON**, and upload the report with your coaching instructions. [Dutch coaching prompt](../src/garmin_run_analyzer/coaching_prompt.txt)
+For manual analysis, open a run on the dashboard, select **Download JSON**, and upload the report with your question. An optional Dutch coaching template is available for longer analyses. [Dutch coaching example](coaching-prompt-nl.txt)

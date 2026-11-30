@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 from collections.abc import Iterator
@@ -14,6 +15,9 @@ from .config import AppError
 
 ENRICHMENT_REQUEST = ".enrichment-request"
 ENRICHMENT_CLAIM = ".enrichment-request.processing"
+SYNC_REQUEST = ".sync-request"
+SYNC_CLAIM = ".sync-request.processing"
+RUN_RETRY_PREFIX = ".run-retry-"
 HISTORY_WINDOWS = (42, 90, 180, 365)
 
 
@@ -23,6 +27,17 @@ def history_request_path(data: Path, days: int) -> Path:
 
 def history_requests(data: Path) -> list[int]:
     return [days for days in HISTORY_WINDOWS if history_request_path(data, days).is_file()]
+
+
+def run_retry_path(data: Path, activity_id: int) -> Path:
+    return data / f"{RUN_RETRY_PREFIX}{activity_id}"
+
+
+def run_retry_requests(data: Path) -> Iterator[tuple[int, Path]]:
+    for path in sorted(data.glob(f"{RUN_RETRY_PREFIX}*")):
+        suffix = path.name.removeprefix(RUN_RETRY_PREFIX)
+        if re.fullmatch(r"[1-9][0-9]{0,18}", suffix) and (activity_id := int(suffix)) < 2**63:
+            yield activity_id, path
 
 
 def operational_error_code(error: Exception) -> str:

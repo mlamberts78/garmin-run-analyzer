@@ -33,8 +33,7 @@ h1 { font-size: clamp(1.85rem, 4vw, 2.65rem); font-weight: 690; letter-spacing: 
 h2, summary { font-size: 1.15rem; font-weight: 650; }
 h2 { margin-bottom: 0.9rem; }
 .muted { color: var(--muted); }
-.heading .muted, .intro { margin-top: 0.55rem; }
-.intro { max-width: 46rem; margin-bottom: 1.4rem; }
+.heading .muted { margin-top: 0.55rem; }
 .panel { border: 1px solid var(--border); border-radius: 0.75rem; background: var(--panel); padding: 1.2rem; margin-bottom: 1rem; }
 .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
 .label, th, dt { color: var(--muted); font-size: 0.875rem; }
@@ -42,6 +41,16 @@ h2 { margin-bottom: 0.9rem; }
 .card-value.good { color: var(--accent); }
 .card-value.caution { color: var(--warning); }
 .cards .muted { font-size: 0.9rem; }
+.mcp-report { margin-top: 0.55rem; }
+.latest .heading, .import-state .heading { margin-bottom: 0.65rem; }
+.latest .metrics { margin-top: 0.75rem; }
+.latest-run .run-link { font-size: 1.3rem; }
+.sync-result { margin-top: 0.8rem; }
+.import-state h2 { margin-bottom: 0.35rem; }
+.timeline h2 { margin-bottom: 0.4rem; }
+.timeline-value { display: block; min-height: 1.6rem; margin-top: 0.55rem; color: var(--accent); }
+.chart h3 { font-size: 0.95rem; margin-block: 0.8rem 0.25rem; }
+.chart canvas { display: block; height: 8rem; width: 100%; }
 .activity h2 { margin-bottom: 0.5rem; }
 .import-tools { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.25rem; }
 .import-tools h3 { margin-block: 0.1rem 0.6rem; font-size: 1rem; }
@@ -67,12 +76,11 @@ ul.message { padding-left: 2rem; }
 dd { margin: 0.15rem 0 0; font-size: 1.18rem; font-variant-numeric: tabular-nums; }
 details summary { cursor: pointer; }
 details[open] summary { margin-bottom: 0.8rem; }
-.prompt label { display: block; margin-bottom: 0.65rem; font-weight: 600; }
-textarea { display: block; resize: vertical; width: 100%; min-height: 22rem; padding: 0.9rem; color: inherit; background: #101b24; border: 1px solid var(--border); border-radius: 0.5rem; font: inherit; }
 .form-actions { justify-content: flex-start; margin-top: 1rem; }
 button, .button { display: inline-flex; align-items: center; min-height: 2.6rem; padding: 0.45rem 0.85rem; border-radius: 0.45rem; border: 1px solid var(--accent); background: var(--accent); color: #0d2420; cursor: pointer; font: inherit; font-weight: 650; text-decoration: none; }
 .button.secondary, button.secondary { background: transparent; border-color: var(--border); color: var(--accent); }
 button:hover, .button:hover { filter: brightness(1.14); border-color: var(--accent); }
+button:disabled { opacity: 0.6; cursor: default; filter: none; }
 
 @media (max-width: 42rem) {
   .shell { width: calc(100% - 2rem); }

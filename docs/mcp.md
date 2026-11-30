@@ -31,7 +31,7 @@ Both MCP containers use a separate Docker network and publish no ports. The tunn
 2. Confirm that tool discovery lists `get_latest_run`, `list_recent_runs`, and `get_run`. In a Work conversation, select the Garmin plugin and ask, “Analyseer mijn laatste run. Was mijn tempo stabiel en wat raad je aan voor mijn volgende training?” Compare the reported activity ID and date with Garmin Connect. Ask a follow-up about that same run and check the ID again.
 3. Check the **PORTS** column of `docker compose --profile mcp ps`. `mcp` and `mcp-tunnel` must show no host port mappings. A container port by itself is not a host mapping. If the tunnel is absent from ChatGPT, check the workspace association and tunnel permissions. If it is visible but discovery fails, check the service logs and that both services use the same internal token. [OpenAI tunnel troubleshooting](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels#troubleshooting)
 
-## Tools and coaching instructions
+## Tools
 
 | Tool | Result |
 | --- | --- |
@@ -39,6 +39,4 @@ Both MCP containers use a separate Docker network and publish no ports. The tunn
 | `list_recent_runs` | Lists up to 20 stored runs with activity ID, local start time, distance, timer time, pace and data quality. The default is five. |
 | `get_run` | Retrieves a report by activity ID, including a recent live snapshot while it is waiting for the normal import. |
 
-Keep your personal coaching profile in Work. Use these Dutch data-source instructions.
-
-> Gebruik Garmin Run Analyzer als databron. Roep `get_latest_run` aan als ik naar mijn laatste run vraag. Noem de datum, starttijd en het activiteit-ID. Meld het als Garmin niet live gecontroleerd kon worden of een deel van de meetgegevens ontbreekt. Als ik naar mijn zojuist gelopen training vraag en de beschikbare run ouder is, vraag me te controleren of Garmin Connect klaar is met synchroniseren. Gebruik bij vervolgvragen `get_run` met hetzelfde activiteit-ID. Gebruik `list_recent_runs` als je eerdere trainingen wilt vergelijken. Beantwoord vervolgvragen ook als je deze run eerder hebt geanalyseerd.
+Ask your question in ChatGPT with the plugin enabled. The server includes guidance on run identity, cached results, data gaps and follow-up questions. The dashboard's **MCP tunnel** card shows when the MCP service last returned a run report, including a cached report. The readiness check and report timestamp measure separate events. [Optional Dutch coaching example](coaching-prompt-nl.txt)

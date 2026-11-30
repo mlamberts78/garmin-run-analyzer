@@ -21,17 +21,20 @@ from .fit import parse_activity
 from .garmin import Garmin, garmin_source
 from .payload import build
 from .store import open_store
-from .tunnel_status import read_tunnel_status
+from .tunnel_status import last_mcp_report, read_tunnel_status
 from .util import (
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
     HISTORY_WINDOWS,
+    SYNC_CLAIM,
+    SYNC_REQUEST,
     compact,
     history_request_path,
     history_requests,
     operational_error_code,
     parse_time,
     process_lock,
+    run_retry_requests,
     utcnow,
 )
 from .worker import Worker, heartbeat
@@ -94,16 +97,20 @@ def garmin_client(cfg: Config, stop: Stop) -> Iterator[Garmin]:
 
 def read_status(cfg: Config) -> dict[str, Any]:
     tunnel = read_tunnel_status(cfg.data)
+    tunnel["last_report_at"] = last_mcp_report(cfg.data)
     requests = {
         "details": any(
             (cfg.data / name).is_file() for name in (ENRICHMENT_REQUEST, ENRICHMENT_CLAIM)
         ),
         "history": history_requests(cfg.data),
+        "sync": any((cfg.data / name).is_file() for name in (SYNC_REQUEST, SYNC_CLAIM)),
     }
     if not (cfg.data / "analyzer.sqlite3").exists():
         return {
             "initialized": False,
             "history_request_result": None,
+            "sync_request_result": None,
+            "garmin_retry_at": None,
             "tunnel": tunnel,
             "requests": requests,
             "last_successful_poll": None,
@@ -213,7 +220,9 @@ def dashboard_requests(data: Path) -> set[tuple[Path, int]]:
     requests = set()
     paths = [
         data / ENRICHMENT_REQUEST,
+        data / SYNC_REQUEST,
         *(history_request_path(data, days) for days in HISTORY_WINDOWS),
+        *(path for _, path in run_retry_requests(data)),
     ]
     for path in paths:
         try:

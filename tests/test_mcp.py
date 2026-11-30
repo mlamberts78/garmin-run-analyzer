@@ -18,7 +18,7 @@ from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Run
 from garmin_run_analyzer.mcp_server import TOKEN_HEADER, RunReports, create_mcp_app
 from garmin_run_analyzer.store import open_store
-from garmin_run_analyzer.tunnel_status import probe_tunnel
+from garmin_run_analyzer.tunnel_status import last_mcp_report, probe_tunnel
 from garmin_run_analyzer.util import process_lock
 from garmin_run_analyzer.worker import Worker
 
@@ -180,7 +180,8 @@ def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, mo
                 streamable_http_client(url, http_client=client) as (read, write, _),
                 ClientSession(read, write) as session,
             ):
-                await session.initialize()
+                initialization = await session.initialize()
+                assert "Label cached results" in initialization.instructions
                 tools = (await session.list_tools()).tools
                 assert {tool.name for tool in tools} == {
                     "get_latest_run",
@@ -190,8 +191,11 @@ def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, mo
                 assert all(tool.annotations and tool.annotations.readOnlyHint for tool in tools)
                 invalid = await session.call_tool("list_recent_runs", {"limit": 21})
                 assert invalid.isError
+                await session.call_tool("get_run", {"activity_id": 999})
+                assert last_mcp_report(tmp_path) is None
                 result = await session.call_tool("get_latest_run", {})
                 assert not result.isError
+                assert last_mcp_report(tmp_path) is not None
                 assert result.structuredContent["report"]["activity_id"] == 123
                 result = await session.call_tool("get_run", {"activity_id": 123})
                 assert result.structuredContent["source"] == "live_snapshot"

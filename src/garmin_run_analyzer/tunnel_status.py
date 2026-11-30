@@ -12,6 +12,7 @@ from .util import atomic_write, compact, operational_error_code, parse_time, utc
 
 LOG = logging.getLogger(__name__)
 STATUS_FILE = "mcp-tunnel-status.json"
+LAST_REPORT_FILE = "mcp-last-report-at"
 CHECK_SECONDS = 15
 
 
@@ -48,3 +49,11 @@ def read_tunnel_status(data: Path) -> dict[str, str | None]:
     except (AppError, OSError, ValueError, KeyError, TypeError):
         pass
     return {"state": "unknown", "checked_at": None}
+
+
+def last_mcp_report(data: Path) -> str | None:
+    try:
+        with (data / LAST_REPORT_FILE).open(encoding="utf-8") as stream:
+            return parse_time(stream.read(64).strip()).isoformat()
+    except (AppError, OSError, ValueError):
+        return None

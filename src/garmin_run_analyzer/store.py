@@ -54,12 +54,23 @@ MIGRATIONS = (
     DELETE FROM meta WHERE key='delivery_mode';
     DELETE FROM errors WHERE stage='delivery';
     """,
+    """
+    ALTER TABLE activities ADD COLUMN import_stage TEXT;
+    ALTER TABLE activities ADD COLUMN import_error TEXT;
+    """,
 )
 
 SUMMARY_ONLY = (
     "EXISTS (SELECT 1 FROM json_each(payload,'$.warnings') WHERE value='bootstrap_summary')"
 )
 ENRICHABLE = f"exported=1 AND completed IS NOT NULL AND {SUMMARY_ONLY}"
+RETRYABLE = """(completed IS NULL OR EXISTS (
+    SELECT 1 FROM json_each(payload,'$.warnings')
+    WHERE value IN ('bootstrap_summary','details_unavailable','fit_unavailable','no_fit_records')
+))"""
+RUN_STATE = f"""id, kind, started, metrics, payload, exported, completed, attempts,
+                next_attempt AS details_retry_at, import_stage, import_error, {RETRYABLE} AS retryable,
+                {SUMMARY_ONLY} AS summary_only, json_extract(payload, '$.partial') AS partial"""
 
 
 @contextmanager
@@ -122,7 +133,8 @@ class Store:
             """INSERT INTO activities(id,kind,started,discovered,metrics) VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, started=excluded.started,
                 discovered=excluded.discovered, metrics=excluded.metrics, details=NULL,
-                attempts=0, next_attempt=0, completed=NULL, exported=0
+                attempts=0, next_attempt=0, completed=NULL, exported=0,
+                import_stage=NULL, import_error=NULL
                WHERE ? AND activities.kind='pruned'""",
             (run.id, run.kind, run.start.timestamp(), now, compact(run.metrics), restore_pruned),
         )
@@ -138,23 +150,35 @@ class Store:
             )
         ]
 
-    def import_due(self, now: float, batch: int) -> list[sqlite3.Row]:
+    def import_due(
+        self, now: float, batch: int, priority_ids: tuple[int, ...] = ()
+    ) -> list[sqlite3.Row]:
+        priority = ",".join("?" for _ in priority_ids) or "NULL"
         return self.db.execute(
-            """SELECT * FROM activities WHERE completed IS NULL AND next_attempt<=?
-               ORDER BY payload IS NOT NULL, CASE WHEN payload IS NULL THEN started ELSE -started END,id
+            f"""SELECT * FROM activities WHERE completed IS NULL AND next_attempt<=?
+               ORDER BY id IN ({priority}) DESC, payload IS NOT NULL,
+               CASE WHEN payload IS NULL THEN started ELSE -started END,id
                LIMIT ?""",
-            (now, batch),
+            (now, *priority_ids, batch),
         ).fetchall()
 
-    def finish(self, activity_id: int, now: float, payload: dict[str, Any]) -> None:
+    def finish(
+        self,
+        activity_id: int,
+        now: float,
+        payload: dict[str, Any],
+        *,
+        failure: tuple[str | None, str | None] = (None, None),
+    ) -> None:
         metrics = {
             key: entry["value"]
             for key, entry in payload["metrics"].items()
             if entry["value"] is not None
         }
         self.db.execute(
-            "UPDATE activities SET completed=?, payload=?, metrics=?, details=NULL, exported=0 WHERE id=?",
-            (now, compact(payload), compact(metrics), activity_id),
+            """UPDATE activities SET completed=?, payload=?, metrics=?, details=NULL, exported=0,
+                      next_attempt=0, import_stage=?, import_error=? WHERE id=?""",
+            (now, compact(payload), compact(metrics), *failure, activity_id),
         )
 
     def export_pending(self, *, bootstrap_only: bool = False) -> int:
@@ -198,6 +222,35 @@ class Store:
                 (now,),
             )
             return cursor.rowcount
+
+    def queue_run_retry(self, activity_id: int, now: float) -> bool:
+        with self.db:
+            cursor = self.db.execute(
+                f"""UPDATE activities SET completed=NULL, discovered=?, attempts=0, next_attempt=0
+                    WHERE id=? AND kind!='pruned' AND {RETRYABLE}""",
+                (now, activity_id),
+            )
+            return cursor.rowcount == 1
+
+    def run_state(self, activity_id: int) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = self.db.execute(
+            f"SELECT {RUN_STATE} FROM activities WHERE id=? AND kind!='pruned'", (activity_id,)
+        ).fetchone()
+        return row
+
+    def latest_run_state(self) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = self.db.execute(
+            f"SELECT {RUN_STATE} FROM activities WHERE kind!='pruned' ORDER BY started DESC,id DESC LIMIT 1"
+        ).fetchone()
+        return row
+
+    def completed_metrics(self, since: float, until: float) -> list[sqlite3.Row]:
+        return self.db.execute(
+            """SELECT started, json_extract(metrics, '$.distance_m') AS distance_m,
+                      json_extract(metrics, '$.timer_s') AS timer_s FROM activities
+               WHERE started>=? AND started<? AND exported=1 AND payload IS NOT NULL""",
+            (since, until),
+        ).fetchall()
 
     def run_export(self, activity_id: int) -> sqlite3.Row | None:
         row: sqlite3.Row | None = self.db.execute(
@@ -245,6 +298,8 @@ class Store:
         return {
             "initialized": self.meta("initialized") is not None,
             "history_request_result": json.loads(self.meta("history_request_result") or "null"),
+            "sync_request_result": json.loads(self.meta("sync_request_result") or "null"),
+            "garmin_retry_at": iso(str(self.garmin_retry_at())) if self.garmin_retry_at() else None,
             "last_successful_poll": iso(self.meta("watermark")),
             "last_listing_error": self.meta("listing_error"),
             "lookback_gap": json.loads(self.meta("lookback_gap") or "null"),

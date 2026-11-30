@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import io
 import json
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from errno import EACCES
 from pathlib import Path
 from urllib.parse import urlencode
@@ -11,14 +11,16 @@ from conftest import START
 
 from garmin_run_analyzer.cli import read_status
 from garmin_run_analyzer.config import Config
-from garmin_run_analyzer.dashboard import Dashboard, Handler, revision
+from garmin_run_analyzer.dashboard import Dashboard, Handler
 from garmin_run_analyzer.garmin import Run
 from garmin_run_analyzer.store import open_store
-from garmin_run_analyzer.tunnel_status import STATUS_FILE
+from garmin_run_analyzer.tunnel_status import LAST_REPORT_FILE, STATUS_FILE
 from garmin_run_analyzer.util import (
     ENRICHMENT_REQUEST,
+    SYNC_REQUEST,
     history_request_path,
     process_lock,
+    run_retry_path,
     utcnow,
 )
 
@@ -88,6 +90,9 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
         assert "Healthy" in overview and f"/runs/{run.id}" in overview
         detail = request(server, f"/runs/{run.id}")[2]
         assert "Measurements" in detail and "Time series" in detail and "Distance" in detail
+        assert "Run timeline" in detail and 'data-track="1"' in detail
+        assert request(server, "/dashboard.js")[0] == 200
+        assert request(server, "/dashboard.js", password=False)[0] == 401
         status, headers, data = request(server, f"/runs/{run.id}.json")
         assert status == 200 and "attachment" in headers and json.loads(data) == sample
         assert request(server, "/runs/9999999999999999999")[0] == 404
@@ -95,28 +100,11 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
         assert request(server, "/dashboard.css")[0] == 200
 
 
-def test_prompt_auth_origin_save_stale_edit_and_escaping(tmp_path, monkeypatch):
+def test_dashboard_removes_prompt_editor(tmp_path, monkeypatch):
     with configure(tmp_path, monkeypatch) as server:
-        initial = server.default_prompt
-        _, headers, page = request(server, "/prompt")
-        assert "Referrer-Policy: same-origin" in headers
-        assert "Je bent mijn hardloopcoach" in page
-        value = "Focus on recovery. </textarea><script>alert(1)</script>"
-        form = {"csrf": server.csrf, "revision": revision(initial), "prompt": value}
-        assert request(server, "/prompt", body=form, origin="http://outside.invalid")[0] == 403
-        assert request(server, "/prompt", body={**form, "csrf": "incorrect"})[0] == 403
-        assert request(server, "/prompt", password=False, body=form)[0] == 401
-        assert not server.prompt_path.exists()
-        code, headers, _ = request(server, "/prompt", host="marc-rocky:2000", body=form)
-        assert code == 303 and "Location: /prompt?saved=1" in headers
-        status, _, conflict = request(server, "/prompt", body={**form, "prompt": "Keep this draft"})
-        assert status == 409 and "Keep this draft" in conflict
-        assert server.prompt_path.read_text() == value + "\n"
-    with configure(tmp_path, monkeypatch) as server:
-        saved = request(server, "/prompt?saved=1")[2]
-        assert "Prompt saved" in saved and "&lt;script&gt;" in saved and "<script>" not in saved
-        assert request(server, "/prompt.txt")[2] == value + "\n"
-        assert request(server, "/prompt-example.txt")[2] == server.default_prompt
+        assert "Coaching prompt" not in request(server, "/")[2]
+        assert request(server, "/prompt")[0] == 404
+        assert request(server, "/prompt", body={"csrf": server.csrf})[0] == 404
 
 
 def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypatch):
@@ -194,7 +182,7 @@ def test_dashboard_history_and_filters_with_tunnel_status(tmp_path, monkeypatch)
         assert "MCP tunnel" in page and "Ready" in page and "Import history" in page
         assert 'name="size"' in page and 'value="60" selected' in page
         assert f"/runs/{run.id}" in page
-        assert f"/runs/{run.id}" not in request(server, "/?quality=summary")[2]
+        assert "No runs on this page" in request(server, "/?quality=summary")[2]
         assert request(server, "/?quality=invalid")[0] == 404
         form = {"csrf": server.csrf, "days": "365"}
         marker = history_request_path(tmp_path, 365)
@@ -219,3 +207,49 @@ def test_dashboard_history_and_filters_with_tunnel_status(tmp_path, monkeypatch)
             )
         )
         assert "Status expired" in request(server, "/")[2]
+
+
+def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):
+    now = datetime(2026, 10, 26, 12, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    (tmp_path / LAST_REPORT_FILE).write_text(now.isoformat())
+    sample = json.loads(Path("docs/examples/run.json").read_text())
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store:
+            with store.db:
+                store.set_meta("initialized", str(now.timestamp()))
+                for id_, start_hour, km in ((20, 22, 4), (21, 23, 6)):
+                    start = datetime(2026, 10, 25, start_hour, 30, tzinfo=UTC)
+                    run = Run(id_, "running", start, {})
+                    store.discover(run, now.timestamp())
+                    sample["metrics"]["distance_m"]["value"] = km * 1000
+                    store.finish(run.id, now.timestamp(), sample)
+                pending = Run(22, "running", now - timedelta(hours=2), {})
+                store.discover(pending, now.timestamp())
+                store.db.execute(
+                    "UPDATE activities SET import_stage='fit', import_error='fit_timeout', next_attempt=? WHERE id=22",
+                    ((utcnow() + timedelta(hours=1)).timestamp(),),
+                )
+            store.export_pending()
+        home = request(server, "/")[2]
+        assert "Latest run" in home and "/runs/22" in home and "Import queued" in home
+        assert "Last successful MCP report" in home and "26 Oct 2026" in home
+        assert "26 Oct 2026 · This week</td><td>1</td><td>6.00 km" in home
+        assert "19 Oct 2026</td><td>1</td><td>4.00 km" in home
+        form = {"csrf": server.csrf}
+        assert request(server, "/sync", body=form, origin="http://outside.invalid")[0] == 403
+        assert request(server, "/sync", body=form)[0] == 303
+        assert (tmp_path / SYNC_REQUEST).exists() and "Garmin sync pending" in request(server, "/")[
+            2
+        ]
+        detail = request(server, "/runs/22")[2]
+        assert all(
+            x in detail for x in ("FIT error fit_timeout", "Next attempt after", "Retry run import")
+        )
+        assert request(server, "/runs/22.json")[0] == 404
+        assert request(server, "/runs/22/retry", body={"csrf": "invalid"})[0] == 403
+        assert request(server, "/runs/22/retry", body=form)[0] == 303
+        assert (
+            run_retry_path(tmp_path, 22).exists()
+            and "Retry requested" in request(server, "/runs/22")[2]
+        )

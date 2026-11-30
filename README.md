@@ -17,14 +17,14 @@ docker compose up -d --build
 docker compose logs -f analyzer
 ```
 
-On the first start, the analyzer loads 42 days of summaries. Docker keeps the database, exports, and coaching prompt in the `data` volume. Git ignores your local Compose file. Open `http://<server-ip>:2000` from your network and sign in as `analyzer`. On the Docker host, use [127.0.0.1:2000](http://127.0.0.1:2000). [Private dashboard](docs/runbook.md#private-dashboard)
+On the first start, the analyzer loads 42 days of summaries. Docker keeps the database and exports in the `data` volume. Git ignores your local Compose file. Open `http://<server-ip>:2000` from your network and sign in as `analyzer`. On the Docker host, use [127.0.0.1:2000](http://127.0.0.1:2000). [Private dashboard](docs/runbook.md#private-dashboard)
 
 ## What happens after a run
 
 For on-demand coaching, enable the optional MCP profile and ask ChatGPT Work for your latest run. The tool checks Garmin after your watch syncs, including between scheduled polls. [Connect ChatGPT Work to Garmin via MCP](docs/mcp.md)
 
 1. **Garmin Connect** receives the activity when your watch syncs. The analyzer checks Garmin every 15 minutes by default. It imports each new run and calculates the available measurements, trends, and training comparisons locally. Garmin can take longer to make the FIT file available. The analyzer retries delayed data and can publish a partial report if data is still missing.
-2. **Dashboard** shows the report under **Recent runs** as soon as the worker stores it. Open the run for its measurements, laps, time series, training history, and JSON download. Use **Import runs** for more history and **Fetch run details** to retrieve available FIT data for historical summaries. Check tunnel readiness or filter the run table on the overview. An idle worker checks for dashboard requests every two seconds.
+2. **Dashboard** shows the newest discovered run and lets you choose **Sync now** after your watch syncs. Open a run for its import status, pace, heart rate and power charts, laps, and JSON download. The overview also shows weekly training totals, tunnel readiness and the most recent successful MCP report. Choose **Import runs** for more history. An idle worker checks for dashboard requests every two seconds.
 
 ## Commands
 

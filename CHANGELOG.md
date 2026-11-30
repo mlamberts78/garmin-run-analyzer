@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add on-demand sync, weekly totals, run charts, import retries and MCP report activity to the dashboard.
+- Remove the dashboard prompt editor and clarify MCP guidance for cached or incomplete reports.
 - Retire SMTP and add tunnel readiness, history imports, and run filters to the dashboard.
 - Add private Garmin MCP tools for on-demand coaching in ChatGPT Work.
 - Search Gmail for the newest run report in every coaching task execution.

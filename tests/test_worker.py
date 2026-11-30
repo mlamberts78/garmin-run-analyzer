@@ -23,8 +23,11 @@ from garmin_run_analyzer.store import MIGRATIONS, open_store
 from garmin_run_analyzer.util import (
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
+    SYNC_CLAIM,
+    SYNC_REQUEST,
     history_request_path,
     process_lock,
+    run_retry_path,
     utcnow,
 )
 from garmin_run_analyzer.worker import Worker
@@ -190,7 +193,7 @@ def test_watch_processes_dashboard_requests_during_poll_sleep(tmp_path, monkeypa
     assert len(source.requested) == 3  # Bootstrap, scheduled listing, and manual history.
     assert source.downloads == [3, 2]
     status = cli.read_status(cfg)
-    assert status["requests"] == {"details": False, "history": []}
+    assert status["requests"] == {"details": False, "history": [], "sync": False}
     assert status["counts"]["awaiting_details"] == 1
 
 
@@ -336,6 +339,45 @@ def test_historical_import_replays_and_keeps_newer_runs_for_normal_poll(tmp_path
         request.touch()
         worker.process_dashboard_requests()
         assert store.run_payload(1) is not None
+
+
+def test_manual_sync_waits_for_backoff_and_retry_updates_one_run(tmp_path):
+    config = Config(data=tmp_path, batch=1, grace=0)
+    clock, source = Clock(START), Source()
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(config, store, source, lambda _: None, clock)
+        worker.bootstrap(42)
+        clock.now += timedelta(minutes=1)
+        run = Run(55, "running", clock.now, {})
+        source.runs = [run]
+        source.error = AppError("garmin_http_429", status=429, retry_after=60)
+        (tmp_path / SYNC_REQUEST).touch()
+        worker.process_dashboard_requests()
+        assert (tmp_path / SYNC_CLAIM).exists()
+        assert (
+            store.status(clock.now.timestamp())["sync_request_result"]["error"] == "garmin_http_429"
+        )
+        source.error = None
+        prior = len(source.requested)
+        worker.process_dashboard_requests()
+        assert len(source.requested) == prior
+        clock.now += timedelta(minutes=2)
+        source.bad_file = "missing"
+        worker.process_dashboard_requests()
+        assert not (tmp_path / SYNC_CLAIM).exists()
+        assert store.status(clock.now.timestamp())["sync_request_result"]["error"] is None
+        state = store.run_state(run.id)
+        assert state["partial"] and state["import_stage"] == "fit"
+        assert state["import_error"] == "garmin_http_404"
+        source.bad_file = None
+        with store.db:
+            store.discover(Run(1, "running", START - timedelta(days=1), {}), clock.now.timestamp())
+        path = run_retry_path(tmp_path, run.id)
+        path.touch()
+        worker.process_dashboard_requests()
+        assert not path.exists() and not store.run_state(run.id)["partial"]
+        assert store.run_state(run.id)["import_error"] is None and source.downloads == [55, 55]
+        assert store.run_state(1)["completed"] is None
 
 
 def test_upgrade_removes_outbox_and_preserves_existing_report(tmp_path):

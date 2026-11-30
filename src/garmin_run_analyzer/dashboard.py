@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import hmac
 import json
 import logging
@@ -10,7 +9,7 @@ import secrets
 import sqlite3
 import threading
 from collections.abc import Callable, Iterable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,14 +20,20 @@ from zoneinfo import ZoneInfo
 
 from .config import AppError, Config
 from .normalize import pace
-from .store import open_store
+from .store import Store, open_store
 from .util import (
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
     HISTORY_WINDOWS,
+    SYNC_CLAIM,
+    SYNC_REQUEST,
     atomic_write,
+    compact,
     history_request_path,
     operational_error_code,
+    parse_time,
+    run_retry_path,
+    utcnow,
 )
 
 LOG = logging.getLogger(__name__)
@@ -47,8 +52,9 @@ TUNNEL_STATES = {
     "stale": ("Status expired", "caution"),
     "unknown": ("No check yet", ""),
 }
-PROMPT_BYTES = 24 * 1024
+FORM_BYTES = 1024
 RUN_PATH = re.compile(r"/runs/([1-9][0-9]{0,18})(\.json)?")
+RETRY_PATH = re.compile(r"/runs/([1-9][0-9]{0,18})/retry")
 HOST = re.compile(r"(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::[0-9]{1,5})?", re.IGNORECASE)
 RUN_NAMES = {
     "running": "Run",
@@ -109,17 +115,15 @@ def table(headers: tuple[str, ...], rows: Sequence[tuple[str, ...]]) -> str:
     return f'<div class="table-scroll"><table><thead><tr>{headings}</tr></thead><tbody>{body}</tbody></table></div>'
 
 
-def layout(title: str, body: str, *, on_prompt: bool = False) -> str:
-    selected = ' aria-current="page"'
-    return f'''<!doctype html>
+def layout(title: str, body: str) -> str:
+    return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{text(title)} · Garmin Run Analyzer</title><link rel="stylesheet" href="/dashboard.css"></head>
 <body><a class="skip" href="#main">Skip to content</a><header class="top"><div class="shell">
 <a class="brand" href="/"><span class="mark" aria-hidden="true">G</span> Garmin Run Analyzer</a>
-<nav aria-label="Dashboard"><a href="/"{"" if on_prompt else selected}>Overview</a>
-<a href="/prompt"{selected if on_prompt else ""}>Coaching prompt</a></nav></div></header>
+</div></header>
 <main id="main" class="shell">{body}</main><footer class="shell">Data provided by Garmin. Derived values calculated locally.</footer>
-</body></html>'''
+</body></html>"""
 
 
 def overview(
@@ -135,10 +139,14 @@ def overview(
     zone = ZoneInfo(config.timezone)
     runs = []
     summary_count = 0
+    latest = None
+    weeks = ""
     if status["initialized"]:
         with open_store(config.data) as store:
             runs = store.recent_runs(page_size + 1, (page - 1) * page_size, data_quality)
             summary_count = store.enrichable_count()
+            latest = store.latest_run_state()
+            weeks = weekly_overview(store, zone)
     condition = status["worker"] if status["initialized"] else "bootstrap_required"
     tone = "good" if condition == "healthy" else "caution"
     counts, requests = status["counts"], status["requests"]
@@ -166,10 +174,14 @@ def overview(
             tunnel_tone,
         ),
     ]
+    last_report = f"Last successful MCP report {clock_time(tunnel['last_report_at'], zone)}"
+    if tunnel["last_report_at"] is None:
+        last_report = "No MCP report requested yet."
+    report_note = f'<p class="muted mcp-report">{text(last_report)}</p>'
     summary = "".join(
         f'<article class="panel"><p class="label">{text(label)}</p>'
         f'<p class="card-value {card_tone}">{text(value)}</p>'
-        f'<p class="muted">{text(note)}</p></article>'
+        f'<p class="muted">{text(note)}</p>{report_note if label == "MCP tunnel" else ""}</article>'
         for label, value, note, card_tone in cards
     )
     problems = ""
@@ -238,8 +250,9 @@ def overview(
     return layout(
         "Overview",
         f"""<div class="heading"><h1>Run overview</h1><a class="button secondary" href="/?page={page}&amp;{view}">Refresh</a></div>
-<section class="cards" aria-label="Analyzer status">{summary}</section>{problems}{message}
-{imports}<section class="panel activity"><div class="heading"><h2>Recent runs</h2>
+{message}{latest_panel(latest, status, csrf, zone)}
+<section class="cards" aria-label="Analyzer status">{summary}</section>{problems}
+{weeks}{imports}<section class="panel activity"><div class="heading"><h2>Recent runs</h2>
 <form class="controls" method="get" action="/"><label>Data <select name="quality">{quality_options}</select></label>
 <label>Rows <select name="size">{size_options}</select></label><button class="secondary" type="submit">Apply</button></form></div>
 {recent}{pagination}</section>""",
@@ -280,7 +293,150 @@ def history_panel(status: dict[str, Any], csrf: str, zone: ZoneInfo, details: st
 </div></section>'''
 
 
-def run_detail(payload: dict[str, Any], zone: ZoneInfo, details: str) -> str:
+def run_quality(run: sqlite3.Row) -> str:
+    if run["completed"] is None:
+        return "Details queued" if run["exported"] else "Import queued"
+    if not run["exported"]:
+        return "Publishing report"
+    if run["summary_only"]:
+        return "Summary only"
+    return "Partial data" if run["partial"] else "Full report"
+
+
+def latest_panel(run: sqlite3.Row | None, status: dict[str, Any], csrf: str, zone: ZoneInfo) -> str:
+    latest = '<p class="muted">No activities found yet.</p>'
+    if run is not None:
+        metrics = json.loads(run["metrics"])
+        started = datetime.fromtimestamp(run["started"], UTC).isoformat()
+        name = text(RUN_NAMES.get(run["kind"], "Run"))
+        latest = f"""<div class="latest-run"><a class="run-link" href="/runs/{run["id"]}">{name}</a>
+<p class="muted">{text(clock_time(started, zone))} · {text(run_quality(run))}</p>
+<dl class="metrics"><div><dt>Distance</dt><dd>{distance(metrics.get("distance_m"))}</dd></div>
+<div><dt>Timer</dt><dd>{duration(metrics.get("timer_s"))}</dd></div>
+<div><dt>Average pace</dt><dd>{per_km(pace(metrics.get("speed_mps")))}</dd></div></dl></div>"""
+    action = ""
+    if status["initialized"]:
+        busy = status["requests"]["sync"]
+        action = f'''<form method="post" action="/sync"><input type="hidden" name="csrf" value="{text(csrf)}">
+<button type="submit"{" disabled" if busy else ""}>Sync now</button></form>'''
+    result = status["sync_request_result"]
+    notes = []
+    if status["requests"]["sync"]:
+        notes.append("Garmin sync pending.")
+    if result:
+        when = clock_time(result["at"], zone)
+        notes.append(
+            f"Sync error {result['error']} · {when}"
+            if result["error"]
+            else f"Garmin checked {when}."
+        )
+    if status["garmin_retry_at"] and parse_time(status["garmin_retry_at"]) > utcnow():
+        notes.append(f"Garmin requests resume after {clock_time(status['garmin_retry_at'], zone)}.")
+    note = (
+        f'<p class="muted sync-result" role="status">{text(" ".join(notes))}</p>' if notes else ""
+    )
+    return f'<section class="panel latest"><div class="heading"><h2>Latest run</h2>{action}</div>{latest}{note}</section>'
+
+
+def weekly_overview(store: Store, zone: ZoneInfo) -> str:
+    now = utcnow()
+    today = now.astimezone(zone).date()
+    week = today - timedelta(days=today.weekday())
+    first = week - timedelta(weeks=7)
+    start = datetime.combine(first, time.min, zone)
+    groups: list[list[sqlite3.Row]] = [[] for _ in range(8)]
+    for row in store.completed_metrics(start.timestamp(), now.timestamp()):
+        day = datetime.fromtimestamp(row["started"], zone).date()
+        groups[(day - first).days // 7].append(row)
+    rows = []
+    for index, group in reversed(list(enumerate(groups))):
+        monday = first + timedelta(weeks=index)
+        distances = [row["distance_m"] for row in group if row["distance_m"] is not None]
+        timers = [row["timer_s"] for row in group if row["timer_s"] is not None]
+        label = monday.strftime("%d %b %Y") + (" · This week" if monday == week else "")
+        rows.append(
+            (
+                label,
+                str(len(group)),
+                distance(sum(distances) if distances else None),
+                duration(sum(timers) if timers else None),
+            )
+        )
+    return f"""<section class="panel"><h2>Weekly training</h2>
+{table(("Week of", "Runs", "Distance", "Timer"), rows)}
+<p class="muted">Totals use available measurements from stored runs.</p></section>"""
+
+
+def run_timeline(payload: dict[str, Any]) -> str:
+    series = payload["time_series"]
+    points = []
+    for row in series["bins"]:
+        values = row["values"]
+        points.append(
+            [
+                row["offset_s"],
+                pace(values.get("speed_mps")),
+                values.get("heart_rate_bpm"),
+                values.get("power_w"),
+            ]
+        )
+    tracks = ((1, "Pace", "min/km"), (2, "Heart rate", "bpm"), (3, "Power", "W"))
+    plots = "".join(
+        f'<div class="chart"><h3>{label} <span class="muted">{unit}</span></h3>'
+        f'<canvas data-track="{index}" tabindex="0" aria-label="{label} over time, use arrow keys to explore"></canvas></div>'
+        for index, label, unit in tracks
+        if any(point[index] is not None for point in points)
+    )
+    if not plots:
+        return ""
+    data = text(
+        compact(
+            {
+                "interval": series["bin_s"],
+                "points": points,
+                "laps": [lap["offset_s"] for lap in payload["laps"]],
+            }
+        )
+    )
+    lap_note = " Dashed lines mark lap starts." if payload["laps"] else ""
+    return f'''<section class="panel timeline" data-timeline="{data}" hidden>
+<h2>Run timeline</h2><p class="muted">{series["bin_s"]}-second recording bins.{lap_note}</p>
+<output class="timeline-value" aria-live="polite">Point at a chart or use the arrow keys to inspect a sample.</output>
+{plots}</section><script src="/dashboard.js" defer></script>'''
+
+
+def import_panel(
+    run: sqlite3.Row,
+    zone: ZoneInfo,
+    csrf: str,
+    *,
+    requested: bool,
+    garmin_retry_at: float,
+    listing_error: str | None,
+) -> str:
+    status = run_quality(run)
+    notes = []
+    if requested:
+        status = "Retry requested"
+    elif run["completed"] is None and run["exported"]:
+        notes.append("Historical details queued. The summary remains available during import.")
+    if run["import_error"]:
+        stage = {"fit": "FIT", "details": "Garmin details"}.get(run["import_stage"], "Import")
+        notes.append(f"{stage} error {run['import_error']}.")
+    if requested or run["completed"] is None:
+        if retry := retry_time(max(run["details_retry_at"], garmin_retry_at), zone):
+            notes.append(f"Next attempt after {retry}.")
+        if listing_error and listing_error != run["import_error"]:
+            notes.append(f"Last Garmin listing error {listing_error}.")
+    action = ""
+    if run["retryable"] and not requested:
+        action = f'''<form method="post" action="/runs/{run["id"]}/retry">
+<input type="hidden" name="csrf" value="{text(csrf)}"><button type="submit">Retry run import</button></form>'''
+    return f"""<section class="panel import-state"><div class="heading"><div><h2>Import status</h2>
+<p>{text(status)}</p></div>{action}</div><p class="muted">{text(" ".join(notes))}</p></section>"""
+
+
+def run_detail(payload: dict[str, Any], zone: ZoneInfo, import_status: str) -> str:
     run_id = payload["activity_id"]
     title = RUN_NAMES.get(payload["activity_type"], "Run")
     metrics = payload["metrics"]
@@ -308,11 +464,9 @@ def run_detail(payload: dict[str, Any], zone: ZoneInfo, details: str) -> str:
         for label, key, formatter in specifications
     )
     notes = []
-    if details:
-        notes.append(text(details))
-    elif "bootstrap_summary" in payload["warnings"]:
+    if "bootstrap_summary" in payload["warnings"]:
         notes.append(
-            'This historical run was saved as a summary. Use <a href="/">Fetch run details</a> on the overview to request available laps and recording samples.'
+            "This historical run was saved as a summary. Request its import again to retrieve available laps and recording samples."
         )
     elif payload["partial"]:
         notes.append("This run has partial data.")
@@ -388,9 +542,9 @@ def run_detail(payload: dict[str, Any], zone: ZoneInfo, details: str) -> str:
         f"""<a class="back" href="/">All runs</a><div class="heading"><div><h1>{text(title)}</h1>
 <p class="muted">{text(clock_time(payload["start_time"], zone))} · Activity {text(run_id)}</p></div>
 <div class="form-actions"><a class="button secondary" href="/runs/{run_id}">Refresh</a>
-<a class="button secondary" href="/runs/{run_id}.json">Download JSON</a></div></div>{warnings}
+<a class="button secondary" href="/runs/{run_id}.json">Download JSON</a></div></div>{warnings}{import_status}
 <section class="panel"><h2>Measurements</h2><dl class="metrics">{summary}</dl></section>
-{trend_view}<section class="panel"><h2>Previous training volume</h2>{table(("Days", "Runs", "Distance", "Timer"), history)}{comparison_view}</section>
+{run_timeline(payload)}{trend_view}<section class="panel"><h2>Previous training volume</h2>{table(("Days", "Runs", "Distance", "Timer"), history)}{comparison_view}</section>
 <details class="panel"><summary>Laps ({len(laps)})</summary>{lap_view}</details>
 <details class="panel"><summary>Time series ({len(series)} bins)</summary>{bin_view}</details>""",
     )
@@ -407,24 +561,9 @@ class Dashboard(ThreadingHTTPServer):
         password = config.secret("dashboard_password")
         self.auth = b"Basic " + base64.b64encode(f"analyzer:{password}".encode())
         self.csrf = secrets.token_hex(32)
-        self.prompt_path = config.data / "coaching-prompt.md"
-        self.prompt_lock = threading.Lock()
-        self.default_prompt = (
-            files(__package__).joinpath("coaching_prompt.txt").read_text(encoding="utf-8")
-        )
         self.css = files(__package__).joinpath("dashboard.css").read_bytes()
+        self.script = files(__package__).joinpath("dashboard.js").read_bytes()
         super().__init__(address, Handler)
-
-    def prompt(self) -> str:
-        try:
-            with self.prompt_path.open(encoding="utf-8") as prompt:
-                return prompt.read(PROMPT_BYTES + 1)
-        except FileNotFoundError:
-            return self.default_prompt
-
-
-def revision(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -456,7 +595,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+            "default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
         )
         for key, value in (headers or {}).items():
             self.send_header(key, value)
@@ -478,33 +617,6 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def settings(
-        self,
-        value: str,
-        *,
-        saved: bool = False,
-        error: str = "",
-        status: HTTPStatus = HTTPStatus.OK,
-        current_revision: str | None = None,
-    ) -> None:
-        feedback = (
-            f'<p class="message" role="status">{text(error or "Prompt saved.")}</p>'
-            if error or saved
-            else ""
-        )
-        page = layout(
-            "Coaching prompt",
-            f'''<h1>Coaching prompt</h1>
-<p class="intro muted">Edit your coaching instructions here. Copy the saved prompt into your ChatGPT Work conversation to use it with Garmin Run Analyzer.</p>
-{feedback}<form class="panel prompt" method="post" action="/prompt">
-<input type="hidden" name="csrf" value="{self.server.csrf}">
-<input type="hidden" name="revision" value="{current_revision or revision(value)}">
-<label for="prompt">General coaching instructions</label><textarea id="prompt" name="prompt" required>{text(value)}</textarea>
-<div class="form-actions"><button type="submit">Save prompt</button><a class="button secondary" href="/prompt.txt">Download saved prompt</a><a href="/prompt-example.txt">Dutch coaching prompt</a></div></form>''',
-            on_prompt=True,
-        )
-        self.reply(page, status=status)
-
     def do_GET(self) -> None:
         if not self.permitted():
             return
@@ -515,6 +627,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if route.path == "/dashboard.css":
                 self.reply(self.server.css, content_type="text/css; charset=utf-8")
+            elif route.path == "/dashboard.js":
+                self.reply(self.server.script, content_type="text/javascript; charset=utf-8")
             elif route.path == "/":
                 query = parse_qs(route.query)
                 page = query.get("page", ["1"])[0]
@@ -535,6 +649,8 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if query.get("history") == ["queued"]:
                     feedback = "History import requested. Refresh to check progress."
+                if query.get("sync") == ["queued"]:
+                    feedback = "Garmin sync requested. Refresh to check progress."
                 self.reply(
                     overview(
                         self.server.config,
@@ -545,16 +661,6 @@ class Handler(BaseHTTPRequestHandler):
                         page_size=int(size),
                         data_quality=quality,
                     )
-                )
-            elif route.path == "/prompt":
-                self.settings(self.server.prompt(), saved=route.query == "saved=1")
-            elif route.path in {"/prompt.txt", "/prompt-example.txt"}:
-                example = route.path == "/prompt-example.txt"
-                filename = "coaching-prompt-nl.txt" if example else "coaching-prompt.txt"
-                self.reply(
-                    self.server.default_prompt if example else self.server.prompt(),
-                    content_type="text/plain; charset=utf-8",
-                    headers={"Content-Disposition": f'attachment; filename="{filename}"'},
                 )
             elif match := RUN_PATH.fullmatch(route.path):
                 self.show_run(int(match[1]), download=match[2] == ".json")
@@ -569,12 +675,13 @@ class Handler(BaseHTTPRequestHandler):
             self.not_found()
             return
         with open_store(data) as store:
-            run = store.run_export(activity_id)
-            listing_error = store.meta("listing_error") if not download else None
-        if run is None:
+            run = store.run_state(activity_id)
+            listing_error = store.meta("listing_error")
+            garmin_retry_at = store.garmin_retry_at()
+        if run is None or (download and not run["exported"]):
             self.not_found()
             return
-        payload = json.loads(run["payload"])
+        payload = json.loads(run["payload"]) if run["exported"] else None
         if download:
             self.reply(
                 json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
@@ -585,19 +692,33 @@ class Handler(BaseHTTPRequestHandler):
             )
         else:
             zone = ZoneInfo(self.server.config.timezone)
-            details = ""
-            if run["completed"] is None:
-                details = "Historical details queued. The summary remains available during import."
-                if retry := retry_time(run["details_retry_at"], zone):
-                    details += f" Next attempt after {retry}."
-                if listing_error:
-                    details += f" Last Garmin listing error {listing_error}."
-            self.reply(run_detail(payload, zone, details))
+            status = import_panel(
+                run,
+                zone,
+                self.server.csrf,
+                requested=run_retry_path(data, activity_id).is_file(),
+                garmin_retry_at=garmin_retry_at,
+                listing_error=listing_error,
+            )
+            if payload is not None:
+                self.reply(run_detail(payload, zone, status))
+            else:
+                title = RUN_NAMES.get(run["kind"], "Run")
+                started = datetime.fromtimestamp(run["started"], UTC).isoformat()
+                self.reply(
+                    layout(
+                        title,
+                        f"""<a class="back" href="/">All runs</a><div class="heading">
+<div><h1>{text(title)}</h1><p class="muted">{text(clock_time(started, zone))} · Activity {activity_id}</p></div>
+<a class="button secondary" href="/runs/{activity_id}">Refresh</a></div>{status}""",
+                    )
+                )
 
     def do_POST(self) -> None:
         if not self.permitted():
             return
-        if self.path not in {"/prompt", "/enrich", "/history"}:
+        retry = RETRY_PATH.fullmatch(self.path)
+        if self.path not in {"/sync", "/enrich", "/history"} and retry is None:
             self.not_found()
             return
         if self.headers.get("Origin") != f"http://{self.headers['Host']}":
@@ -613,7 +734,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= PROMPT_BYTES * 3 + 1024:
+            if not 0 < length <= FORM_BYTES:
                 self.reply(
                     "Form submission is too large or empty.",
                     status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
@@ -622,7 +743,7 @@ class Handler(BaseHTTPRequestHandler):
             form = parse_qs(
                 self.rfile.read(length).decode("ascii"),
                 strict_parsing=True,
-                max_num_fields=3,
+                max_num_fields=2,
                 errors="strict",
                 keep_blank_values=True,
             )
@@ -637,29 +758,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/history":
                 self.request_history(form.get("days", [""])[0])
                 return
-            new_prompt = form["prompt"][0].replace("\r\n", "\n")
-            if not new_prompt.endswith("\n"):
-                new_prompt += "\n"
-            if (
-                not new_prompt.strip()
-                or len(new_prompt.encode("utf-8")) > PROMPT_BYTES
-                or "\x00" in new_prompt
-            ):
-                self.reply("Enter a prompt of up to 24 KiB.", status=HTTPStatus.BAD_REQUEST)
-                return
-            with self.server.prompt_lock:
-                current = self.server.prompt()
-                current_revision = revision(current)
-                if form.get("revision", [""])[0] != current_revision:
-                    self.settings(
-                        new_prompt,
-                        error="The saved prompt changed in another tab. Your draft is still here. Download the saved prompt to compare before saving again.",
-                        status=HTTPStatus.CONFLICT,
-                        current_revision=current_revision,
-                    )
-                    return
-                atomic_write(self.server.prompt_path, new_prompt)
-            self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/prompt?saved=1"})
+            if retry:
+                self.request_retry(int(retry[1]))
+            else:
+                self.request_sync()
         except (KeyError, UnicodeError, ValueError):
             self.reply("Invalid form submission.", status=HTTPStatus.BAD_REQUEST)
         except (AppError, OSError, sqlite3.Error) as exc:
@@ -690,6 +792,34 @@ class Handler(BaseHTTPRequestHandler):
         if not request.is_file():
             atomic_write(request, "")
         self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/?history=queued"})
+
+    def request_sync(self) -> None:
+        data = self.server.config.data
+        if not (data / "analyzer.sqlite3").is_file():
+            self.not_found()
+            return
+        with open_store(data) as store:
+            if store.meta("initialized") is None:
+                self.reply("Wait for the initial import.", status=HTTPStatus.CONFLICT)
+                return
+        if not any((data / name).is_file() for name in (SYNC_REQUEST, SYNC_CLAIM)):
+            atomic_write(data / SYNC_REQUEST, "")
+        self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/?sync=queued"})
+
+    def request_retry(self, activity_id: int) -> None:
+        data = self.server.config.data
+        if activity_id >= 2**63 or not (data / "analyzer.sqlite3").is_file():
+            self.not_found()
+            return
+        with open_store(data) as store:
+            run = store.run_state(activity_id)
+        if run is None or not run["retryable"]:
+            self.not_found()
+            return
+        path = run_retry_path(data, activity_id)
+        if not path.is_file():
+            atomic_write(path, "")
+        self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": f"/runs/{activity_id}"})
 
     def not_found(self) -> None:
         self.reply(

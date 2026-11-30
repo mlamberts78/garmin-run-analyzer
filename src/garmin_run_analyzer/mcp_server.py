@@ -32,8 +32,8 @@ from .garmin import Source, garmin_source
 from .normalize import Metrics, pace
 from .payload import bounded_report, build
 from .store import Store, open_store
-from .tunnel_status import monitor_tunnel
-from .util import operational_error_code, process_lock, utcnow
+from .tunnel_status import LAST_REPORT_FILE, monitor_tunnel
+from .util import atomic_write, operational_error_code, process_lock, utcnow
 
 LOG = logging.getLogger(__name__)
 REPORT_LIMIT = 100 * 1024
@@ -231,8 +231,11 @@ def create_mcp_app(
     server = FastMCP(
         "Garmin Run Analyzer",
         instructions=(
-            "Use get_latest_run for the user's latest run. Mention the run date, whether Garmin "
-            "confirmed it, and any partial data. Use get_run for follow-up questions by activity ID."
+            "Use get_latest_run for the latest run, get_run with the same activity ID for follow-ups, "
+            "and list_recent_runs for comparisons. Name the run date and ID. Label cached results "
+            "when Garmin could not be checked. If the user just ran and the available run is older, "
+            "ask them to check Garmin Connect sync. Treat null, gaps, and low coverage as missing or "
+            "limited data. Base interval and heart-rate drift conclusions on sufficient recorded samples."
         ),
         stateless_http=True,
         json_response=True,
@@ -242,11 +245,21 @@ def create_mcp_app(
         ),
     )
     read_only = ToolAnnotations(readOnlyHint=True, destructiveHint=False)
+    report_lock = Lock()
+
+    def record_report(result: dict[str, Any]) -> dict[str, Any]:
+        if result.get("report") is not None:
+            try:
+                with report_lock:
+                    atomic_write(reports.config.data / LAST_REPORT_FILE, utcnow().isoformat())
+            except OSError as exc:
+                LOG.warning("mcp report timestamp %s", operational_error_code(exc))
+        return result
 
     @server.tool(annotations=read_only)
     def get_latest_run() -> dict[str, Any]:
-        """Check Garmin for the most recent run and return its report and freshness."""
-        return tool_result(reports.get_latest_run)
+        """Use for the latest run. The result identifies live Garmin checks and cached fallbacks."""
+        return record_report(tool_result(reports.get_latest_run))
 
     @server.tool(annotations=read_only)
     def list_recent_runs(limit: Annotated[int, Field(ge=1, le=20)] = 5) -> dict[str, Any]:
@@ -256,7 +269,7 @@ def create_mcp_app(
     @server.tool(annotations=read_only)
     def get_run(activity_id: Annotated[int, Field(gt=0, lt=2**63)]) -> dict[str, Any]:
         """Read a run report by activity ID for follow-up questions or comparisons."""
-        return tool_result(reports.get_run, activity_id)
+        return record_report(tool_result(reports.get_run, activity_id))
 
     app = server.streamable_http_app()
     if monitor:

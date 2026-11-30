@@ -17,7 +17,7 @@ docker compose up -d --build
 docker compose logs -f analyzer
 ```
 
-An empty Docker volume triggers a local bootstrap of the last `HISTORY_DAYS` days. The default is 42. Bootstrap stores summaries. It runs once after a successful listing. Normal polling then detects new runs and imports FIT detail. Docker retains the database, exports, and prompt in the named `data` volume when you stop or recreate the containers.
+An empty Docker volume triggers a local bootstrap of the last `HISTORY_DAYS` days. The default is 42. Bootstrap stores summaries. It runs once after a successful listing. Normal polling then detects new runs and imports FIT detail. Docker retains the database and exports in the named `data` volume when you stop or recreate the containers.
 
 ```sh
 docker compose ps
@@ -30,13 +30,15 @@ The status should show an initialized database and a healthy worker after the fi
 
 Open `http://<server-ip>:2000` from any machine on your local network, or use [127.0.0.1:2000](http://127.0.0.1:2000) on the Docker host. A server hostname also works if your network resolves it. Sign in as `analyzer` with `DASHBOARD_PASSWORD`. Docker publishes port 2000 on the host's interfaces. If the host has a firewall, allow TCP port 2000 from your LAN. Keep the HTTP dashboard on your trusted local network. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
-The overview shows worker status, stored runs and MCP tunnel readiness. The tunnel status is sampled every 15 seconds by the MCP service on the private Docker network. Refresh the page to see the latest check. A running tunnel can show as unreachable until its internal readiness listener is enabled in the local Compose file. [Tunnel setup](mcp.md)
+**Latest run** shows the newest discovered activity, including a report that is still importing. Choose **Sync now** after Garmin Connect has received the activity. The worker runs its normal discovery and import checks between scheduled polls. Sync requests remain queued during Garmin backoff. **Weekly training** shows the current calendar week and the preceding seven weeks in your configured time zone. Totals use the measurements available in stored reports.
+
+The **MCP tunnel** card shows the latest 15-second readiness check and the last time an MCP tool returned a run report. Refresh the page to see new results. A running tunnel can show as unreachable until its internal readiness listener is enabled in the local Compose file. [Tunnel setup](mcp.md)
 
 Choose **Garmin imports → Import history** to add summaries for the previous 42, 90, 180 or 365 days. This request can restore previously pruned summaries and protects the normal discovery watermark. Refresh to see the selected period, the number added or the latest error. If Garmin rejects the request, the worker retains it for retry.
 
-Use **Fetch run details** to retrieve available laps and recording samples for historical summaries. An idle worker checks for requests every two seconds and starts the first batch between scheduled listings. New activities take priority, followed by the most recent historical summaries. Remaining imports and retries continue during scheduled polls. Filter the run table by data quality or change the page size to browse more activities. Open a run for its measurements, available FIT data, import status and JSON download.
+Use **Fetch run details** to retrieve available laps and recording samples for historical summaries. An idle worker checks for requests every two seconds. To prioritize one incomplete run, open its **Import status** and choose **Retry run import**. The run page shows the latest known error and the earliest eligible retry time when available. Remaining imports and automatic retries continue during scheduled polls. Run detail pages plot available pace, heart rate, and power on the same time axis and mark lap starts. Use the pointer or arrow keys to inspect a sample. Filter the run table by data quality or change the page size to browse more activities.
 
-The prompt editor stores text in the Docker volume. Its default is in Dutch and can also be downloaded separately. Copy the saved prompt into ChatGPT Work to apply it there. To use a different host port, edit the first number in `2000:2000`.
+To use a different dashboard host port, edit the first number in `2000:2000`.
 
 ## Operation and recovery
 
@@ -58,8 +60,9 @@ mkdir -p backups
 (umask 077; docker compose run --rm --no-deps -T --entrypoint sh analyzer -ec '
   cd /data
   set -- analyzer.sqlite3
-  for item in analyzer.sqlite3-wal exports coaching-prompt.md \
-    .enrichment-request .enrichment-request.processing .history-request-*; do
+  for item in analyzer.sqlite3-wal exports coaching-prompt.md mcp-last-report-at \
+    .enrichment-request .enrichment-request.processing .history-request-* \
+    .sync-request .sync-request.processing .run-retry-*; do
     if [ -e "$item" ]; then set -- "$@" "$item"; fi
   done
   tar -cf - "$@"
