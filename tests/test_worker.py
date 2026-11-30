@@ -31,6 +31,7 @@ from garmin_run_analyzer.util import (
     run_retry_path,
     training_request_path,
     utcnow,
+    zone_request_path,
 )
 from garmin_run_analyzer.worker import Worker
 
@@ -185,6 +186,7 @@ def test_training_analysis_reuses_zones_and_matches_fit_laps_to_workout_steps(tm
 
     class TrainingSource(Source):
         zone_calls = 0
+        workout_calls = 0
 
         def heart_rate_zones(self):
             self.zone_calls += 1
@@ -201,6 +203,7 @@ def test_training_analysis_reuses_zones_and_matches_fit_laps_to_workout_steps(tm
             )
 
         def workouts(self, activity_id):
+            self.workout_calls += 1
             return workout_steps(
                 [
                     {
@@ -253,6 +256,16 @@ def test_training_analysis_reuses_zones_and_matches_fit_laps_to_workout_steps(tm
         marker.touch()
         worker.process_dashboard_requests()
         assert source.zone_calls == 1
+        assert source.workout_calls == 2
+        zones = zone_request_path(tmp_path, 7)
+        zones.touch()
+        worker.process_dashboard_requests()
+        assert not zones.exists() and source.zone_calls == 1 and source.workout_calls == 2
+        rechecked = store.training_analysis(7)
+        assert (
+            rechecked["workouts"] == report["workouts"]
+            and rechecked["matched_laps"] == report["matched_laps"]
+        )
 
 
 def test_failed_listing_watermark_gap_and_bootstrap_gate(tmp_path, monkeypatch, capsys):

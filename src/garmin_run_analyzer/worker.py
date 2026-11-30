@@ -27,8 +27,10 @@ from .util import (
     history_requests,
     next_health_request,
     next_training_request,
+    next_zone_request,
     run_retry_requests,
     utcnow,
+    zone_request_path,
 )
 
 LOG = logging.getLogger(__name__)
@@ -346,6 +348,9 @@ class Worker:
 
     def process_training_request(self) -> None:
         request = next_training_request(self.cfg.data)
+        zones_only = request is None
+        if zones_only:
+            request = next_zone_request(self.cfg.data)
         now = self.clock()
         if request is None or self.store.garmin_retry_at() > now.timestamp():
             return
@@ -379,13 +384,27 @@ class Worker:
                 return None
 
         snapshot = json.loads(self.store.meta("heart_rate_zones_snapshot") or "null")
-        if snapshot is None or not 0 <= now.timestamp() - snapshot["fetched"] < 86400:
+        max_age = 900 if snapshot and snapshot.get("error") else 86400
+        if snapshot is None or not 0 <= now.timestamp() - snapshot["fetched"] < max_age:
             snapshot = None
             if (profiles := fetch("zones", self.source.heart_rate_zones)) is not None:
                 snapshot = {"fetched": self.clock().timestamp(), "profiles": profiles}
+            elif not rate_limited and errors.get("zones") in {"garmin_http_401", "garmin_http_403"}:
+                snapshot = {
+                    "fetched": self.clock().timestamp(),
+                    "profiles": {},
+                    "error": errors["zones"],
+                }
+            if snapshot is not None:
                 with self.store.db:
                     self.store.set_meta("heart_rate_zones_snapshot", compact(snapshot))
-        plans = fetch("workout", lambda: self.source.workouts(activity_id)) or []
+        if snapshot and snapshot.get("error"):
+            errors["zones"] = snapshot["error"]
+        plans = (
+            []
+            if zones_only
+            else (fetch("workout", lambda: self.source.workouts(activity_id)) or [])
+        )
         sport = zone_sport(activity.kind, running)
         zones = None
         profiles = snapshot["profiles"] if snapshot else {}
@@ -404,7 +423,7 @@ class Worker:
                 "seconds": time_in_zones(fit, floors) if fit else None,
                 "timer_s": fit.summary["timer_s"] if fit else None,
             }
-        if "activity_training_load" not in json.loads(row["metrics"] or "{}"):
+        if not zones_only and "activity_training_load" not in json.loads(row["metrics"] or "{}"):
             details = fetch(
                 "activity",
                 lambda: self.source.details(
@@ -416,19 +435,32 @@ class Worker:
                     self.store.fill_training_load(activity_id, load, running=running)
                 self.store.export_pending()
         if not rate_limited:
-            with self.store.db:
-                self.store.save_training_analysis(
-                    activity_id,
-                    now.timestamp(),
-                    {
-                        "checked_at": now.isoformat(),
-                        "zones": zones,
-                        "workouts": plans,
-                        "matched_laps": workout_laps(fit, plans) if fit else [],
-                        "errors": errors,
-                    },
+            report = {
+                "checked_at": now.isoformat(),
+                "zones": zones,
+                "workouts": plans,
+                "matched_laps": workout_laps(fit, plans) if fit else [],
+                "errors": errors,
+            }
+            previous = self.store.training_analysis(activity_id)
+            if previous and zones_only:
+                previous_errors = {
+                    key: value
+                    for key, value in previous["errors"].items()
+                    if key not in {"zones", "recording"}
+                }
+                report.update(
+                    workouts=previous["workouts"],
+                    matched_laps=previous["matched_laps"],
+                    errors={**previous_errors, **errors},
                 )
+            if previous and (zones is None or not zones["seconds"] or not sum(zones["seconds"])):
+                report["zones"] = previous["zones"] or zones
+            with self.store.db:
+                self.store.save_training_analysis(activity_id, now.timestamp(), report)
             marker.unlink(missing_ok=True)
+            if not zones_only:
+                zone_request_path(self.cfg.data, activity_id).unlink(missing_ok=True)
 
     def once(self) -> bool:
         now = self.clock()

@@ -19,6 +19,7 @@ SYNC_REQUEST = ".sync-request"
 SYNC_CLAIM = ".sync-request.processing"
 RUN_RETRY_PREFIX = ".run-retry-"
 TRAINING_REQUEST_PREFIX = ".training-request-"
+ZONE_REQUEST_PREFIX = ".zone-request-"
 HISTORY_WINDOWS = (42, 90, 180, 365)
 HEALTH_WINDOWS = (7, 14, 28, 90)
 
@@ -40,7 +41,7 @@ def next_health_request(data: Path) -> tuple[Path, date, int] | None:
         match = re.fullmatch(
             r"\.health-request-([0-9]{4}-[0-9]{2}-[0-9]{2})-([0-9]{1,2})", path.name
         )
-        if match and int(match[2]) in HEALTH_WINDOWS and path.is_file():
+        if match and 1 <= int(match[2]) <= max(HEALTH_WINDOWS) and path.is_file():
             try:
                 return path, date.fromisoformat(match[1]), int(match[2])
             except ValueError:
@@ -60,6 +61,10 @@ def training_request_path(data: Path, activity_id: int) -> Path:
     return data / f"{TRAINING_REQUEST_PREFIX}{activity_id}"
 
 
+def zone_request_path(data: Path, activity_id: int) -> Path:
+    return data / f"{ZONE_REQUEST_PREFIX}{activity_id}"
+
+
 def activity_requests(data: Path, prefix: str) -> Iterator[tuple[int, Path]]:
     for path in sorted(data.glob(f"{prefix}*")):
         suffix = path.name.removeprefix(prefix)
@@ -69,6 +74,10 @@ def activity_requests(data: Path, prefix: str) -> Iterator[tuple[int, Path]]:
 
 def next_training_request(data: Path) -> tuple[int, Path] | None:
     return next(activity_requests(data, TRAINING_REQUEST_PREFIX), None)
+
+
+def next_zone_request(data: Path) -> tuple[int, Path] | None:
+    return next(activity_requests(data, ZONE_REQUEST_PREFIX), None)
 
 
 def operational_error_code(error: Exception) -> str:

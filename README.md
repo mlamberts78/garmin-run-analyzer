@@ -27,6 +27,8 @@ The same plugin can retrieve daily health, 90-day history, personal recovery bas
 
 Open **Health** on the dashboard and select a measurement to view its history. **Sync health** loads the selected date and history period into the shared MCP cache. Select a week to see its activities and training load by sport, or open a run to compare it with similar efforts. **Fetch training analysis** looks up heart rate zones and Garmin workout steps for an activity. [Dashboard guide](docs/runbook.md#health-dashboard)
 
+Open **Summary** for day, week and month totals, time in each heart rate zone, and available health measurements. Use **Fetch zone time** to fill missing activity results for a period. [Calendar summaries](docs/runbook.md#calendar-summaries)
+
 1. **Garmin Connect** receives the activity when your watch syncs. The analyzer checks Garmin every 15 minutes by default. It imports each new run and calculates the available measurements, trends, and training comparisons locally. Garmin can take longer to make the FIT file available. The analyzer retries delayed data and can publish a partial report if data is still missing.
 2. **Dashboard** shows the newest discovered run and lets you choose **Sync now** after your watch syncs. **Recent activities** shows runs, walks, rowing sessions and other Garmin activities. Open an activity for its import status and available measurements, laps, and recording charts. Runs also offer pace analysis and JSON download. Choose **Fetch activity details** to retrieve recordings for existing summaries. Virtual runs and treadmill runs are labeled by their Garmin activity type. Choose **Import activities** for more history.
 

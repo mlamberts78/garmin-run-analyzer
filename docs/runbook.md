@@ -32,6 +32,8 @@ The status should show an initialized database and a healthy worker after the fi
 
 Open `http://<server-ip>:2000` from any machine on your local network, or use [127.0.0.1:2000](http://127.0.0.1:2000) on the Docker host. A server hostname also works if your network resolves it. Sign in as `analyzer` with `DASHBOARD_PASSWORD`. Docker publishes port 2000 on the host's interfaces. If the host has a firewall, allow TCP port 2000 from your LAN. Keep the HTTP dashboard on your trusted local network. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
+An HTTPS reverse proxy or Cloudflare Tunnel can forward to the local HTTP dashboard on port 2000. Preserve the browser-facing hostname in the upstream `Host` header so the dashboard can verify form submissions. In Cloudflare, leave **HTTP Host Header** at its default or set it to the public hostname. [Cloudflare origin parameters](https://developers.cloudflare.com/tunnel/reference/origin-parameters/#httphostheader)
+
 **Latest run** shows the newest discovered activity, including a report that is still importing. Choose **Sync now** after Garmin Connect has received the activity. The worker runs its normal discovery and import checks between scheduled polls. Sync requests remain queued during Garmin backoff. **Weekly training** shows the current calendar week and the preceding seven weeks in your configured time zone. Totals use the measurements available in stored reports.
 
 The **MCP tunnel** card shows the latest 15-second readiness check and the last time an MCP tool returned a run report. Refresh the page to see new results. A running tunnel can show as unreachable until its internal readiness listener is enabled in the local Compose file. [Tunnel setup](mcp.md)
@@ -62,6 +64,14 @@ Select a week in **Weekly training** to open its totals by sport and activity li
 
 On an activity, select **Fetch training analysis** and refresh the page after the worker finishes. Time in each zone uses valid, timed heart rate samples and the current Garmin sport profile (or the configured default). The report shows its zone lookup time and sample coverage. Workout comparisons show plan steps and any FIT laps linked by the recorded workout step index. Automatic laps lacking a matching index are left out of the comparison. A FIT file or Garmin workout may be unavailable for an activity, including on earlier imports. Refresh a queued request to see progress or Garmin backoff.
 
+## Calendar summaries
+
+Open **Summary** and select **Week** or **Month**. Select a date to choose its calendar period. Weeks start on Monday in the configured time zone. Activities count toward the date they started. The summary includes all stored sports, run distance, timer time, elevation gain, training load and links to individual activities. Daily totals link to the corresponding **Day** view.
+
+**Heart rate zone time** sums measured duration per zone from saved activity analyses. The coverage count shows which share of activities contributed. Expand **By Garmin zone profile** to see groups with the same sport profile and bpm thresholds. **Fetch zone time** queues the activities with missing coverage. The worker reuses the saved Garmin zone settings, reads the FIT recordings and keeps any saved workout comparison. Refresh the page to follow the queue. Garmin backoff can delay the remaining imports.
+
+**Sync health** fills the exact selected week or month through the current date. **All health measurements** lists available values and measured-day counts. Steps, step distance, active calories and intensity minutes are totaled. Weight, VO₂max and Garmin HRV reference values show their latest measurement within the period. Other numeric measurements show available-day averages. Open **Health details** for individual readings.
+
 ## Operation and recovery
 
 - `docker compose logs -f analyzer` follows the worker log. Use `docker compose logs -f dashboard` for the web service.
@@ -91,7 +101,7 @@ mkdir -p backups
   set -- analyzer.sqlite3
   for item in analyzer.sqlite3-wal exports coaching-prompt.md mcp-last-report-at \
     .enrichment-request .enrichment-request.processing .history-request-* \
-    .sync-request .sync-request.processing .run-retry-* .health-request-* .training-request-*; do
+    .sync-request .sync-request.processing .run-retry-* .health-request-* .training-request-* .zone-request-*; do
     if [ -e "$item" ]; then set -- "$@" "$item"; fi
   done
   tar -cf - "$@"

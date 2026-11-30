@@ -33,6 +33,7 @@ from .util import (
     history_requests,
     next_health_request,
     next_training_request,
+    next_zone_request,
     operational_error_code,
     parse_time,
     process_lock,
@@ -234,6 +235,8 @@ def dashboard_requests(data: Path) -> set[tuple[Path, int]]:
         paths.append(health[0])
     if training := next_training_request(data):
         paths.append(training[1])
+    if zones := next_zone_request(data):
+        paths.append(zones[1])
     for path in paths:
         try:
             requests.add((path, path.stat().st_mtime_ns))

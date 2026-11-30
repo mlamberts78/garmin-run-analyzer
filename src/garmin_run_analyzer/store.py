@@ -234,11 +234,16 @@ class Store:
 
     def activities_between(self, start: float, end: float) -> list[sqlite3.Row]:
         return self.db.execute(
-            """SELECT id, kind, started, metrics, 1 AS is_run, exported=1 AND payload IS NOT NULL AS report_ready FROM activities
-               WHERE kind!='pruned' AND started>=? AND started<?
-               UNION ALL
-               SELECT id, kind, started, json_patch(metrics, COALESCE(json_extract(payload, '$.metrics'), '{}')), 0, 1
-               FROM other_activities WHERE started>=? AND started<? ORDER BY started DESC, id DESC""",
+            """SELECT sessions.*, json_extract(analysis.payload, '$.zones') AS zones
+               FROM (
+                 SELECT id, kind, started, metrics, 1 AS is_run,
+                        exported=1 AND payload IS NOT NULL AS report_ready FROM activities
+                 WHERE kind!='pruned' AND started>=? AND started<?
+                 UNION ALL
+                 SELECT id, kind, started, json_patch(metrics, COALESCE(json_extract(payload, '$.metrics'), '{}')), 0, 1
+                 FROM other_activities WHERE started>=? AND started<?
+               ) AS sessions LEFT JOIN training_analysis AS analysis ON analysis.activity_id=sessions.id
+               ORDER BY sessions.started DESC, sessions.id DESC""",
             (start, end, start, end),
         ).fetchall()
 

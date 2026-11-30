@@ -28,6 +28,7 @@ from garmin_run_analyzer.util import (
     run_retry_path,
     training_request_path,
     utcnow,
+    zone_request_path,
 )
 from garmin_run_analyzer.worker import Worker
 
@@ -307,7 +308,30 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
         assert request(server, "/health/sync", body=form, origin="http://outside.invalid")[0] == 403
         assert request(server, "/health/sync", body={**form, "csrf": "bad"})[0] == 403
         assert request(server, "/health/sync", body={**form, "days": "91"})[0] == 400
-        code, headers, _ = request(server, "/health/sync", body=form)
+        host = "garmin.example.test"
+        assert (
+            request(server, "/health/sync", body=form, host=host, origin="https://outside.invalid")[
+                0
+            ]
+            == 403
+        )
+        assert (
+            request(server, "/health/sync", body=form, host=host, origin=f"https://{host}:8443")[0]
+            == 403
+        )
+        assert (
+            request(
+                server,
+                "/health/sync",
+                body={**form, "csrf": "bad"},
+                host=host,
+                origin=f"https://{host}",
+            )[0]
+            == 403
+        )
+        code, headers, _ = request(
+            server, "/health/sync", body=form, host=f"{host}:443", origin=f"https://{host}"
+        )
         assert code == 303 and "Location: /health?date=2026-12-01&days=14" in headers
         marker = health_request_path(tmp_path, (now + timedelta(hours=1)).date(), 14)
         assert marker.is_file() and (marker, marker.stat().st_mtime_ns) in dashboard_requests(
@@ -411,6 +435,112 @@ def test_health_metric_week_and_similar_run_links_use_local_activity_types(tmp_p
             tmp_path
         )
         assert "Analysis queued" in request(server, "/runs/100")[2]
+
+
+def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.set_meta("initialized", str(now.timestamp()))
+            for activity_id, kind, when, metrics in (
+                (
+                    101,
+                    "walking",
+                    datetime(2026, 11, 28, 12, tzinfo=UTC),
+                    {"distance_m": 2000, "timer_s": 900},
+                ),
+                (
+                    102,
+                    "indoor_rowing",
+                    datetime(2026, 11, 30, 12, tzinfo=UTC),
+                    {"timer_s": 900, "activity_training_load": 37},
+                ),
+                (
+                    103,
+                    "cycling",
+                    datetime(2026, 11, 30, 23, 30, tzinfo=UTC),
+                    {"distance_m": 10000, "timer_s": 1500},
+                ),
+            ):
+                store.discover_activity(Activity(activity_id, kind, when, metrics), now.timestamp())
+            for activity_id, sport, floors, seconds in (
+                (101, "DEFAULT", [90, 110, 125, 150, 170], [0, 60, 120, 0, 0, 0]),
+                (102, "ROWING", [95, 115, 135, 155, 175], [0, 0, 60, 120, 0, 0]),
+            ):
+                store.save_training_analysis(
+                    activity_id,
+                    now.timestamp(),
+                    {
+                        "zones": {
+                            "sport": sport,
+                            "floors": floors,
+                            "seconds": seconds,
+                            "timer_s": 900,
+                        }
+                    },
+                )
+            for day, hrv, steps in (
+                ("2026-11-28", 40, 1000),
+                ("2026-11-30", 50, 0),
+                ("2026-12-01", 70, 2000),
+            ):
+                store.save_health(
+                    [
+                        (
+                            "Europe/Amsterdam",
+                            day,
+                            "daily_summary",
+                            now.timestamp(),
+                            json.dumps(
+                                {
+                                    "values": {"hrv_nightly_average": hrv, "steps": steps},
+                                    "timestamps": {},
+                                    "series": {},
+                                }
+                            ),
+                        )
+                    ]
+                )
+        month_url = "/summary?period=month&date=2026-11-30"
+        week_url = "/weeks/2026-11-30"
+        month = request(server, month_url)[2]
+        assert "November 2026" in month and "2 of 2 activities" in month
+        assert "Zone 2</td><td>3:00" in month and "90 / 110 / 125 / 150 / 170" in month
+        assert (
+            "/activities/101" in month
+            and "/activities/102" in month
+            and "/activities/103" not in month
+        )
+        assert "45 ms" in month and "1,000 steps" in month and "All health measurements" in month
+        week = request(server, week_url)[2]
+        assert (
+            "Week of 2026-11-30" in week
+            and "1 of 2 activities" in week
+            and "Zone 2</td><td>1:00" in week
+        )
+        assert "/activities/103" in week and "/activities/101" not in week
+        assert "60 ms" in week and "Daily training totals" in week
+        day = request(server, "/summary?period=day&date=2026-12-01")[2]
+        assert "/activities/103" in day and "/activities/102" not in day and "70 ms" in day
+        assert request(server, month_url, password=False)[0] == 401
+        assert request(server, "/summary?period=year")[0] == 400
+        form = {"csrf": server.csrf, "period": "week", "date": "2026-11-30"}
+        assert (
+            request(server, "/summary/zones", body=form, origin="http://outside.invalid")[0] == 403
+        )
+        assert request(server, "/summary/zones", body=form)[0] == 303
+        queued = zone_request_path(tmp_path, 103)
+        assert queued.is_file() and (queued, queued.stat().st_mtime_ns) in dashboard_requests(
+            tmp_path
+        )
+        assert not zone_request_path(tmp_path, 102).exists()
+        month_form = {**form, "period": "month"}
+        assert request(server, "/summary/health", body=month_form)[0] == 303
+        health = health_request_path(tmp_path, datetime(2026, 11, 30).date(), 30)
+        assert health.is_file() and (health, health.stat().st_mtime_ns) in dashboard_requests(
+            tmp_path
+        )
 
 
 def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):
