@@ -142,6 +142,25 @@ def test_real_transport_requires_smtp_mode():
         SMTPTransport(Config()).send("GARMIN-RUN 1", "{}", "<id@example.invalid>")
 
 
+def test_compose_credentials_and_file_fallback(synthetic_key, monkeypatch, capsys):
+    path = synthetic_key.parent
+    monkeypatch.setenv("GRA_DATA_DIR", str(path))
+    monkeypatch.setenv("GRA_SECRETS_DIR", str(path))
+    config = Config.load()
+    assert config.secret("garmin_api_key") == "synthetic-key"
+    monkeypatch.setenv("GARMIN_API_KEY", "inline-garmin-key")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "inline-dashboard-password")
+    monkeypatch.setenv("SMTP_APP_PASSWORD", "inline-smtp-password")
+    assert config.secret("garmin_api_key") == "inline-garmin-key"
+    assert config.secret("dashboard_password") == "inline-dashboard-password"
+    assert config.secret("smtp_app_password") == "inline-smtp-password"
+    assert cli.main(["doctor"]) == 0
+    assert "inline-" not in capsys.readouterr().out
+    monkeypatch.setenv("GARMIN_API_KEY", "invalid\ncredential")
+    assert cli.main(["doctor"]) == 1
+    assert capsys.readouterr().err.strip() == "invalid_garmin_api_key"
+
+
 def test_health_distinguishes_worker_failure_upstream_and_stale(tmp_path):
     cfg = Config(data=tmp_path)
     value = {

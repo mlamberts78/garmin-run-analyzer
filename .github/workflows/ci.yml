@@ -20,11 +20,26 @@ jobs:
       - run: uv run --no-sync pytest
       - name: Validate Compose and build the image
         run: |
-          docker compose --env-file config/analyzer.env.example config --quiet
-          docker compose --env-file config/analyzer.env.example --profile dashboard config --quiet
-          docker compose --env-file config/analyzer.env.example build
+          cp docker-compose.yml.example docker-compose.yml
+          docker compose config --quiet
+          docker compose build
       - name: Smoke-test the image offline
         run: |
-          docker run --rm --network none --read-only --cap-drop ALL \
-            --security-opt no-new-privileges --tmpfs /data:uid=10001,gid=10001,mode=0700 \
-            garmin-run-analyzer:1.0.0 status | python -c 'import json,sys; assert json.load(sys.stdin)["initialized"] is False'
+          docker compose run --rm --no-deps -T -e GARMIN_API_KEY=synthetic-ci-key analyzer doctor \
+            | python -c 'import json,sys; result=json.load(sys.stdin); assert result["database"] == "uninitialized" and result["garmin"] == "offline"'
+          dashboard=$(docker compose run --no-deps -d -e DASHBOARD_PASSWORD=synthetic-ci-password dashboard)
+          trap 'docker rm -f "$dashboard" >/dev/null' EXIT
+          docker exec -i "$dashboard" python - <<'PY'
+          import base64, time, urllib.request
+          credentials = base64.b64encode(b"analyzer:synthetic-ci-password").decode()
+          request = urllib.request.Request("http://127.0.0.1:2000/", headers={"Authorization": "Basic " + credentials, "Host": "dashboard.lan:2000"})
+          for attempt in range(20):
+              try:
+                  with urllib.request.urlopen(request, timeout=2) as response:
+                      assert b"Run overview" in response.read()
+                  break
+              except urllib.error.URLError:
+                  if attempt == 19:
+                      raise
+                  time.sleep(0.25)
+          PY

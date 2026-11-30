@@ -1,5 +1,7 @@
 # v1.0 verification
 
+This records the original v1.0 checks. The former `compose.yaml` and `config/analyzer.env.example` are referenced here as historical command inputs. Use `docker-compose.yml.example` for a new installation.
+
 Development verification ran on Windows with CPython 3.12.1, uv 0.13.10, and Docker Compose v2.40.3. All authenticated API responses, FIT activities, and mail submissions were synthetic. The CI workflow repeats the checks on Linux and builds the image.
 
 | Command from the repository root | Observed result |

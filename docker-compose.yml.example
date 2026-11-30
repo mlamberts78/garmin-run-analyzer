@@ -1,0 +1,64 @@
+name: garmin-run-analyzer
+
+x-settings: &settings
+  TZ: Europe/Amsterdam
+  POLL_SECONDS: "900"
+
+x-service: &service
+  image: garmin-run-analyzer:local
+  pull_policy: never
+  init: true
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  volumes:
+    - data:/data
+  logging:
+    driver: json-file
+    options:
+      max-size: "5m"
+      max-file: "3"
+
+services:
+  analyzer:
+    <<: *service
+    build: .
+    command: [watch, --bootstrap-if-needed]
+    environment:
+      <<: *settings
+      GARMIN_API_KEY: ""
+      HISTORY_DAYS: "42"
+      DELIVERY_MODE: local
+      # Optional Gmail delivery. Leave local mode selected until you want to send runs.
+      SMTP_USER: ""
+      SMTP_FROM: ""
+      SMTP_TO: ""
+      SMTP_APP_PASSWORD: ""
+    pids_limit: 64
+    mem_limit: 768m
+    stop_grace_period: 90s
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    healthcheck:
+      test: [CMD, garmin-run-analyzer, health]
+      interval: 60s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+
+  dashboard:
+    <<: *service
+    depends_on: [analyzer]
+    command: [dashboard, --container]
+    environment:
+      <<: *settings
+      DASHBOARD_PASSWORD: ""
+    ports:
+      - "2000:2000"
+    pids_limit: 32
+    mem_limit: 192m
+
+volumes:
+  data:

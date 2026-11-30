@@ -29,7 +29,7 @@ class Request:
         self.output.extend(data)
 
 
-def request(server, path, *, password=True, host="127.0.0.1:8765", body=None, origin=None):
+def request(server, path, *, password=True, host="127.0.0.1:2000", body=None, origin=None):
     method = "POST" if body is not None else "GET"
     lines = [f"{method} {path} HTTP/1.0", f"Host: {host}"]
     if password:
@@ -64,7 +64,9 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
     run = Run(sample["activity_id"], sample["activity_type"], START, {})
     with configure(tmp_path, monkeypatch) as server:
         assert request(server, "/", password=False)[0] == 401
-        assert request(server, "/", host="outside.invalid")[0] == 400
+        assert request(server, "/", host="invalid/host")[0] == 400
+        assert request(server, "/", host="marc-rocky:2000", password=False)[0] == 401
+        assert request(server, "/", host="192.168.1.20:2000")[0] == 200
         assert "Bootstrap required" in request(server, "/")[2]
         with open_store(tmp_path, write=True) as store:
             with store.db:
@@ -94,7 +96,7 @@ def test_prompt_auth_origin_save_stale_edit_and_escaping(tmp_path, monkeypatch):
         assert request(server, "/prompt", body={**form, "csrf": "incorrect"})[0] == 403
         assert request(server, "/prompt", password=False, body=form)[0] == 401
         assert not server.prompt_path.exists()
-        code, headers, _ = request(server, "/prompt", body=form)
+        code, headers, _ = request(server, "/prompt", host="marc-rocky:2000", body=form)
         assert code == 303 and "Location: /prompt?saved=1" in headers
         status, _, conflict = request(server, "/prompt", body={**form, "prompt": "Keep this draft"})
         assert status == 409 and "Keep this draft" in conflict

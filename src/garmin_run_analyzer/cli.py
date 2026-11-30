@@ -58,9 +58,10 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     commands.add_parser("enqueue").add_argument("--latest", action="store_true", required=True)
     commands.add_parser("retry-failed").add_argument("activity_id", type=int)
     dashboard = commands.add_parser("dashboard")
-    dashboard.add_argument("--port", type=int, default=8765)
+    dashboard.add_argument("--port", type=int, default=2000)
     dashboard.add_argument("--container", action="store_true", help=argparse.SUPPRESS)
-    for name in ("once", "watch", "status", "test-mail", "health"):
+    commands.add_parser("watch").add_argument("--bootstrap-if-needed", action="store_true")
+    for name in ("once", "status", "test-mail", "health"):
         commands.add_parser(name)
     return parser.parse_args(argv)
 
@@ -191,8 +192,8 @@ def preview(cfg: Config, stop: Stop) -> None:
         print(compact(build(run, information, fit, cfg, warnings=[], history=history)))
 
 
-def watch(cfg: Config, stop: Stop) -> None:
-    if not read_status(cfg)["initialized"]:
+def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None:
+    if not bootstrap_if_needed and not read_status(cfg)["initialized"]:
         raise AppError("bootstrap_required")
     path = cfg.data / "heartbeat.json"
     transport = SMTPTransport(cfg) if cfg.mode == "smtp" else LocalTransport()
@@ -207,7 +208,16 @@ def watch(cfg: Config, stop: Stop) -> None:
                         process_lock(cfg.data / ".worker.lock"),
                         open_store(cfg.data, write=True) as store,
                     ):
-                        Worker(cfg, store, source, transport, stop.wait).once()
+                        worker = Worker(cfg, store, source, transport, stop.wait)
+                        if bootstrap_if_needed and store.meta("initialized") is None:
+                            try:
+                                added = worker.bootstrap(cfg.history)
+                            except AppError as exc:
+                                store.error(utcnow().timestamp(), "bootstrap", exc.code)
+                                raise
+                            print(compact({"bootstrap_added": added}), flush=True)
+                        else:
+                            worker.once()
                 except AppError as exc:
                     LOG.warning("cycle %s", exc.code)
                     sleep_phase = "cycle_error"
@@ -306,7 +316,7 @@ def main(argv: list[str] | None = None) -> int:
             print('{"test_mail_accepted":true}')
         elif command == "watch":
             check_directory(cfg.data)
-            watch(cfg, stop)
+            watch(cfg, stop, bootstrap_if_needed=getattr(args, "bootstrap_if_needed", False))
         else:
             return write_command(cfg, args, stop, command)
     except Stopped:

@@ -4,26 +4,24 @@ Garmin Run Analyzer is a private, single-user Linux worker for running activitie
 
 ## First run
 
-Place the checkout at `/appl/garmin-run-analyzer/repo` and create the adjacent private `runtime` directory using the [runbook](docs/runbook.md). From the checkout, run these commands after configuring the file-based Garmin key.
+Clone the repository and work from that directory. Create your local Compose file from the example once.
 
 ```sh
-docker compose --env-file ../runtime/analyzer.env config --quiet
-docker compose --env-file ../runtime/analyzer.env build
-docker compose --env-file ../runtime/analyzer.env run --rm analyzer doctor
-docker compose --env-file ../runtime/analyzer.env run --rm analyzer doctor --online
-docker compose --env-file ../runtime/analyzer.env run --rm -T analyzer preview --latest
-docker compose --env-file ../runtime/analyzer.env run --rm analyzer bootstrap --days 42
-docker compose --env-file ../runtime/analyzer.env up -d
-docker compose --env-file ../runtime/analyzer.env exec analyzer garmin-run-analyzer status
+install -m 600 docker-compose.yml.example docker-compose.yml
 ```
 
-Bootstrap saves historical summaries without queuing mail. Once initialized, the worker imports all newly discovered qualifying runs in the reconciliation window. Use `runtime/data/exports/<activity_id>.json` to review a run or manually provide it to ChatGPT.
+Fill in `GARMIN_API_KEY` and `DASHBOARD_PASSWORD` in `docker-compose.yml`, then start both services.
 
-The optional dashboard shows worker status, recent runs, measurements, and downloadable JSON. It also saves an editable coaching prompt. The dashboard listens on the server's loopback address and supports access through an SSH tunnel. [Set up the dashboard](docs/runbook.md#private-dashboard)
+```sh
+docker compose up -d --build
+docker compose logs -f analyzer
+```
+
+On the first start, the analyzer loads 42 days of summaries without queuing mail. Docker keeps the database, exports, and coaching prompt in the `data` volume. Git ignores your local Compose file. Open `http://<server-ip>:2000` from your network and sign in as `analyzer`. On the Docker host, use [127.0.0.1:2000](http://127.0.0.1:2000). [Private dashboard](docs/runbook.md#private-dashboard)
 
 ## Commands
 
-For commands against an active service, use `docker compose --env-file ../runtime/analyzer.env exec analyzer garmin-run-analyzer <command>`. With the service stopped, use `docker compose --env-file ../runtime/analyzer.env run --rm analyzer <command>`.
+For commands against an active service, use `docker compose exec analyzer garmin-run-analyzer <command>`. With the service stopped, use `docker compose run --rm analyzer <command>`.
 
 | Command | Behavior |
 | --- | --- |
@@ -32,13 +30,13 @@ For commands against an active service, use `docker compose --env-file ../runtim
 | `preview --latest` | Fetches the latest qualifying run inside the lookback and prints one sanitized JSON document. |
 | `bootstrap --days 42` | Initializes or extends local summary history. Existing watermarks and deliveries are preserved. |
 | `once` | Runs listing, import, export, and any eligible SMTP delivery. |
-| `watch` | Repeats the cycle on the configured interval. This is the container default. |
+| `watch` | Repeats the cycle on the configured interval. The Compose file uses `watch --bootstrap-if-needed` to initialize an empty database. |
 | `status` | Shows the poll watermark, worker condition, counts, recent operational errors, and outbox age. |
 | `enqueue --latest` | Queues the newest stored payload once when SMTP is enabled. |
 | `test-mail` | Sends only a synthetic `GARMIN-RUN-TEST` message on explicit invocation with SMTP credentials. |
 | `retry-failed <activity_id>` | Explicitly resets a terminally failed delivery after fixing the condition. |
 | `health` | Checks worker liveness, listing freshness, and upstream degradation locally. |
-| `dashboard --port 8765` | Serves the dashboard on local loopback using a file-based dashboard password. |
+| `dashboard` | Serves the dashboard at port 2000 using the configured dashboard password. |
 
 Exit codes are 0 for success, 1 for operational failure, 2 for invalid CLI usage, 3 when a requested run or failed delivery is absent, and 130 on interrupted one-shot commands. Operational errors go to stderr. `once` can return 1 after committing independent successful work.
 

@@ -2,8 +2,9 @@
 
 ## Unreleased
 
+- Simplified installation to one ignored Compose file in the checkout, with automatic local-only bootstrap and a Docker-managed data volume.
 - Added an optional local dashboard for worker status, stored runs, JSON downloads, and coaching prompt editing.
-- Included available local history in activity previews and documented the Compose environment file for log commands.
+- Included available local history in activity previews.
 
 ## 1.0.0
 

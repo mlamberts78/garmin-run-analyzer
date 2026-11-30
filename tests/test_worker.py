@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -13,11 +14,12 @@ from time import monotonic, sleep
 import pytest
 from conftest import START, synthetic_fit
 
+from garmin_run_analyzer import cli
 from garmin_run_analyzer.cli import main
 from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Run
 from garmin_run_analyzer.store import open_store
-from garmin_run_analyzer.util import process_lock
+from garmin_run_analyzer.util import process_lock, utcnow
 from garmin_run_analyzer.worker import Worker
 
 
@@ -126,6 +128,44 @@ def test_failed_listing_watermark_gap_and_bootstrap_gate(tmp_path, monkeypatch, 
         src.error = None
         assert worker.once()
         assert store.meta("watermark") != old
+
+
+def test_compose_watch_bootstraps_only_empty_state_without_queueing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GRA_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DELIVERY_MODE", "smtp")
+    source, mail = Source(), Mail()
+    source.runs = [Run(41, "running", utcnow() - timedelta(hours=2), {"distance_m": 5000})]
+
+    @contextmanager
+    def client(*_):
+        yield source
+
+    def stop_after_cycle(self, seconds):
+        if seconds:
+            raise cli.Stopped()
+
+    monkeypatch.setattr(cli, "garmin_client", client)
+    monkeypatch.setattr(cli, "SMTPTransport", lambda _: mail)
+    monkeypatch.setattr(cli.Stop, "wait", stop_after_cycle)
+    assert main(["watch"]) == 1
+    assert capsys.readouterr().err.strip() == "bootstrap_required"
+    source.error = AppError("garmin_http_403", status=403)
+    assert main(["watch", "--bootstrap-if-needed"]) == 0
+    with open_store(tmp_path) as store:
+        state = store.status(utcnow().timestamp())
+        assert not state["initialized"]
+        assert state["recent_errors"][0]["code"] == "garmin_http_403"
+
+    source.error = None
+    assert main(["watch", "--bootstrap-if-needed"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"bootstrap_added": 1}
+    assert main(["watch", "--bootstrap-if-needed"]) == 0
+    assert capsys.readouterr().out == ""
+    with open_store(tmp_path) as store:
+        state = store.status(utcnow().timestamp())
+        assert state["initialized"] and state["counts"]["stored"] == 1
+        assert state["delivery"]["pending"] == 0
+    assert mail.calls == [] and source.downloads == []
 
 
 @pytest.mark.parametrize("failure", ["missing", "corrupt"])

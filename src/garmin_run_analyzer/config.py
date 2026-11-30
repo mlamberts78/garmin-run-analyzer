@@ -113,15 +113,19 @@ class Config:
         return self.secret("smtp_app_password")
 
     def secret(self, name: str) -> str:
-        path = self.secrets / name
-        try:
-            info = path.stat()
-            if not stat.S_ISREG(info.st_mode) or (os.name == "posix" and info.st_mode & 0o077):
-                raise AppError(f"unsafe_{name}_file")
-            with path.open(encoding="utf-8") as stream:
-                value = stream.read(4097).strip()
-        except (OSError, UnicodeError):
-            raise AppError(f"unreadable_{name}_file") from None
+        value = os.environ.get(name.upper(), "").strip()
+        if not value:
+            path = self.secrets / name
+            try:
+                info = path.stat()
+                if not stat.S_ISREG(info.st_mode) or (os.name == "posix" and info.st_mode & 0o077):
+                    raise AppError(f"unsafe_{name}_file")
+                with path.open(encoding="utf-8") as stream:
+                    value = stream.read(4097).strip()
+            except FileNotFoundError:
+                raise AppError(f"missing_{name}") from None
+            except (OSError, UnicodeError):
+                raise AppError(f"unreadable_{name}_file") from None
         if not value or len(value) > 4096 or any(not c.isprintable() for c in value):
-            raise AppError(f"invalid_{name}_file")
+            raise AppError(f"invalid_{name}")
         return value

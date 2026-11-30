@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -84,6 +85,11 @@ def parse(data: bytes, config: Config, wait: Callable[[float], None]) -> FitRun:
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        env={
+            key: value
+            for key, value in os.environ.items()
+            if key not in {"GARMIN_API_KEY", "SMTP_APP_PASSWORD", "DASHBOARD_PASSWORD"}
+        },
     ) as child:
         try:
             pending: bytes | None = data

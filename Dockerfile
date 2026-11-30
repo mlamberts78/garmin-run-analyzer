@@ -10,6 +10,8 @@ RUN uv sync --locked --no-dev --no-editable
 FROM python:3.12-slim-bookworm
 ENV PATH=/opt/analyzer/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 COPY --from=build /opt/analyzer /opt/analyzer
+RUN install -d -o 10001 -g 10001 -m 0700 /data \
+    && install -o 10001 -g 10001 -m 0600 /dev/null /data/.volume
 WORKDIR /opt/analyzer
 USER 10001:10001
 ENTRYPOINT ["garmin-run-analyzer"]

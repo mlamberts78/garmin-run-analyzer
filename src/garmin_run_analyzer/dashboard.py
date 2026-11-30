@@ -26,7 +26,7 @@ from .util import atomic_write
 PAGE_SIZE = 15
 PROMPT_BYTES = 24 * 1024
 RUN_PATH = re.compile(r"/runs/([1-9][0-9]{0,18})(\.json)?")
-HOST = re.compile(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", re.IGNORECASE)
+HOST = re.compile(r"(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::[0-9]{1,5})?", re.IGNORECASE)
 RUN_NAMES = {
     "running": "Run",
     "road_running": "Road run",
@@ -351,7 +351,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def permitted(self) -> bool:
         if not HOST.fullmatch(self.headers.get("Host", "")):
-            self.reply("Use the local dashboard address.", status=HTTPStatus.BAD_REQUEST)
+            self.reply("Invalid dashboard host.", status=HTTPStatus.BAD_REQUEST)
             return False
         if not hmac.compare_digest(
             self.headers.get("Authorization", "").encode("utf-8"), self.server.auth

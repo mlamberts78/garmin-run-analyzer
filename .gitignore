@@ -9,6 +9,11 @@ __pycache__/
 /dist/
 /.env
 *.env
+/docker-compose.yml
+/docker-compose.yaml
+/compose.yml
+/compose.yaml
+/backups/
 /runtime/
 /data/
 /secrets/
