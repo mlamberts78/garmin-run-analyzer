@@ -31,6 +31,12 @@ Both MCP containers use a separate Docker network and publish no ports. The tunn
 2. Confirm that tool discovery lists `get_latest_run`, `list_recent_runs`, `get_run`, and `list_recent_activities`. In a Work conversation, select the Garmin plugin and ask, “Analyseer mijn laatste run. Was mijn tempo stabiel en wat raad je aan voor mijn volgende training?” Compare the reported activity ID and date with Garmin Connect. Ask a follow-up about that same run and check the ID again.
 3. Check the **PORTS** column of `docker compose ps`. `mcp` and `mcp-tunnel` must show no host port mappings. A container port by itself is not a host mapping. If the tunnel is absent from ChatGPT, check the workspace association and tunnel permissions. If it is visible but discovery fails, check the service logs and that both services use the same internal token. [OpenAI tunnel troubleshooting](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels#troubleshooting)
 
+## Refresh an existing Garmin connection
+
+After updating the containers, open **Plugins** in ChatGPT on the web, open the details of your existing Garmin Run Analyzer connection, and select **Refresh**. Confirm `list_recent_activities` appears and is enabled. For an app published by your workspace, ask the workspace admin or owner to apply the update. [OpenAI instructions for refreshing plugin metadata](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata) · [Workspace app updates](https://help.openai.com/en/articles/12584461-developer-mode-and-full-mcp-connectors-in-chatgpt-beta)
+
+Start a new Work conversation, select the Garmin plugin with `@`, and ask it to use `list_recent_activities` to list your recent training across sports. If the tool is available but returns only runs, use **Sync now** on the dashboard for recent activities or **Garmin imports → Import history → Import activities** for older history. Check that the activities appear under **Recent activities** on the dashboard and ask again.
+
 ## Tools
 
 | Tool | Result |
