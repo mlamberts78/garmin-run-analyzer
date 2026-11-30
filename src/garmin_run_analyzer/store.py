@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import AppError
-from .garmin import Run
+from .garmin import Activity, Run
 from .normalize import Metrics
+from .payload import refresh_activity_type
 from .util import atomic_write, compact
 
 MIGRATIONS = (
@@ -57,6 +58,16 @@ MIGRATIONS = (
     """
     ALTER TABLE activities ADD COLUMN import_stage TEXT;
     ALTER TABLE activities ADD COLUMN import_error TEXT;
+    """,
+    """
+    CREATE TABLE other_activities (
+        id INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL,
+        started REAL NOT NULL,
+        discovered REAL NOT NULL,
+        metrics TEXT NOT NULL
+    );
+    CREATE INDEX other_activities_started ON other_activities(started);
     """,
 )
 
@@ -138,7 +149,51 @@ class Store:
                WHERE ? AND activities.kind='pruned'""",
             (run.id, run.kind, run.start.timestamp(), now, compact(run.metrics), restore_pruned),
         )
-        return cursor.rowcount == 1
+        if cursor.rowcount == 1:
+            self.db.execute("DELETE FROM other_activities WHERE id=?", (run.id,))
+            return True
+        if run.kind != "running":
+            row = self.db.execute(
+                "SELECT payload FROM activities WHERE id=? AND kind NOT IN (?, 'pruned')",
+                (run.id, run.kind),
+            ).fetchone()
+            if row is not None:
+                raw = row["payload"]
+                if raw is not None:
+                    payload = json.loads(raw)
+                    refresh_activity_type(payload, run, self.history(run.start.timestamp()))
+                    raw = compact(payload)
+                self.db.execute(
+                    "UPDATE activities SET kind=?, payload=?, exported=0 WHERE id=?",
+                    (run.kind, raw, run.id),
+                )
+        return False
+
+    def discover_activity(self, activity: Activity, now: float) -> bool:
+        if self.db.execute(
+            "SELECT 1 FROM activities WHERE id=? AND kind!='pruned'", (activity.id,)
+        ).fetchone():
+            return False
+        fields = (activity.kind, activity.start.timestamp(), compact(activity.metrics))
+        cursor = self.db.execute(
+            """INSERT INTO other_activities(kind, started, metrics, id, discovered) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO NOTHING""",
+            (*fields, activity.id, now),
+        )
+        if cursor.rowcount == 1:
+            return True
+        self.db.execute(
+            """UPDATE other_activities SET kind=?, started=?, metrics=? WHERE id=?
+               AND (kind, started, metrics) != (?, ?, ?)""",
+            (*fields, activity.id, *fields),
+        )
+        return False
+
+    def activity_summary(self, activity_id: int) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = self.db.execute(
+            "SELECT * FROM other_activities WHERE id=?", (activity_id,)
+        ).fetchone()
+        return row
 
     def history(self, start: float) -> list[tuple[datetime, str, Metrics]]:
         return [
@@ -181,13 +236,11 @@ class Store:
             (now, compact(payload), compact(metrics), *failure, activity_id),
         )
 
-    def export_pending(self, *, bootstrap_only: bool = False) -> int:
+    def export_pending(self) -> int:
         self.exports.mkdir(mode=0o700, exist_ok=True)
         count = 0
         rows = self.db.execute(
-            f"""SELECT id, payload FROM activities WHERE payload IS NOT NULL AND exported=0
-               AND (?=0 OR {SUMMARY_ONLY})""",
-            (bootstrap_only,),
+            "SELECT id, payload FROM activities WHERE payload IS NOT NULL AND exported=0"
         )
         for row in rows.fetchall():
             atomic_write(self.exports / f"{row['id']}.json", row["payload"] + "\n")
@@ -196,16 +249,28 @@ class Store:
             count += 1
         return count
 
-    def recent_runs(self, page_size: int, offset: int, quality: str = "all") -> list[sqlite3.Row]:
+    def recent_activities(
+        self,
+        page_size: int,
+        offset: int,
+        quality: str = "all",
+        *,
+        include_other: bool = False,
+        kind: str | None = None,
+    ) -> list[sqlite3.Row]:
+        entries = f"""SELECT id, kind, started, metrics, json_extract(payload, '$.partial') AS partial,
+                      {SUMMARY_ONLY} AS summary_only, completed IS NULL AS enriching, 1 AS is_run
+                      FROM activities WHERE payload IS NOT NULL AND exported=1"""
+        if include_other:
+            entries += """ UNION ALL SELECT id, kind, started, metrics, 1, 1, 0, 0
+                           FROM other_activities"""
         return self.db.execute(
-            f"""SELECT id, kind, started, metrics, json_extract(payload, '$.partial') AS partial,
-                      {SUMMARY_ONLY} AS summary_only, completed IS NULL AS enriching
-               FROM activities WHERE payload IS NOT NULL AND exported=1
-               AND (?='all' OR CASE WHEN completed IS NULL THEN 'queued'
-                    WHEN {SUMMARY_ONLY} THEN 'summary' WHEN json_extract(payload, '$.partial')
+            f"""SELECT * FROM ({entries}) WHERE (? IS NULL OR kind=?)
+               AND (?='all' OR CASE WHEN enriching THEN 'queued'
+                    WHEN summary_only THEN 'summary' WHEN partial
                     THEN 'partial' ELSE 'full' END = ?)
                ORDER BY started DESC,id DESC LIMIT ? OFFSET ?""",
-            (quality, quality, page_size, offset),
+            (kind, kind, quality, quality, page_size, offset),
         ).fetchall()
 
     def enrichable_count(self) -> int:
@@ -272,6 +337,8 @@ class Store:
         return str(row[0]) if row else None
 
     def prune(self, before: float) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM other_activities WHERE discovered<?", (before,))
         for row in self.db.execute(
             """SELECT id FROM activities WHERE completed<? AND payload IS NOT NULL AND exported=1""",
             (before,),

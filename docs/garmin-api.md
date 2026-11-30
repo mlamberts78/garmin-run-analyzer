@@ -5,7 +5,7 @@ The Personal API SDK is `garmin-connect-personal-api-python` 1.1.0 (import `garm
 | Verified method and path | Application use |
 | --- | --- |
 | `POST /personalapitoken-service/personal-api/personal-api-key/token` | SDK `PersonalApiAuthenticator.obtain_token`. The key goes in the `ApiKey` authorization header. The response is a bearer JWT with `exp`. The SDK caches by key fingerprint and refreshes inside one hour. |
-| `GET /activity-service/activity/activityTypes/simple` | SDK `get_activity_types`. Array of `key` and nullable `parent`. Follow parents to the `running` root. Refresh once if an unknown type appears. |
+| `GET /activity-service/activity/activityTypes/simple` | SDK `get_activity_types`. Array of `key` and nullable `parent`. Follow parents to identify running types and retain the activity key for other sports. Refresh once if an unknown type appears. |
 | `GET /activitylist-service/activities/search/activities` | SDK `search_activities`. The response is an array of `SummarizedActivityDTO`. Query `start` is a zero-based offset. `limit=99` uses the documented default as the requested page size. Inclusive `startDate` and `endDate` are interpreted in the activity's local calendar. |
 | `GET /activity-service/activity/{activityId}` | SDK `get_activity`. Check the ID and normalize the documented nested `summaryDTO`. |
 | `GET /download-service/files/activity/{activityId}` | SDK `download_activity`. Swagger identifies a ZIP response. The decoder also accepts standalone FIT bytes identified by the FIT header. |

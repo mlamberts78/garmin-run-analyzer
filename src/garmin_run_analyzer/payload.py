@@ -132,6 +132,20 @@ def build(
     return payload
 
 
+def refresh_activity_type(
+    payload: dict[str, Any], run: Run, history: list[tuple[datetime, str, Metrics]]
+) -> None:
+    if run.kind == "running" or payload["activity_type"] == run.kind:
+        return
+    metrics = {
+        key: measurement["value"]
+        for key, measurement in payload["metrics"].items()
+        if measurement["value"] is not None
+    }
+    payload["activity_type"] = run.kind
+    payload["history"] = {"source": "local", **history_for(run.start, run.kind, metrics, history)}
+
+
 def bounded_report(payload: dict[str, Any], limit: int) -> dict[str, Any]:
     validate(payload)
     if len(compact(payload).encode("utf-8")) <= limit:

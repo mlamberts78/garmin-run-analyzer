@@ -12,7 +12,7 @@ from conftest import START
 from garmin_run_analyzer.cli import read_status
 from garmin_run_analyzer.config import Config
 from garmin_run_analyzer.dashboard import Dashboard, Handler
-from garmin_run_analyzer.garmin import Run
+from garmin_run_analyzer.garmin import Activity, Run
 from garmin_run_analyzer.store import open_store
 from garmin_run_analyzer.tunnel_status import LAST_REPORT_FILE, STATUS_FILE
 from garmin_run_analyzer.util import (
@@ -182,7 +182,7 @@ def test_dashboard_history_and_filters_with_tunnel_status(tmp_path, monkeypatch)
         assert "MCP tunnel" in page and "Ready" in page and "Import history" in page
         assert 'name="size"' in page and 'value="60" selected' in page
         assert f"/runs/{run.id}" in page
-        assert "No runs on this page" in request(server, "/?quality=summary")[2]
+        assert "No activities on this page" in request(server, "/?quality=summary")[2]
         assert request(server, "/?quality=invalid")[0] == 404
         form = {"csrf": server.csrf, "days": "365"}
         marker = history_request_path(tmp_path, 365)
@@ -200,13 +200,50 @@ def test_dashboard_history_and_filters_with_tunnel_status(tmp_path, monkeypatch)
                 json.dumps({"at": START.isoformat(), "days": 365, "added": 1, "error": None}),
             )
         marker.unlink()
-        assert "1 run added from 365 days" in request(server, "/")[2]
+        assert "1 activity added from 365 days" in request(server, "/")[2]
         (tmp_path / STATUS_FILE).write_text(
             json.dumps(
                 {"state": "ready", "checked_at": (utcnow() - timedelta(minutes=2)).isoformat()}
             )
         )
         assert "Status expired" in request(server, "/")[2]
+
+
+def test_dashboard_labels_run_types_and_shows_other_activities(tmp_path, monkeypatch):
+    sample = json.loads(Path("docs/examples/run.json").read_text())
+    start = utcnow() - timedelta(hours=1)
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store:
+            with store.db:
+                store.set_meta("initialized", str(start.timestamp()))
+                for activity_id, kind in enumerate(
+                    ("running", "treadmill_running", "virtual_run"), 1
+                ):
+                    run = Run(activity_id, kind, start, {})
+                    store.discover(run, start.timestamp())
+                    store.finish(
+                        activity_id,
+                        start.timestamp(),
+                        {**sample, "activity_id": activity_id, "activity_type": kind},
+                    )
+                rowing = Activity(
+                    4, "indoor_rowing", start, {"distance_m": 2000, "stroke_rate_spm": 27}
+                )
+                store.discover_activity(rowing, start.timestamp())
+                store.discover_activity(Activity(5, "walking", start, {}), start.timestamp())
+            store.export_pending()
+        _, _, page = request(server, "/")
+        assert '/runs/1">Run</a>' in page
+        assert '/runs/2">Treadmill run</a>' in page
+        assert '/runs/3">Virtual run</a>' in page
+        assert "<h1>Virtual run</h1>" in request(server, "/runs/3")[2]
+        assert "Recent activities" in page
+        assert '/activities/4">Indoor rowing</a>' in page
+        assert '/activities/5">Walking</a>' in page
+        assert "27 spm" in request(server, "/activities/4")[2]
+        assert request(server, "/activities/4", password=False)[0] == 401
+        assert "No measurements available" in request(server, "/activities/5")[2]
+        assert "/runs/4" not in page
 
 
 def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):

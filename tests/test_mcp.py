@@ -15,7 +15,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from garmin_run_analyzer.config import AppError, Config
-from garmin_run_analyzer.garmin import Run
+from garmin_run_analyzer.garmin import Activity, Run
 from garmin_run_analyzer.mcp_server import TOKEN_HEADER, RunReports, create_mcp_app
 from garmin_run_analyzer.store import open_store
 from garmin_run_analyzer.tunnel_status import last_mcp_report, probe_tunnel
@@ -35,7 +35,7 @@ class FakeGarmin:
         self.error = None
         self.fit_error = None
 
-    def list_runs(self, start, end):
+    def list_activities(self, start, end):
         self.listings.append((start, end))
         if self.error:
             raise self.error
@@ -86,6 +86,13 @@ def test_mcp_reads_new_run_before_poll_and_reuses_saved_report(tmp_path):
         RunReports(config, source.connect, lambda: NOW).get_latest_run()["report"]
         == latest["report"]
     )
+    source.runs[-1] = Run(456, "virtual_run", source.runs[-1].start, {})
+    refreshed_reports = RunReports(config, source.connect, lambda: NOW)
+    corrected = refreshed_reports.get_latest_run()["report"]
+    assert corrected["activity_type"] == "virtual_run"
+    assert refreshed_reports.get_run(456)["report"] == corrected
+    with open_store(tmp_path) as store:
+        assert json.loads(store.run_payload(456))["activity_type"] == "road_running"
     assert source.downloads == [456]
 
 
@@ -133,14 +140,14 @@ def test_concurrent_latest_calls_share_the_live_result(tmp_path, monkeypatch):
     source = FakeGarmin()
     reports = RunReports(Config(data=tmp_path), source.connect, lambda: NOW)
     entered, proceed = Event(), Event()
-    list_runs = source.list_runs
+    list_activities = source.list_activities
 
     def delayed_listing(start, end):
         entered.set()
         assert proceed.wait(5)
-        return list_runs(start, end)
+        return list_activities(start, end)
 
-    monkeypatch.setattr(source, "list_runs", delayed_listing)
+    monkeypatch.setattr(source, "list_activities", delayed_listing)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(reports.get_latest_run)
         assert entered.wait(5)
@@ -153,6 +160,12 @@ def test_concurrent_latest_calls_share_the_live_result(tmp_path, monkeypatch):
 def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, monkeypatch):
     config = Config(data=tmp_path)
     source = FakeGarmin()
+    source.runs.extend(
+        [
+            Activity(987, "indoor_rowing", START + timedelta(minutes=5), {"timer_s": 900}),
+            Activity(988, "walking", START + timedelta(minutes=15), {"distance_m": 1000}),
+        ]
+    )
     bootstrap(config, source)
     app = create_mcp_app(RunReports(config, source.connect, lambda: NOW), TOKEN)
 
@@ -186,11 +199,24 @@ def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, mo
                 assert {tool.name for tool in tools} == {
                     "get_latest_run",
                     "list_recent_runs",
+                    "list_recent_activities",
                     "get_run",
                 }
                 assert all(tool.annotations and tool.annotations.readOnlyHint for tool in tools)
                 invalid = await session.call_tool("list_recent_runs", {"limit": 21})
                 assert invalid.isError
+                recent = await session.call_tool("list_recent_activities", {"limit": 3})
+                assert [row["activity_id"] for row in recent.structuredContent["activities"]] == [
+                    988,
+                    987,
+                    123,
+                ]
+                rowing = await session.call_tool(
+                    "list_recent_activities", {"activity_type": "indoor_rowing"}
+                )
+                assert len(rowing.structuredContent["activities"]) == 1
+                assert rowing.structuredContent["activities"][0]["activity_id"] == 987
+                assert rowing.structuredContent["activities"][0]["timer_s"] == 900
                 await session.call_tool("get_run", {"activity_id": 999})
                 assert last_mcp_report(tmp_path) is None
                 result = await session.call_tool("get_latest_run", {})

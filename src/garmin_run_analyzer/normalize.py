@@ -125,6 +125,18 @@ def rest_metrics(values: dict[str, Any], *, details: bool = False) -> Metrics:
     )
 
 
+def activity_metrics(values: dict[str, Any], *, rowing: bool) -> Metrics:
+    metrics = normalized(
+        values,
+        {key: REST_LIST[key] for key in ("distance_m", "timer_s", "heart_rate_bpm", "power_w")},
+        {},
+    )
+    rate = number(values.get("avgStrokeCadence"), 0, 350) if rowing else None
+    if rate is not None:
+        metrics["stroke_rate_spm"] = round(rate, 4)
+    return metrics
+
+
 def fit_metrics(values: dict[str, Any], *, summary: bool) -> Metrics:
     result = normalized(values, FIT_SUMMARY if summary else FIT_RECORD, {"step_length_m": 0.001})
     if "speed_mps" not in result:

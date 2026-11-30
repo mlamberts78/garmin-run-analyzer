@@ -18,7 +18,7 @@ from conftest import START, synthetic_fit
 from garmin_run_analyzer import cli
 from garmin_run_analyzer.cli import main
 from garmin_run_analyzer.config import AppError, Config
-from garmin_run_analyzer.garmin import Run
+from garmin_run_analyzer.garmin import Activity, Run
 from garmin_run_analyzer.store import MIGRATIONS, open_store
 from garmin_run_analyzer.util import (
     ENRICHMENT_CLAIM,
@@ -42,7 +42,7 @@ class Source:
         self.requested = []
         self.details_count = 0
 
-    def list_runs(self, start, end):
+    def list_activities(self, start, end):
         self.requested.append((start, end))
         if self.error:
             raise self.error
@@ -98,6 +98,45 @@ def test_synthetic_ingest_repoll_and_restart(tmp_path):
         assert src.downloads == [2, 3, 4]
         latest = json.loads((tmp_path / "exports" / "3.json").read_text())
         assert latest["history"]["windows"][0]["run_count"] == 2
+
+
+def test_history_refresh_corrects_virtual_type_and_keeps_run_volume_separate(tmp_path):
+    cfg = Config(data=tmp_path)
+    clock, source = Clock(START), Source()
+    earlier = START - timedelta(days=3)
+    source.runs = [Run(1, "running", earlier, {"distance_m": 5000})]
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(cfg, store, source, lambda _: None, clock)
+        assert worker.bootstrap(42) == 1
+        original = json.loads(store.run_payload(1))
+        source.runs = [
+            Run(1, "virtual_run", earlier, {"distance_m": 5000}),
+            Activity(2, "indoor_rowing", earlier + timedelta(hours=1), {"distance_m": 2000}),
+        ]
+        assert worker.bootstrap(42) == 1
+        refreshed = json.loads(store.run_payload(1))
+        assert refreshed == {**original, "activity_type": "virtual_run"}
+        assert json.loads((store.exports / "1.json").read_text()) == refreshed
+        assert store.run_payload(2) is None
+        assert store.activity_summary(2)["kind"] == "indoor_rowing"
+        assert worker.bootstrap(42) == 0
+        assert source.downloads == []
+
+        clock.now += timedelta(hours=1)
+        source.runs += [
+            Activity(3, "walking", START + timedelta(minutes=5), {"timer_s": 900}),
+            Run(4, "treadmill_running", START + timedelta(minutes=15), {}),
+        ]
+        assert worker.once()
+        assert source.downloads == [4]
+        assert [row["id"] for row in store.recent_activities(10, 0, include_other=True)] == [
+            4,
+            3,
+            2,
+            1,
+        ]
+        assert [row["id"] for row in store.recent_activities(10, 0)] == [4, 1]
+        assert json.loads(store.run_payload(4))["history"]["windows"][0]["run_count"] == 1
 
 
 def test_failed_listing_watermark_gap_and_bootstrap_gate(tmp_path, monkeypatch, capsys):

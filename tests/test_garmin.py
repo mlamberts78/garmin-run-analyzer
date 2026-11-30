@@ -125,9 +125,11 @@ HIERARCHY = [
     {"key": "trail_running", "parent": "running"},
     {"key": "track_running", "parent": "running"},
     {"key": "treadmill_running", "parent": "running"},
+    {"key": "virtual_run", "parent": "treadmill_running"},
     {"key": "road_running", "parent": "running"},
     {"key": "walking", "parent": None},
     {"key": "rowing", "parent": None},
+    {"key": "indoor_rowing", "parent": "rowing"},
     {"key": "cycling", "parent": None},
 ]
 
@@ -167,6 +169,8 @@ def test_paginated_hierarchy_and_documented_shapes(synthetic_key, monkeypatch):
                         activity(3, "trail_running"),
                         activity(41, "rowing"),
                         activity(42, "cycling"),
+                        activity(5, "virtual_run"),
+                        {**activity(43, "indoor_rowing"), "avgStrokeCadence": 27, "distance": 2000},
                     ]
                 ),
             ),
@@ -174,18 +178,25 @@ def test_paginated_hierarchy_and_documented_shapes(synthetic_key, monkeypatch):
             response(200, '{"activityId":1,"summaryDTO":{"averageRunCadence":172}}'),
         ],
     )
-    runs = source.list_runs(START - timedelta(days=1), START + timedelta(days=1))
+    runs = source.list_activities(START - timedelta(days=1), START + timedelta(days=1))
     assert [run.kind for run in runs] == [
         "road_running",
         "treadmill_running",
         "trail_running",
         "track_running",
+        "virtual_run",
+        "walking",
+        "rowing",
+        "cycling",
+        "indoor_rowing",
     ]
     assert runs[0].metrics == {"cadence_spm": 171.5}
+    assert runs[-3].metrics == {}
+    assert runs[-1].metrics == {"distance_m": 2000, "stroke_rate_spm": 27}
     assert [parse_qs(urlsplit(call.url).query)["start"] for call in calls[2:5]] == [
         ["0"],
         ["3"],
-        ["7"],
+        ["9"],
     ]
     assert source.details(1) == {"cadence_spm": 172}
 
@@ -215,7 +226,7 @@ def test_bad_activity_page(synthetic_key, monkeypatch, page, code):
         ],
     )
     with pytest.raises(AppError, match=code):
-        source.list_runs(START, START)
+        source.list_activities(START, START)
 
 
 def test_invalid_hierarchy():
@@ -235,8 +246,8 @@ def test_invalid_hierarchy_does_not_poison_sdk_cache(synthetic_key, monkeypatch)
         ],
     )
     with pytest.raises(AppError, match="invalid_activity_types"):
-        source.list_runs(START, START)
-    assert source.list_runs(START, START) == []
+        source.list_activities(START, START)
+    assert source.list_activities(START, START) == []
     assert len(calls) == 4
 
 

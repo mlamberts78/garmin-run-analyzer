@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .config import AppError, Config
 from .fit import FitRun, parse_activity
-from .garmin import Run, Source
+from .garmin import Activity, Run, Source
 from .normalize import Metrics
 from .payload import build
 from .store import Store
@@ -71,26 +71,30 @@ class Worker:
             raise AppError("garmin_backoff")
         try:
             end = before if before is not None else started
-            runs = self.source.list_runs(end - timedelta(days=days), end)
+            activities = self.source.list_activities(end - timedelta(days=days), end)
         except AppError as exc:
             with self.store.db:
                 self.store.defer_garmin(self.clock().timestamp(), exc)
             raise
         count = 0
         with self.store.db:
-            for run in runs:
+            for activity in activities:
                 self.wait(0)
-                if self.store.discover(run, started.timestamp(), restore_pruned=before is not None):
+                if isinstance(activity, Activity):
+                    count += self.store.discover_activity(activity, started.timestamp())
+                elif self.store.discover(
+                    activity, started.timestamp(), restore_pruned=before is not None
+                ):
                     self.store.finish(
-                        run.id,
+                        activity.id,
                         started.timestamp(),
-                        self.payload(run, {}, None, ["bootstrap_summary"]),
+                        self.payload(activity, {}, None, ["bootstrap_summary"]),
                     )
                     count += 1
             if not self.store.meta("initialized"):
                 self.store.set_meta("initialized", str(started.timestamp()))
                 self.store.set_meta("watermark", str(started.timestamp()))
-        self.store.export_pending(bootstrap_only=True)
+        self.store.export_pending()
         return count
 
     def poll(self, now: datetime) -> bool:
@@ -111,7 +115,7 @@ class Worker:
                 )
             self.report("listing", "lookback_gap")
         try:
-            runs = self.source.list_runs(max(ideal, earliest), now)
+            activities = self.source.list_activities(max(ideal, earliest), now)
         except AppError as exc:
             with self.store.db:
                 self.store.set_meta("listing_error", exc.code)
@@ -119,8 +123,11 @@ class Worker:
             self.report("listing", exc.code)
             return False
         with self.store.db:
-            for run in runs:
-                self.store.discover(run, now.timestamp())
+            for activity in activities:
+                if isinstance(activity, Activity):
+                    self.store.discover_activity(activity, now.timestamp())
+                else:
+                    self.store.discover(activity, now.timestamp())
             self.store.set_meta("watermark", str(now.timestamp()))
             self.store.db.execute(
                 "DELETE FROM meta WHERE key IN ('listing_error','poll_not_before')"

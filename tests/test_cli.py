@@ -26,7 +26,7 @@ def test_cli_doctor_status_and_preview(synthetic_key, monkeypatch, capsys):
         def check(self, day):
             seen.append(day)
 
-        def list_runs(self, start, end):
+        def list_activities(self, start, end):
             return [Run(42, "running", START, {})]
 
         def details(self, activity_id):

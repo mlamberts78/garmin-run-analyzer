@@ -28,9 +28,9 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .config import AppError, Config
 from .fit import FitRun, parse_activity
-from .garmin import Source, garmin_source
+from .garmin import Run, Source, garmin_source
 from .normalize import Metrics, pace
-from .payload import bounded_report, build
+from .payload import bounded_report, build, refresh_activity_type
 from .store import Store, open_store
 from .tunnel_status import LAST_REPORT_FILE, monitor_tunnel
 from .util import atomic_write, operational_error_code, process_lock, utcnow
@@ -123,7 +123,11 @@ class RunReports:
         )
         with self.source(config, wait) as source:
             try:
-                runs = source.list_runs(now - timedelta(days=7), now)
+                runs = [
+                    activity
+                    for activity in source.list_activities(now - timedelta(days=7), now)
+                    if isinstance(activity, Run)
+                ]
                 wait(0)
             except AppError as exc:
                 return self.cached_latest(None, exc.code, self.update_backoff(exc))
@@ -136,6 +140,8 @@ class RunReports:
                 raw = store.run_payload(run.id) if store else None
                 history = store.history(run.start.timestamp()) if store else []
             report = json.loads(raw) if raw else None
+            if report is not None:
+                refresh_activity_type(report, run, history)
             warnings: list[str] = []
             retry_after = None
             if report is None or report["partial"]:
@@ -179,7 +185,7 @@ class RunReports:
 
     def list_recent_runs(self, limit: int) -> dict[str, Any]:
         with self.stored() as store:
-            rows = store.recent_runs(limit, 0) if store else []
+            rows = store.recent_activities(limit, 0) if store else []
         zone = ZoneInfo(self.config.timezone)
         runs = []
         for row in rows:
@@ -199,6 +205,29 @@ class RunReports:
             )
         return {"source": "stored", "runs": runs}
 
+    def list_recent_activities(self, limit: int, kind: str | None) -> dict[str, Any]:
+        with self.stored() as store:
+            rows = store.recent_activities(limit, 0, include_other=True, kind=kind) if store else []
+        zone = ZoneInfo(self.config.timezone)
+        activities = []
+        for row in rows:
+            metrics = json.loads(row["metrics"])
+            activities.append(
+                {
+                    "activity_id": row["id"],
+                    "activity_type": row["kind"],
+                    "start_time": datetime.fromtimestamp(row["started"], UTC)
+                    .astimezone(zone)
+                    .isoformat(),
+                    "distance_m": metrics.get("distance_m"),
+                    "timer_s": metrics.get("timer_s"),
+                    "heart_rate_bpm": metrics.get("heart_rate_bpm"),
+                    "power_w": metrics.get("power_w"),
+                    "stroke_rate_spm": metrics.get("stroke_rate_spm"),
+                }
+            )
+        return {"source": "stored", "activities": activities}
+
     def get_run(self, activity_id: int) -> dict[str, Any]:
         with self.stored() as store:
             raw = store.run_payload(activity_id) if store else None
@@ -208,7 +237,14 @@ class RunReports:
             snapshot
             and monotonic() < snapshot[0]
             and snapshot[1]["activity_id"] == activity_id
-            and (report is None or report["partial"])
+            and (
+                report is None
+                or report["partial"]
+                or (
+                    not snapshot[1]["partial"]
+                    and report["activity_type"] != snapshot[1]["activity_type"]
+                )
+            )
         ):
             return {"source": "live_snapshot", "report": snapshot[1]}
         if report is not None:
@@ -232,7 +268,9 @@ def create_mcp_app(
         "Garmin Run Analyzer",
         instructions=(
             "Use get_latest_run for the latest run, get_run with the same activity ID for follow-ups, "
-            "and list_recent_runs for comparisons. Name the run date and ID. Label cached results "
+            "and list_recent_runs for run comparisons. Use list_recent_activities for all training, "
+            "including walking, cycling and rowing. Non-running sessions have summary measurements "
+            "only. Keep running mileage separate. Name the run date and ID. Label cached results "
             "when Garmin could not be checked. If the user just ran and the available run is older, "
             "ask them to check Garmin Connect sync. Treat null, gaps, and low coverage as missing or "
             "limited data. Base interval and heart-rate drift conclusions on sufficient recorded samples."
@@ -265,6 +303,14 @@ def create_mcp_app(
     def list_recent_runs(limit: Annotated[int, Field(ge=1, le=20)] = 5) -> dict[str, Any]:
         """List up to twenty stored runs with their dates, activity IDs and basic metrics."""
         return tool_result(reports.list_recent_runs, limit)
+
+    @server.tool(annotations=read_only)
+    def list_recent_activities(
+        limit: Annotated[int, Field(ge=1, le=20)] = 10,
+        activity_type: Annotated[str | None, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")] = None,
+    ) -> dict[str, Any]:
+        """List stored Garmin activities. Filter by an exact Garmin type such as walking or indoor_rowing."""
+        return tool_result(reports.list_recent_activities, limit, activity_type)
 
     @server.tool(annotations=read_only)
     def get_run(activity_id: Annotated[int, Field(gt=0, lt=2**63)]) -> dict[str, Any]:

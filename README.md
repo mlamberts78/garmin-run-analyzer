@@ -1,6 +1,6 @@
 # Garmin Run Analyzer
 
-Garmin Run Analyzer is a private, single-user running dashboard and MCP server for interactive coaching in ChatGPT Work. It polls the official Garmin Connect Personal API, enriches runs with FIT data, and saves privacy-filtered JSON. SQLite keeps the history, retry state, and deduplication records.
+Garmin Run Analyzer is a private, single-user training dashboard and MCP server for interactive coaching in ChatGPT Work. It polls the official Garmin Connect Personal API, stores activity summaries, enriches runs with FIT data, and saves privacy-filtered run reports as JSON. SQLite keeps the history, retry state, and deduplication records.
 
 ## First run
 
@@ -24,7 +24,7 @@ On the first start, the analyzer loads 42 days of summaries. Docker keeps the da
 For on-demand coaching, ask ChatGPT Work for your latest run. The MCP tool checks Garmin after your watch syncs, including between scheduled polls. [Connect ChatGPT Work to Garmin via MCP](docs/mcp.md)
 
 1. **Garmin Connect** receives the activity when your watch syncs. The analyzer checks Garmin every 15 minutes by default. It imports each new run and calculates the available measurements, trends, and training comparisons locally. Garmin can take longer to make the FIT file available. The analyzer retries delayed data and can publish a partial report if data is still missing.
-2. **Dashboard** shows the newest discovered run and lets you choose **Sync now** after your watch syncs. Open a run for its import status, pace, heart rate and power charts, laps, and JSON download. The overview also shows weekly training totals, tunnel readiness and the most recent successful MCP report. Choose **Import runs** for more history. An idle worker checks for dashboard requests every two seconds.
+2. **Dashboard** shows the newest discovered run and lets you choose **Sync now** after your watch syncs. **Recent activities** shows runs, walks, rowing sessions and other Garmin activities. Open a run for its import status, pace, heart rate and power charts, laps, and JSON download. Other sports show the available summary measurements. Virtual runs and treadmill runs are labeled by their Garmin activity type. Choose **Import activities** for more history.
 
 ## Commands
 

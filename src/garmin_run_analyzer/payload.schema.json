@@ -20,7 +20,8 @@
         "road_running",
         "track_running",
         "trail_running",
-        "treadmill_running"
+        "treadmill_running",
+        "virtual_run"
       ]
     },
     "start_time": {

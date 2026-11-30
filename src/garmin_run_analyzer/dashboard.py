@@ -39,7 +39,7 @@ from .util import (
 LOG = logging.getLogger(__name__)
 PAGE_SIZES = (15, 30, 60)
 DATA_FILTERS = {
-    "all": "All runs",
+    "all": "All activities",
     "full": "Full",
     "summary": "Summary only",
     "partial": "Partial",
@@ -54,6 +54,7 @@ TUNNEL_STATES = {
 }
 FORM_BYTES = 1024
 RUN_PATH = re.compile(r"/runs/([1-9][0-9]{0,18})(\.json)?")
+ACTIVITY_PATH = re.compile(r"/activities/([1-9][0-9]{0,18})")
 RETRY_PATH = re.compile(r"/runs/([1-9][0-9]{0,18})/retry")
 HOST = re.compile(r"(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::[0-9]{1,5})?", re.IGNORECASE)
 RUN_NAMES = {
@@ -62,6 +63,7 @@ RUN_NAMES = {
     "trail_running": "Trail run",
     "treadmill_running": "Treadmill run",
     "track_running": "Track run",
+    "virtual_run": "Virtual run",
 }
 CONDITIONS = {
     "healthy": "Healthy",
@@ -143,7 +145,9 @@ def overview(
     weeks = ""
     if status["initialized"]:
         with open_store(config.data) as store:
-            runs = store.recent_runs(page_size + 1, (page - 1) * page_size, data_quality)
+            runs = store.recent_activities(
+                page_size + 1, (page - 1) * page_size, data_quality, include_other=True
+            )
             summary_count = store.enrichable_count()
             latest = store.latest_run_state()
             weeks = weekly_overview(store, zone)
@@ -198,7 +202,9 @@ def overview(
     for run in runs[:page_size]:
         data = json.loads(run["metrics"])
         start = datetime.fromtimestamp(run["started"], UTC).isoformat()
-        speed = pace(data.get("speed_mps"))
+        speed = pace(data.get("speed_mps")) if run["is_run"] else None
+        name = activity_name(run["kind"])
+        path = "runs" if run["is_run"] else "activities"
         quality = "Full"
         if run["enriching"]:
             quality = "Details queued"
@@ -208,7 +214,7 @@ def overview(
             quality = "Partial"
         rows.append(
             (
-                f'<a class="run-link" href="/runs/{run["id"]}">{text(RUN_NAMES.get(run["kind"], "Run"))}</a>',
+                f'<a class="run-link" href="/{path}/{run["id"]}">{text(name)}</a>',
                 text(clock_time(start, zone)),
                 distance(data.get("distance_m")),
                 duration(data.get("timer_s")),
@@ -219,7 +225,7 @@ def overview(
     recent = (
         table(("Activity", "Started", "Distance", "Timer", "Pace", "Data"), rows)
         if rows
-        else '<p class="empty muted">No runs on this page.</p>'
+        else '<p class="empty muted">No activities on this page.</p>'
     )
     view = f"size={page_size}&amp;quality={data_quality}"
     previous = f'<a href="/?page={page - 1}&amp;{view}">Previous</a>' if page > 1 else ""
@@ -249,10 +255,10 @@ def overview(
     imports = history_panel(status, csrf, zone, action)
     return layout(
         "Overview",
-        f"""<div class="heading"><h1>Run overview</h1><a class="button secondary" href="/?page={page}&amp;{view}">Refresh</a></div>
+        f"""<div class="heading"><h1>Training overview</h1><a class="button secondary" href="/?page={page}&amp;{view}">Refresh</a></div>
 {message}{latest_panel(latest, status, csrf, zone)}
 <section class="cards" aria-label="Analyzer status">{summary}</section>{problems}
-{weeks}{imports}<section class="panel activity"><div class="heading"><h2>Recent runs</h2>
+{weeks}{imports}<section class="panel activity"><div class="heading"><h2>Recent activities</h2>
 <form class="controls" method="get" action="/"><label>Data <select name="quality">{quality_options}</select></label>
 <label>Rows <select name="size">{size_options}</select></label><button class="secondary" type="submit">Apply</button></form></div>
 {recent}{pagination}</section>""",
@@ -276,7 +282,7 @@ def history_panel(status: dict[str, Any], csrf: str, zone: ZoneInfo, details: st
         note = f"Waiting to import {max(waiting)} days of history."
     if last is not None:
         when = clock_time(last["at"], zone)
-        unit = "run" if last["added"] == 1 else "runs"
+        unit = "activity" if last["added"] == 1 else "activities"
         outcome = (
             f"Import error {last['error']}"
             if last["error"]
@@ -287,7 +293,7 @@ def history_panel(status: dict[str, Any], csrf: str, zone: ZoneInfo, details: st
     return f'''<section class="panel"><h2>Garmin imports</h2><div class="import-tools">
 <div><h3>Import history</h3><form class="controls" method="post" action="/history">
 <input type="hidden" name="csrf" value="{text(csrf)}"><label>Period <select name="days">{options}</select></label>
-<button type="submit">Import runs</button></form>
+<button type="submit">Import activities</button></form>
 <p class="muted">Add activity summaries from the selected period.</p><p class="muted" role="status">{text(note)}</p></div>
 <div><h3>Run details</h3>{details or '<p class="muted">No historical summaries are waiting for a detail request.</p>'}</div>
 </div></section>'''
@@ -365,6 +371,41 @@ def weekly_overview(store: Store, zone: ZoneInfo) -> str:
     return f"""<section class="panel"><h2>Weekly training</h2>
 {table(("Week of", "Runs", "Distance", "Timer"), rows)}
 <p class="muted">Totals use available measurements from stored runs.</p></section>"""
+
+
+def activity_name(kind: str) -> str:
+    return RUN_NAMES.get(kind, kind.replace("_", " ").capitalize())
+
+
+def activity_detail(activity: sqlite3.Row, zone: ZoneInfo) -> str:
+    activity_id = activity["id"]
+    title = activity_name(activity["kind"])
+    start = datetime.fromtimestamp(activity["started"], UTC).isoformat()
+    metrics = json.loads(activity["metrics"])
+    fields = (
+        ("Distance", "distance_m", distance),
+        ("Timer time", "timer_s", duration),
+        ("Average heart rate", "heart_rate_bpm", lambda n: measure(n, "bpm")),
+        ("Average power", "power_w", lambda n: measure(n, "W")),
+        ("Stroke rate", "stroke_rate_spm", lambda n: measure(n, "spm")),
+    )
+    summary = "".join(
+        f"<div><dt>{text(label)}</dt><dd>{formatter(metrics[key])}</dd></div>"
+        for label, key, formatter in fields
+        if key in metrics
+    )
+    measurements = (
+        f'<dl class="metrics">{summary}</dl>'
+        if summary
+        else '<p class="muted">No measurements available.</p>'
+    )
+    return layout(
+        title,
+        f"""<a class="back" href="/">All activities</a><div class="heading"><div><h1>{text(title)}</h1>
+<p class="muted">{text(clock_time(start, zone))} · Activity {activity_id}</p></div>
+<a class="button secondary" href="/activities/{activity_id}">Refresh</a></div>
+<section class="panel"><h2>Garmin summary</h2>{measurements}</section>""",
+    )
 
 
 def run_timeline(payload: dict[str, Any]) -> str:
@@ -539,7 +580,7 @@ def run_detail(payload: dict[str, Any], zone: ZoneInfo, import_status: str) -> s
         comparison_view = f'<p class="muted">{text(comparison["sample_count"])} similar runs · Median pace {per_km(comparison["median_pace_s_per_km"])} · Median heart rate {measure(comparison["median_hr_bpm"], "bpm")}</p>'
     return layout(
         title,
-        f"""<a class="back" href="/">All runs</a><div class="heading"><div><h1>{text(title)}</h1>
+        f"""<a class="back" href="/">All activities</a><div class="heading"><div><h1>{text(title)}</h1>
 <p class="muted">{text(clock_time(payload["start_time"], zone))} · Activity {text(run_id)}</p></div>
 <div class="form-actions"><a class="button secondary" href="/runs/{run_id}">Refresh</a>
 <a class="button secondary" href="/runs/{run_id}.json">Download JSON</a></div></div>{warnings}{import_status}
@@ -664,6 +705,8 @@ class Handler(BaseHTTPRequestHandler):
                 )
             elif match := RUN_PATH.fullmatch(route.path):
                 self.show_run(int(match[1]), download=match[2] == ".json")
+            elif match := ACTIVITY_PATH.fullmatch(route.path):
+                self.show_activity(int(match[1]))
             else:
                 self.not_found()
         except (AppError, OSError, sqlite3.Error, ValueError) as exc:
@@ -708,11 +751,23 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(
                     layout(
                         title,
-                        f"""<a class="back" href="/">All runs</a><div class="heading">
+                        f"""<a class="back" href="/">All activities</a><div class="heading">
 <div><h1>{text(title)}</h1><p class="muted">{text(clock_time(started, zone))} · Activity {activity_id}</p></div>
 <a class="button secondary" href="/runs/{activity_id}">Refresh</a></div>{status}""",
                     )
                 )
+
+    def show_activity(self, activity_id: int) -> None:
+        config = self.server.config
+        if activity_id >= 2**63 or not (config.data / "analyzer.sqlite3").exists():
+            self.not_found()
+            return
+        with open_store(config.data) as store:
+            activity = store.activity_summary(activity_id)
+        if activity is None:
+            self.not_found()
+            return
+        self.reply(activity_detail(activity, ZoneInfo(config.timezone)))
 
     def do_POST(self) -> None:
         if not self.permitted():

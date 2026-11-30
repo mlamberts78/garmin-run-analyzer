@@ -36,7 +36,9 @@ Open `http://<server-ip>:2000` from any machine on your local network, or use [1
 
 The **MCP tunnel** card shows the latest 15-second readiness check and the last time an MCP tool returned a run report. Refresh the page to see new results. A running tunnel can show as unreachable until its internal readiness listener is enabled in the local Compose file. [Tunnel setup](mcp.md)
 
-Choose **Garmin imports → Import history** to add summaries for the previous 42, 90, 180 or 365 days. This request can restore previously pruned summaries and protects the normal discovery watermark. Refresh to see the selected period, the number added or the latest error. If Garmin rejects the request, the worker retains it for retry.
+Choose **Garmin imports → Import history → Import activities** to load activity summaries for the previous 42, 90, 180 or 365 days. This also updates older run labels when Garmin reports a specific type such as virtual running. The request can restore previously pruned summaries and protects the normal discovery watermark. Refresh to see the selected period, the number added or the latest error. If Garmin rejects the request, the worker retains it for retry.
+
+**Recent activities** includes every listed sport with a valid start time. Non-running activities open a summary with available measurements such as time, distance, heart rate and power. **Sync now** also refreshes Garmin's listings for these activities. Weekly run totals include only running activities.
 
 Use **Fetch run details** to retrieve available laps and recording samples for historical summaries. An idle worker checks for requests every two seconds. To prioritize one incomplete run, open its **Import status** and choose **Retry run import**. The run page shows the latest known error and the earliest eligible retry time when available. Remaining imports and automatic retries continue during scheduled polls. Run detail pages plot available pace, heart rate, and power on the same time axis and mark lap starts. Use the pointer or arrow keys to inspect a sample. Filter the run table by data quality or change the page size to browse more activities.
 

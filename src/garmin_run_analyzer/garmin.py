@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import random
+import re
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -21,7 +22,7 @@ from garmin_personal_api.constants import DEFAULT_BASE_URL
 from garmin_personal_api.errors import GarminPersonalApiError, HttpError
 
 from .config import AppError, Config
-from .normalize import Metrics, number, rest_metrics
+from .normalize import Metrics, activity_metrics, number, rest_metrics
 from .util import parse_time, utcnow
 
 PAGE_SIZE = 99
@@ -33,8 +34,10 @@ RUN_TYPES = {
     "track_running": "track_running",
     "indoor_track_running": "track_running",
     "trail_running": "trail_running",
-    "virtual_run": "running",
+    "virtual_run": "virtual_run",
 }
+ROWING_TYPES = {"rowing", "indoor_rowing"}
+ACTIVITY_KEY = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
 @dataclass(frozen=True)
@@ -45,8 +48,16 @@ class Run:
     metrics: Metrics
 
 
+@dataclass(frozen=True)
+class Activity:
+    id: int
+    kind: str
+    start: datetime
+    metrics: Metrics
+
+
 class Source(Protocol):
-    def list_runs(self, start: datetime, end: datetime) -> list[Run]: ...
+    def list_activities(self, start: datetime, end: datetime) -> list[Run | Activity]: ...
     def details(self, activity_id: int) -> Metrics: ...
     def download(self, activity_id: int) -> bytes: ...
 
@@ -209,7 +220,7 @@ class Garmin:
         self.refresh_types = False
         return result
 
-    def list_runs(self, start: datetime, end: datetime) -> list[Run]:
+    def list_activities(self, start: datetime, end: datetime) -> list[Run | Activity]:
         # The server filters on the activity's local calendar date, which may differ from UTC.
         first_day = (start - timedelta(days=1)).date()
         last_day = (end + timedelta(days=1)).date()
@@ -217,7 +228,7 @@ class Garmin:
         refreshed_hierarchy = False
         offset = 0
         seen: set[int] = set()
-        found: list[Run] = []
+        found: list[Run | Activity] = []
         for _ in range(MAX_PAGES):
             self.wait(0)
             page = self.call(
@@ -249,23 +260,33 @@ class Garmin:
                     refreshed_hierarchy = True
                 if not isinstance(key, str) or key not in hierarchy:
                     raise AppError("unknown_activity_type")
-                if hierarchy[key] != "running":
-                    continue
+                is_run = key in RUN_TYPES or hierarchy[key] == "running"
                 when = item.get("startTimeGMT")
                 if when is None:
                     epoch_ms = number(item.get("beginTimestamp"), 0, 253402300799000)
                     if epoch_ms is not None:
                         when = datetime.fromtimestamp(epoch_ms / 1000, UTC).isoformat()
-                timestamp = parse_time(when)
+                try:
+                    timestamp = parse_time(when)
+                except AppError:
+                    if is_run:
+                        raise
+                    logging.getLogger(__name__).warning("activity_summary_missing_start")
+                    continue
                 if start <= timestamp <= end:
-                    found.append(
-                        Run(
-                            activity_id,
-                            RUN_TYPES.get(key, "running"),
-                            timestamp,
-                            rest_metrics(item),
+                    if is_run:
+                        found.append(
+                            Run(
+                                activity_id,
+                                RUN_TYPES.get(key, "running"),
+                                timestamp,
+                                rest_metrics(item),
+                            )
                         )
-                    )
+                    else:
+                        kind = key if ACTIVITY_KEY.fullmatch(key) else "other"
+                        metrics = activity_metrics(item, rowing=key in ROWING_TYPES)
+                        found.append(Activity(activity_id, kind, timestamp, metrics))
             offset += len(page)
         raise AppError("activity_page_limit_reached")
 

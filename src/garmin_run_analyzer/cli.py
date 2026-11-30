@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from .config import AppError, Config
 from .fit import parse_activity
-from .garmin import Garmin, garmin_source
+from .garmin import Garmin, Run, garmin_source
 from .payload import build
 from .store import open_store
 from .tunnel_status import last_mcp_report, read_tunnel_status
@@ -203,7 +203,11 @@ def preview(cfg: Config, stop: Stop) -> None:
     check_directory(cfg.data)
     now = utcnow()
     with process_lock(cfg.data / ".worker.lock"), garmin_client(cfg, stop) as source:
-        runs = source.list_runs(now - timedelta(days=cfg.lookback), now)
+        runs = [
+            activity
+            for activity in source.list_activities(now - timedelta(days=cfg.lookback), now)
+            if isinstance(activity, Run)
+        ]
         if not runs:
             raise AppError("no_qualifying_run")
         run = runs[-1]
