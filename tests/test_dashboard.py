@@ -90,7 +90,9 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
 def test_prompt_auth_origin_save_stale_edit_and_escaping(tmp_path, monkeypatch):
     with configure(tmp_path, monkeypatch) as server:
         initial = server.default_prompt
-        assert "Je bent mijn hardloopcoach" in request(server, "/prompt")[2]
+        _, headers, page = request(server, "/prompt")
+        assert "Referrer-Policy: same-origin" in headers
+        assert "Je bent mijn hardloopcoach" in page
         value = "Focus on recovery. </textarea><script>alert(1)</script>"
         form = {"csrf": server.csrf, "revision": revision(initial), "prompt": value}
         assert request(server, "/prompt", body=form, origin="http://outside.invalid")[0] == 403
@@ -121,10 +123,12 @@ def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypat
                 store.discover(run, START.timestamp(), False)
                 store.finish(run.id, START.timestamp(), sample)
             store.export_pending(START.timestamp())
-        page = request(server, "/")[2]
+        _, headers, page = request(server, "/")
+        assert "Referrer-Policy: same-origin" in headers
         assert "Fetch run details (1)" in page and "Summary only" in page
         form = {"csrf": server.csrf}
         assert request(server, "/enrich", password=False, body=form)[0] == 401
+        assert request(server, "/enrich", body=form, origin="null")[0] == 403
         assert request(server, "/enrich", body=form, origin="http://outside.invalid")[0] == 403
         assert request(server, "/enrich", body={"csrf": "incorrect"})[0] == 403
         with process_lock(tmp_path / ".worker.lock"):

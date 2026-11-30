@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed dashboard form submissions by preserving the request origin on same-origin posts.
+
 - Used advertised SMTP LOGIN on Gmail and reported actionable account requirements for known 534 replies.
 
 - Allowed synthetic test mail during Garmin polling and reported specific SMTP connection failures.
