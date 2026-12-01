@@ -315,10 +315,23 @@ class Garmin:
         return self.call(lambda: self.client.download_activity(activity_id))
 
     def health(self, dataset: str, start: date, end: date) -> dict[str, dict[str, Any]]:
+        zone = ZoneInfo(self.config.timezone)
+        if dataset == "weight":
+            # The Personal API also exposes individual weigh-ins without daily summaries.
+            try:
+                raw = self.call(
+                    partial(self.client.get, f"/weight-service/weight/all/{start}/{end}")
+                )
+            except AppError as exc:
+                if exc.status not in (404, 405):
+                    raise
+            else:
+                if reports := normalize_health(dataset, raw, start, end, zone):
+                    return reports
         method = getattr(self.client, DATASETS[dataset].method)
         args = (start,) if dataset in SINGLE_DATE_METHODS else (start, end)
         raw = self.call(partial(method, *args))
-        return normalize_health(dataset, raw, start, end, ZoneInfo(self.config.timezone))
+        return normalize_health(dataset, raw, start, end, zone)
 
     def heart_rate_zones(self) -> dict[str, list[int]]:
         return zone_profiles(self.call(self.client.get_heart_rate_zones))

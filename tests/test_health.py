@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+import sqlite3
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -12,7 +13,7 @@ from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Activity, Run
 from garmin_run_analyzer.health import HealthReports, calendar_days, partition_day
 from garmin_run_analyzer.health_data import DATASETS, HISTORY_DATASETS, normalize_health
-from garmin_run_analyzer.store import open_store
+from garmin_run_analyzer.store import MIGRATIONS, open_store
 from garmin_run_analyzer.util import process_lock
 
 NOW = datetime(2026, 11, 30, 16, tzinfo=UTC)
@@ -328,3 +329,48 @@ def test_weight_uses_latest_daily_measurement_without_filling_gaps():
     assert weights[before]["values"] == {"weight_kg": 73.45}
     assert weights[end]["values"] == {"weight_kg": 73.25}
     assert weights[end]["timestamps"] == {"weight_measured_at": f"{end}T09:30:00+00:00"}
+
+
+def test_individual_weigh_ins_use_latest_time_on_each_local_date():
+    before = TODAY - timedelta(days=1)
+    measured = datetime.combine(before, time(23, 30), UTC)
+    after_midnight = int(measured.timestamp() * 1000)
+    raw = [
+        {"weight": 73450, "timestampGMT": after_midnight, "bodyFat": 16},
+        {"weight": 73.1, "calendarDate": TODAY.isoformat(), "timestampGMT": measured.isoformat()},
+        {"weight": 71, "calendarDate": TODAY.isoformat()},
+        {"weight": 73.8, "timestampGMT": f"{before}T06:00:00Z"},
+        {"weight": 0, "calendarDate": (before - timedelta(days=1)).isoformat()},
+    ]
+    weights = normalize_health("weight", raw, before - timedelta(days=1), TODAY, ZONE)
+    assert set(weights) == {before.isoformat(), TODAY.isoformat()}
+    assert weights[before.isoformat()]["values"] == {"weight_kg": 73.8}
+    assert weights[TODAY.isoformat()] == {
+        "values": {"weight_kg": 73.45},
+        "timestamps": {"weight_measured_at": measured.isoformat()},
+        "series": {},
+    }
+
+
+def test_upgrade_discards_cached_weight_misses_and_keeps_saved_measurements(tmp_path):
+    day, before = TODAY.isoformat(), (TODAY - timedelta(days=1)).isoformat()
+    payload = json.dumps({"values": {"weight_kg": 74.2}, "timestamps": {}, "series": {}})
+    previous_version = len(MIGRATIONS) - 1
+    with closing(sqlite3.connect(tmp_path / "analyzer.sqlite3")) as db, db:
+        db.executescript("\n".join(MIGRATIONS[:previous_version]))
+        db.execute(f"PRAGMA user_version={previous_version}")
+        db.executemany(
+            "INSERT INTO health_cache VALUES (?,?,?,?,?)",
+            [
+                (ZONE.key, day, "weight", NOW.timestamp(), None),
+                (ZONE.key, day, "hrv", NOW.timestamp(), None),
+                (ZONE.key, before, "weight", NOW.timestamp(), payload),
+            ],
+        )
+    with open_store(tmp_path, write=True) as store:
+        assert {
+            (row["dataset"], row["payload"]) for row in store.cached_health(ZONE.key, before, day)
+        } == {
+            ("hrv", None),
+            ("weight", payload),
+        }

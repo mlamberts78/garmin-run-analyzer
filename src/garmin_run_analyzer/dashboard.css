@@ -21,7 +21,7 @@ a { color: var(--accent); }
 .top .shell { display: flex; align-items: center; justify-content: space-between; min-height: 4.5rem; gap: 1rem; }
 .brand { display: inline-flex; align-items: center; gap: 0.6rem; text-decoration: none; color: inherit; font-weight: 700; }
 .mark { display: grid; place-items: center; width: 2rem; height: 2rem; border-radius: 0.45rem; background: var(--accent); color: #0d2420; }
-nav { display: flex; align-items: center; gap: 1.2rem; }
+nav { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.2rem; }
 nav a { color: var(--muted); text-decoration: none; font-weight: 550; }
 nav a:hover, nav a[aria-current] { color: var(--accent); }
 main { padding-block: 2.4rem 1rem; }

@@ -86,7 +86,7 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
         assert request(server, "/", host="invalid/host")[0] == 400
         assert request(server, "/", host="marc-rocky:2000", password=False)[0] == 401
         assert request(server, "/", host="192.168.1.20:2000")[0] == 200
-        assert "Bootstrap required" in request(server, "/")[2]
+        assert "Bootstrap required" in request(server, "/status")[2]
         with open_store(tmp_path, write=True) as store:
             with store.db:
                 store.set_meta("initialized", str(START.timestamp()))
@@ -95,7 +95,8 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
             store.export_pending()
         status, headers, overview = request(server, "/")
         assert status == 200 and "Cache-Control: no-store" in headers
-        assert "Healthy" in overview and f"/runs/{run.id}" in overview
+        assert f"/runs/{run.id}" in overview and "Import history or fetch details" in overview
+        assert "Healthy" in request(server, "/status")[2]
         detail = request(server, f"/runs/{run.id}")[2]
         assert "Measurements" in detail and "Time series" in detail and "Distance" in detail
         assert "Run timeline" in detail and 'data-track="1"' in detail
@@ -129,7 +130,8 @@ def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypat
             store.export_pending()
         _, headers, page = request(server, "/")
         assert "Referrer-Policy: same-origin" in headers
-        assert "Fetch run details (1)" in page and "Summary only" in page
+        assert "Summary only" in page
+        assert "Fetch run details (1)" in request(server, "/status")[2]
         form = {"csrf": server.csrf}
         assert request(server, "/enrich", password=False, body=form)[0] == 401
         assert request(server, "/enrich", body=form, origin="null")[0] == 403
@@ -137,11 +139,11 @@ def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypat
         assert request(server, "/enrich", body={"csrf": "incorrect"})[0] == 403
         with process_lock(tmp_path / ".worker.lock"):
             code, headers, _ = request(server, "/enrich", body=form)
-        assert code == 303 and "Location: /?details=queued" in headers
-        assert "Details queued" in request(server, "/?details=queued")[2]
-        assert "Historical details requested" in request(server, "/")[2]
+        assert code == 303 and "Location: /status?details=queued" in headers
+        assert "Details queued" in request(server, "/status?details=queued")[2]
+        assert "Historical details requested" in request(server, "/status")[2]
         assert json.loads(request(server, f"/runs/{run.id}.json")[2]) == sample
-        assert "Location: /?details=queued" in request(server, "/enrich", body=form)[1]
+        assert "Location: /status?details=queued" in request(server, "/enrich", body=form)[1]
         assert (tmp_path / ENRICHMENT_REQUEST).is_file()
         with open_store(tmp_path) as store:
             assert store.enrichable_count() == 1
@@ -152,7 +154,7 @@ def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypat
                 store.set_meta("listing_error", "garmin_http_429")
                 retry = utcnow() + timedelta(hours=1)
                 store.db.execute("UPDATE activities SET next_attempt=?", (retry.timestamp(),))
-        assert "Historical runs awaiting details: 1" in request(server, "/")[2]
+        assert "Historical runs awaiting details: 1" in request(server, "/status")[2]
         page = request(server, f"/runs/{run.id}")[2]
         assert "Historical details queued" in page and "Next attempt after" in page
         assert "garmin_http_429" in page
@@ -187,7 +189,9 @@ def test_dashboard_history_and_filters_with_tunnel_status(tmp_path, monkeypatch)
                 store.finish(run.id, START.timestamp(), sample)
             store.export_pending()
         _, _, page = request(server, "/?quality=full&size=60")
-        assert "MCP tunnel" in page and "Ready" in page and "Import history" in page
+        assert "MCP tunnel" not in page
+        status = request(server, "/status")[2]
+        assert "MCP tunnel" in status and "Ready" in status and "Import history" in status
         assert 'name="size"' in page and 'value="60" selected' in page
         assert f"/runs/{run.id}" in page
         assert "No activities on this page" in request(server, "/?quality=summary")[2]
@@ -199,8 +203,8 @@ def test_dashboard_history_and_filters_with_tunnel_status(tmp_path, monkeypatch)
         assert request(server, "/history", body={**form, "days": "366"})[0] == 400
         assert not marker.exists()
         code, headers, _ = request(server, "/history", body=form)
-        assert code == 303 and "Location: /?history=queued" in headers
-        assert marker.is_file() and "Waiting to import 365 days" in request(server, "/")[2]
+        assert code == 303 and "Location: /status?history=queued" in headers
+        assert marker.is_file() and "Waiting to import 365 days" in request(server, "/status")[2]
         assert request(server, f"/runs/{run.id}/coach", body={"csrf": server.csrf})[0] == 404
         with open_store(tmp_path, write=True) as store, store.db:
             store.set_meta(
@@ -208,13 +212,13 @@ def test_dashboard_history_and_filters_with_tunnel_status(tmp_path, monkeypatch)
                 json.dumps({"at": START.isoformat(), "days": 365, "added": 1, "error": None}),
             )
         marker.unlink()
-        assert "1 activity added from 365 days" in request(server, "/")[2]
+        assert "1 activity added from 365 days" in request(server, "/status")[2]
         (tmp_path / STATUS_FILE).write_text(
             json.dumps(
                 {"state": "ready", "checked_at": (utcnow() - timedelta(minutes=2)).isoformat()}
             )
         )
-        assert "Status expired" in request(server, "/")[2]
+        assert "Status expired" in request(server, "/status")[2]
 
 
 def test_dashboard_labels_run_types_and_shows_other_activities(tmp_path, monkeypatch):
@@ -300,9 +304,26 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
         assert "initial Garmin import" in request(server, "/health")[2]
         with open_store(tmp_path, write=True) as store, store.db:
             store.set_meta("initialized", str(now.timestamp()))
+            store.save_health(
+                [
+                    (
+                        "Europe/Amsterdam",
+                        "2026-11-18",
+                        "weight",
+                        now.timestamp(),
+                        json.dumps({"values": {"weight_kg": 74.2}, "timestamps": {}, "series": {}}),
+                    ),
+                ]
+            )
         code, _, empty = request(server, "/health")
         assert code == 200 and 'value="2026-12-01"' in empty
         assert "No Garmin measurements" in empty
+        assert "Latest saved weigh-in" in empty and "74.2 kg" in empty and "2026-11-18" in empty
+        weight_detail = request(server, "/health?date=2026-11-18&days=7&metric=weight_kg")[2]
+        assert "Weight history" in weight_detail and "All health measurements" in weight_detail
+        assert "Daily readings" not in weight_detail
+        assert "No weigh-in is saved for the selected date." in empty
+        assert "No weigh-in is saved on or before" in request(server, "/health?date=2026-11-17")[2]
         assert request(server, "/health?date=2026-12-02")[0] == 400
         form = {"csrf": server.csrf, "date": "2026-12-01", "days": "14"}
         assert request(server, "/health/sync", body=form, origin="http://outside.invalid")[0] == 403
@@ -414,7 +435,8 @@ def test_health_metric_week_and_similar_run_links_use_local_activity_types(tmp_p
                     ]
                 )
             store.export_pending()
-        assert "/weeks/2026-11-30" in request(server, "/")[2]
+        assert "/weeks/2026-11-30" in request(server, "/summary")[2]
+        assert "Weekly training" not in request(server, "/")[2]
         week = request(server, "/weeks/2026-11-30")[2]
         assert "By sport" in week and "/activities/103" in week and "/runs/100" in week
         assert "80.0 (1/1)" in week and "37.0 (1/1)" in week
@@ -567,9 +589,11 @@ def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):
             store.export_pending()
         home = request(server, "/")[2]
         assert "Latest run" in home and "/runs/22" in home and "Import queued" in home
-        assert "Last successful MCP report" in home and "26 Oct 2026" in home
-        assert "26 Oct 2026 · This week</a></td><td>1</td><td>6.00 km" in home
-        assert "19 Oct 2026</a></td><td>1</td><td>4.00 km" in home
+        status = request(server, "/status")[2]
+        assert "Last successful MCP report" in status and "26 Oct 2026" in status
+        training = request(server, "/summary")[2]
+        assert "26 Oct 2026 · This week</a></td><td>1</td><td>6.00 km" in training
+        assert "19 Oct 2026</a></td><td>1</td><td>4.00 km" in training
         form = {"csrf": server.csrf}
         assert request(server, "/sync", body=form, origin="http://outside.invalid")[0] == 403
         assert request(server, "/sync", body=form)[0] == 303

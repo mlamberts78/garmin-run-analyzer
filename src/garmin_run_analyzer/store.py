@@ -91,6 +91,7 @@ MIGRATIONS = (
     """
     CREATE TABLE training_analysis (activity_id INTEGER PRIMARY KEY, fetched REAL NOT NULL, payload TEXT NOT NULL);
     """,
+    "DELETE FROM health_cache WHERE dataset='weight' AND payload IS NULL;",
 )
 
 SUMMARY_ONLY = (
@@ -468,6 +469,16 @@ class Store:
             "SELECT * FROM health_cache WHERE timezone=? AND day BETWEEN ? AND ?",
             (timezone, start, end),
         ).fetchall()
+
+    def latest_weight(self, timezone: str, end: str) -> sqlite3.Row | None:
+        return self.db.execute(
+            """SELECT day, json_extract(payload, '$.values.weight_kg') AS weight_kg
+               FROM health_cache
+               WHERE timezone=? AND day<=? AND dataset='weight'
+                   AND json_extract(payload, '$.values.weight_kg') IS NOT NULL
+               ORDER BY day DESC LIMIT 1""",
+            (timezone, end),
+        ).fetchone()
 
     def save_health(self, records: list[tuple[str, str, str, float, str | None]]) -> None:
         self.db.executemany(

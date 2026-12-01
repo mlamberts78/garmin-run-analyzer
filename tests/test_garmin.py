@@ -147,13 +147,7 @@ def test_health_uses_installed_sdk_wrappers_and_shared_auth_with_allowlisted_fie
             response(200, json.dumps([{"rowing": {"calendarDate": iso, "vo2MaxValue": 52}}])),
             response(
                 200,
-                json.dumps(
-                    {
-                        "dailyWeightSummaries": [
-                            {"summaryDate": iso, "latestWeight": {"weight": 74300}}
-                        ]
-                    }
-                ),
+                json.dumps([{"calendarDate": iso, "weight": 74300, "bmi": 22}]),
             ),
             response(200, json.dumps({"calendarDate": {"localDate": iso}, "restingHeartRate": 46})),
             response(200, json.dumps([{"date": iso, "charged": 55}])),
@@ -183,7 +177,7 @@ def test_health_uses_installed_sdk_wrappers_and_shared_auth_with_allowlisted_fie
         f"/hrv-service/hrv/daily/{iso}/{iso}",
         "/sleep-service/sleep/dailySleepSummariesByDate",
         f"/metrics-service/metrics/maxmet/daily/{iso}/{iso}",
-        f"/weight-service/weight/range/{iso}/{iso}",
+        f"/weight-service/weight/all/{iso}/{iso}",
         "/wellness-service/wellness/dailyHeartRate",
         "/wellness-service/wellness/bodyBattery/reports/daily",
         f"/wellness-service/wellness/daily/spo2acclimation/{iso}",
@@ -192,8 +186,45 @@ def test_health_uses_installed_sdk_wrappers_and_shared_auth_with_allowlisted_fie
         value in caplog.text
         for value in ("ignored-secret-response", "omitted-name", "synthetic-key")
     )
-    weight_call = next(call for call in calls if "/weight-service/" in call.url)
-    assert parse_qs(urlsplit(weight_call.url).query) == {"includeAll": ["true"]}
+
+
+@pytest.mark.parametrize(("status", "body"), [(200, "[]"), (404, "")])
+def test_weight_falls_back_to_daily_summaries(synthetic_key, monkeypatch, status, body):
+    day = START.date()
+    iso = day.isoformat()
+    source, calls = fake_garmin(
+        synthetic_key.parent,
+        monkeypatch,
+        [
+            response(200, jwt(time() + 9000)),
+            response(status, body),
+            response(
+                200,
+                json.dumps(
+                    {"dailyWeightSummaries": [{"summaryDate": iso, "latestWeight": {"weight": 74}}]}
+                ),
+            ),
+        ],
+    )
+    assert source.health("weight", day, day)[iso]["values"] == {"weight_kg": 74}
+    assert [urlsplit(call.url).path for call in calls[1:]] == [
+        f"/weight-service/weight/all/{iso}/{iso}",
+        f"/weight-service/weight/range/{iso}/{iso}",
+    ]
+    assert parse_qs(urlsplit(calls[-1].url).query) == {"includeAll": ["true"]}
+
+
+def test_weight_obeys_garmin_backoff_without_another_request(synthetic_key, monkeypatch):
+    day = START.date()
+    source, calls = fake_garmin(
+        synthetic_key.parent,
+        monkeypatch,
+        [response(200, jwt(time() + 9000)), response(429, "", **{"Retry-After": "47"})],
+    )
+    with pytest.raises(AppError) as error:
+        source.health("weight", day, day)
+    assert error.value.status == 429
+    assert len(calls) == 2
 
 
 def test_retry_5xx_and_429_cooldown(synthetic_key, monkeypatch):

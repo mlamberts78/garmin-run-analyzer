@@ -125,7 +125,6 @@ TIMESTAMPS = {
     "hrv": {"hrv_summary_created": "createTimeStamp"},
     "sleep": {"sleep_start": "sleepStartTimestampGMT", "sleep_end": "sleepEndTimestampGMT"},
     "pulse_ox": {"spo2_report_latest": "latestSpO2TimestampGMT"},
-    "weight": {"weight_measured_at": "timestampGMT"},
 }
 SERIES = {
     "heart_rate": (
@@ -246,6 +245,44 @@ def last_weigh_in(summary: dict[str, Any]) -> dict[str, Any]:
     return max(dated, key=lambda pair: pair[0])[1] if dated else {}
 
 
+def normalize_weights(
+    raw: object, start: date, end: date, zone: ZoneInfo
+) -> dict[str, dict[str, Any]]:
+    reports: dict[str, dict[str, Any]] = {}
+    latest: dict[str, datetime] = {}
+    for row in rows_for("weight", raw):
+        if not isinstance(row, dict):
+            raise AppError("invalid_health_response")
+        daily = "summaryDate" in row
+        measurement = last_weigh_in(row) if daily else row
+        kg = weight_kg(measurement.get("weight"))
+        if kg is None:
+            continue
+        at = timestamp(measurement.get("timestampGMT"))
+        calendar = row.get("summaryDate" if daily else "calendarDate")
+        if calendar is None and at is not None and not daily:
+            calendar = at.astimezone(zone).date().isoformat()
+        if not isinstance(calendar, str) or len(calendar) != 10:
+            raise AppError("invalid_health_date")
+        try:
+            day = date.fromisoformat(calendar)
+        except ValueError:
+            raise AppError("invalid_health_date") from None
+        if not start <= day <= end:
+            continue
+        key = day.isoformat()
+        if key in reports and (at is None or (key in latest and at <= latest[key])):
+            continue
+        if at is not None:
+            latest[key] = at
+        reports[key] = {
+            "values": {"weight_kg": rounded(kg)},
+            "timestamps": {"weight_measured_at": at.isoformat()} if at is not None else {},
+            "series": {},
+        }
+    return reports
+
+
 def sampled_values(dataset: str, row: dict[str, Any], day: date, zone: ZoneInfo) -> dict[str, Any]:
     array_key, descriptor_key, name_key, index_key, value_key, unit, low, high = SERIES[dataset]
     raw = row.get(array_key)
@@ -284,6 +321,8 @@ def sampled_values(dataset: str, row: dict[str, Any], day: date, zone: ZoneInfo)
 def normalize_health(
     dataset: str, raw: object, start: date, end: date, zone: ZoneInfo
 ) -> dict[str, dict[str, Any]]:
+    if dataset == "weight":
+        return normalize_weights(raw, start, end, zone)
     if dataset == "hrv_night":
         day = field(raw, "hrvSummary.calendarDate")
         if day == start.isoformat() and (end_time := timestamp(field(raw, "sleepEndTimestampGMT"))):
@@ -318,12 +357,7 @@ def normalize_health(
                 values[f"vo2_max_{sport}"] = rounded(value)
             return
         for name, spec in METRIC_GROUPS[dataset].items():
-            raw_value = field(row, spec.key)
-            value = (
-                weight_kg(raw_value)
-                if dataset == "weight"
-                else number(raw_value, spec.low, spec.high)
-            )
+            value = number(field(row, spec.key), spec.low, spec.high)
             if value is not None:
                 values[name] = rounded(value)
         if (
@@ -359,9 +393,6 @@ def normalize_health(
             for sport in VO2_TYPES:
                 if isinstance(item := row.get(sport), dict):
                     add(item, item.get("calendarDate"), sport)
-        elif dataset == "weight":
-            if measurement := last_weigh_in(row):
-                add(measurement, row.get("summaryDate"))
         else:
             if (
                 dataset == "daily_summary"

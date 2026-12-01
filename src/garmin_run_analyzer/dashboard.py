@@ -195,39 +195,23 @@ def layout(title: str, body: str) -> str:
 <title>{text(title)} · Garmin Run Analyzer</title><link rel="stylesheet" href="/dashboard.css"></head>
 <body><a class="skip" href="#main">Skip to content</a><header class="top"><div class="shell">
 <a class="brand" href="/"><span class="mark" aria-hidden="true">G</span> Garmin Run Analyzer</a>
-<nav aria-label="Main navigation"><a href="/"{' aria-current="page"' if title == "Overview" else ""}>Activities</a>
-<a href="/summary"{' aria-current="page"' if title == "Training summary" else ""}>Summary</a>
-<a href="/health"{' aria-current="page"' if title == "Health" else ""}>Health</a></nav>
+<nav aria-label="Main navigation"><a href="/"{' aria-current="page"' if title == "Activities" else ""}>Activities</a>
+<a href="/summary"{' aria-current="page"' if title == "Training summary" else ""}>Training</a>
+<a href="/health"{' aria-current="page"' if title == "Health" else ""}>Health</a>
+<a href="/status"{' aria-current="page"' if title == "Status" else ""}>Status</a></nav>
 </div></header>
 <main id="main" class="shell">{body}</main><footer class="shell">Data provided by Garmin. Derived values calculated locally.</footer>
 </body></html>"""
 
 
-def overview(
-    config: Config,
-    status: dict[str, Any],
-    page: int,
-    csrf: str,
-    feedback: str,
-    *,
-    page_size: int,
-    data_quality: str,
-) -> str:
+def system_status(config: Config, status: dict[str, Any], csrf: str, feedback: str) -> str:
     zone = ZoneInfo(config.timezone)
-    runs = []
     summary_count = 0
     activity_summary_count = 0
-    latest = None
-    weeks = ""
     if status["initialized"]:
         with open_store(config.data) as store:
-            runs = store.recent_activities(
-                page_size + 1, (page - 1) * page_size, data_quality, include_other=True
-            )
             summary_count = store.enrichable_count()
             activity_summary_count = store.activity_enrichable_count()
-            latest = store.latest_run_state()
-            weeks = weekly_overview(store, zone)
     condition = status["worker"] if status["initialized"] else "bootstrap_required"
     tone = "good" if condition == "healthy" else "caution"
     counts, requests = status["counts"], status["requests"]
@@ -275,6 +259,45 @@ def overview(
             for item in status["recent_errors"]
         ]
         problems += f'<details class="panel errors"><summary>Recent errors ({len(errors)})</summary>{table(("Time", "Stage", "Error"), errors)}</details>'
+    action = ""
+    if requests["details"]:
+        action = '<p class="muted" role="status">Historical details requested. Waiting for the worker to start.</p>'
+    elif summary_count or activity_summary_count:
+        label = "Fetch activity details" if activity_summary_count else "Fetch run details"
+        action = f'''<form method="post" action="/enrich">
+<input type="hidden" name="csrf" value="{text(csrf)}">
+<button type="submit">{label} ({summary_count + activity_summary_count})</button></form>
+<p class="muted">Retrieve available laps and recording samples for historical summaries.</p>'''
+    if counts["awaiting_details"]:
+        action += f'<p class="muted" role="status">Historical runs awaiting details: {counts["awaiting_details"]}. Open a run for its status.</p>'
+    message = f'<p class="message" role="status">{text(feedback)}</p>' if feedback else ""
+    return layout(
+        "Status",
+        '<div class="heading"><h1>Status &amp; imports</h1><a class="button secondary" href="/status">Refresh</a></div>'
+        f'{message}<section class="cards" aria-label="Analyzer status">{summary}</section>{problems}'
+        f"{history_panel(status, csrf, zone, action)}",
+    )
+
+
+def overview(
+    config: Config,
+    status: dict[str, Any],
+    page: int,
+    csrf: str,
+    feedback: str,
+    *,
+    page_size: int,
+    data_quality: str,
+) -> str:
+    zone = ZoneInfo(config.timezone)
+    runs = []
+    latest = None
+    if status["initialized"]:
+        with open_store(config.data) as store:
+            runs = store.recent_activities(
+                page_size + 1, (page - 1) * page_size, data_quality, include_other=True
+            )
+            latest = store.latest_run_state()
     rows = []
     for run in runs[:page_size]:
         data = json.loads(run["metrics"])
@@ -316,30 +339,17 @@ def overview(
         if previous or following
         else ""
     )
-    action = ""
-    if requests["details"]:
-        action = '<p class="muted" role="status">Historical details requested. Waiting for the worker to start.</p>'
-    elif summary_count or activity_summary_count:
-        label = "Fetch activity details" if activity_summary_count else "Fetch run details"
-        action = f'''<form method="post" action="/enrich">
-<input type="hidden" name="csrf" value="{text(csrf)}">
-<button type="submit">{label} ({summary_count + activity_summary_count})</button></form>
-<p class="muted">Retrieve available laps and recording samples for historical summaries.</p>'''
-    if counts["awaiting_details"]:
-        action += f'<p class="muted" role="status">Historical runs awaiting details: {counts["awaiting_details"]}. Open a run for its status.</p>'
     message = f'<p class="message" role="status">{text(feedback)}</p>' if feedback else ""
     quality_options = select_options(DATA_FILTERS.items(), data_quality)
     size_options = select_options(((size, str(size)) for size in PAGE_SIZES), page_size)
-    imports = history_panel(status, csrf, zone, action)
     return layout(
-        "Overview",
-        f"""<div class="heading"><h1>Training overview</h1><a class="button secondary" href="/?page={page}&amp;{view}">Refresh</a></div>
+        "Activities",
+        f"""<div class="heading"><h1>Activities</h1><a class="button secondary" href="/?page={page}&amp;{view}">Refresh</a></div>
 {message}{latest_panel(latest, status, csrf, zone)}
-<section class="cards" aria-label="Analyzer status">{summary}</section>{problems}
-{weeks}{imports}<section class="panel activity"><div class="heading"><h2>Recent activities</h2>
+<section class="panel activity"><div class="heading"><h2>Recent activities</h2>
 <form class="controls" method="get" action="/"><label>Data <select name="quality">{quality_options}</select></label>
 <label>Rows <select name="size">{size_options}</select></label><button class="secondary" type="submit">Apply</button></form></div>
-{recent}{pagination}</section>""",
+{recent}{pagination}<p class="muted"><a href="/status#garmin-imports">Import history or fetch details in bulk</a></p></section>""",
     )
 
 
@@ -556,11 +566,14 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
     summary = None
     backoff = ""
     ready = False
+    latest_weight = None
     sessions: list[sqlite3.Row] = []
     if (config.data / "analyzer.sqlite3").is_file():
         with open_store(config.data) as store:
             ready = store.meta("initialized") is not None
             cache = read_health_cache(store, config.timezone, start, end)
+            if metric in ("", "weight_kg"):
+                latest_weight = store.latest_weight(config.timezone, end.isoformat())
             summary = json.loads(store.meta("health_sync_result") or "null")
             backoff = retry_time(store.garmin_retry_at(), zone)
             if metric:
@@ -601,6 +614,23 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
     status = (
         f'<p class="muted health-status" role="status">{text(" ".join(notes))}</p>' if notes else ""
     )
+
+    weight = ""
+    if metric in ("", "weight_kg"):
+        weight_link = text(health_url(end, days, "weight_kg"))
+        heading = "Latest saved weigh-in"
+        if not metric:
+            heading = f'<a href="{weight_link}">{heading}</a>'
+        if latest_weight is not None:
+            reading = health_value(latest_weight["weight_kg"], "kg")
+            measured_day = date.fromisoformat(latest_weight["day"])
+            reading_url = text(health_url(measured_day, days, "weight_kg"))
+            weight_note = (
+                "No weigh-in is saved for the selected date." if measured_day != end else ""
+            )
+            weight = f'<section class="panel"><h2>{heading}</h2><p class="card-value">{reading}</p><p class="muted"><a href="{reading_url}">{measured_day.isoformat()}</a> {weight_note}</p></section>'
+        else:
+            weight = f'<section class="panel"><h2>{heading}</h2><p class="muted">No weigh-in is saved on or before the selected date.</p></section>'
 
     panels = ""
     if values:
@@ -684,14 +714,22 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
         else ""
     )
     hidden_metric = f'<input type="hidden" name="metric" value="{text(metric)}">' if metric else ""
+    content = f"{weight}{panels}{trends}"
+    if metric:
+        content = f"{weight}{selected}"
+    back = (
+        f'<a class="back" href="{text(health_url(end, days))}">All health measurements</a>'
+        if metric
+        else ""
+    )
     return layout(
         "Health",
-        f'''<div class="heading"><h1>Health &amp; recovery</h1><a class="button secondary" href="{text(health_url(end, days, metric))}">Refresh</a></div>
+        f'''{back}<div class="heading"><h1>Health &amp; recovery</h1><a class="button secondary" href="{text(health_url(end, days, metric))}">Refresh</a></div>
 <section class="panel"><div class="heading health-controls"><form class="controls" action="/health">
 {hidden_metric}
 <label>Date <input type="date" name="date" value="{end.isoformat()}" max="{today.isoformat()}" required></label>
 <label>History <select name="days">{options}</select></label><button class="secondary" type="submit">View</button></form>{sync}</div>{status}</section>
-{selected}{panels}{trends}<p class="muted">The Garmin Personal API does not expose {text(unsupported)}.</p><script src="/dashboard.js" defer></script>''',
+{content}<p class="muted">The Garmin Personal API does not expose {text(unsupported)}.</p><script src="/dashboard.js" defer></script>''',
     )
 
 
@@ -713,7 +751,7 @@ def history_panel(status: dict[str, Any], csrf: str, zone: ZoneInfo, details: st
         )
         note = f"{note} {outcome} · {when}".strip()
     options = select_options(((days, f"{days} days") for days in HISTORY_WINDOWS), 90)
-    return f'''<section class="panel"><h2>Garmin imports</h2><div class="import-tools">
+    return f'''<section class="panel" id="garmin-imports"><h2>Garmin imports</h2><div class="import-tools">
 <div><h3>Import history</h3><form class="controls" method="post" action="/history">
 <input type="hidden" name="csrf" value="{text(csrf)}"><label>Period <select name="days">{options}</select></label>
 <button type="submit">Import activities</button></form>
@@ -1025,6 +1063,7 @@ def period_detail(
     initialized: bool,
     health_pending: bool,
     sync_result: dict[str, Any] | None,
+    weeks: str,
 ) -> str:
     groups: dict[str, list[dict[str, Any]]] = {}
     sessions = []
@@ -1073,11 +1112,14 @@ def period_detail(
     totals = "".join(
         f"<div><dt>{text(label)}</dt><dd>{text(value)}</dd></div>" for label, value in headline
     )
-    activity_content = (
+    activity_totals = (
         f'<section class="panel"><h2>Training totals</h2><dl class="metrics">{totals}</dl></section>'
-        f'<section class="panel"><h2>By sport</h2>{summary}</section><section class="panel"><h2>Activities</h2>{details}</section>'
+        f'<section class="panel"><h2>By sport</h2>{summary}</section>'
         if sessions
         else '<p class="panel empty">No stored activities for this period.</p>'
+    )
+    activity_details = (
+        f'<section class="panel"><h2>Activities</h2>{details}</section>' if sessions else ""
     )
     by_date = ""
     if period != "day":
@@ -1110,8 +1152,10 @@ def period_detail(
 <nav class="pagination" aria-label="Summary periods"><a href="{text(summary_url(period, previous_date(start, 1)))}">Previous</a>{next_link}</nav></section>'''
     return layout(
         "Training summary",
-        f'<h1 class="heading">{text(period_label)}</h1>{controls}{zone_summary(activities, pending, csrf, period, start, backoff, initialized)}'
-        f"{summary_health(cache, period, start, latest, csrf, initialized, health_pending, backoff, sync_result)}{by_date}{activity_content}",
+        f'<h1 class="heading">{text(period_label)}</h1>{controls}{activity_totals}'
+        f"{zone_summary(activities, pending, csrf, period, start, backoff, initialized)}"
+        f"{summary_health(cache, period, start, latest, csrf, initialized, health_pending, backoff, sync_result)}"
+        f"{by_date}{activity_details}{weeks}",
     )
 
 
@@ -1670,6 +1714,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.show_summary(
                     query.get("period", ["week"])[0], query.get("date", [today.isoformat()])[0]
                 )
+            elif route.path == "/status":
+                query = parse_qs(route.query)
+                feedback = ""
+                if query.get("details") == ["queued"]:
+                    feedback = "Details queued. Refresh to check progress."
+                elif query.get("history") == ["queued"]:
+                    feedback = "History import requested. Refresh to check progress."
+                self.reply(
+                    system_status(
+                        self.server.config, self.server.status(), self.server.csrf, feedback
+                    )
+                )
             elif route.path == "/":
                 query = parse_qs(route.query)
                 page = query.get("page", ["1"])[0]
@@ -1684,14 +1740,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.not_found()
                     return
                 feedback = (
-                    "Details queued. Refresh to check progress."
-                    if query.get("details") == ["queued"]
+                    "Garmin sync requested. Refresh to check progress."
+                    if query.get("sync") == ["queued"]
                     else ""
                 )
-                if query.get("history") == ["queued"]:
-                    feedback = "History import requested. Refresh to check progress."
-                if query.get("sync") == ["queued"]:
-                    feedback = "Garmin sync requested. Refresh to check progress."
                 self.reply(
                     overview(
                         self.server.config,
@@ -1807,6 +1859,7 @@ class Handler(BaseHTTPRequestHandler):
         backoff = ""
         sync_result = None
         initialized = False
+        weeks = ""
         last_day = min(today, end - timedelta(days=1))
         if (config.data / "analyzer.sqlite3").is_file():
             with open_store(config.data) as store:
@@ -1818,6 +1871,8 @@ class Handler(BaseHTTPRequestHandler):
                 backoff = retry_time(store.garmin_retry_at(), zone)
                 sync_result = json.loads(store.meta("health_sync_result") or "null")
                 initialized = store.meta("initialized") is not None
+                if initialized and period == "week":
+                    weeks = weekly_overview(store, zone)
         pending = sum(
             zone_request_path(config.data, row["id"]).is_file()
             or training_request_path(config.data, row["id"]).is_file()
@@ -1842,6 +1897,7 @@ class Handler(BaseHTTPRequestHandler):
                 initialized,
                 health_pending,
                 sync_result,
+                weeks,
             )
         )
 
@@ -1975,7 +2031,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not any((data / name).is_file() for name in (ENRICHMENT_REQUEST, ENRICHMENT_CLAIM)):
             atomic_write(data / ENRICHMENT_REQUEST, "")
-        self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/?details=queued"})
+        self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/status?details=queued"})
 
     def request_history(self, days: str) -> None:
         if days not in {str(period) for period in HISTORY_WINDOWS}:
@@ -1992,7 +2048,7 @@ class Handler(BaseHTTPRequestHandler):
         request = history_request_path(data, int(days))
         if not request.is_file():
             atomic_write(request, "")
-        self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/?history=queued"})
+        self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/status?history=queued"})
 
     def request_sync(self) -> None:
         data = self.server.config.data
