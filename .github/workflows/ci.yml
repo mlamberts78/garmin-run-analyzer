@@ -111,9 +111,12 @@ jobs:
                           assert {tool.name for tool in tools.tools} == {
                               "get_latest_run", "list_recent_runs", "list_recent_activities", "get_run",
                               "get_daily_health", "get_health_history", "get_recovery_status", "get_training_context",
+                              "list_planned_workouts",
                           }
                           result = await session.call_tool("list_recent_runs", {"limit": 1})
                           assert result.structuredContent["runs"][0]["partial"] is True
+                          plan = await session.call_tool("list_planned_workouts", {})
+                          assert plan.structuredContent["status"] == "not_configured"
 
           asyncio.run(check())
           PY

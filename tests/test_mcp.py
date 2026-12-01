@@ -173,7 +173,14 @@ def test_concurrent_latest_calls_share_the_live_result(tmp_path, monkeypatch):
 
 
 def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, monkeypatch):
-    config = Config(data=tmp_path)
+    calendar_url = "https://connect.garmin.com/modern/calendar/export/synthetic-calendar-token"
+    config = Config(data=tmp_path, calendar_url=calendar_url)
+    upcoming = (NOW + timedelta(days=1)).strftime("%Y%m%d")
+    feed = (
+        f"BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:{upcoming}\n"
+        "SUMMARY:Threshold\nDESCRIPTION:Private calendar notes\nEND:VEVENT\nEND:VCALENDAR"
+    ).encode()
+    monkeypatch.setattr("garmin_run_analyzer.calendar_feed.fetch_calendar", lambda _: feed)
     source = FakeGarmin()
     source.runs.extend(
         [
@@ -220,8 +227,22 @@ def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, mo
                     "get_health_history",
                     "get_recovery_status",
                     "get_training_context",
+                    "list_planned_workouts",
                 }
                 assert all(tool.annotations and tool.annotations.readOnlyHint for tool in tools)
+                assert (await session.call_tool("list_planned_workouts", {"days": 31})).isError
+                plan = (
+                    await session.call_tool("list_planned_workouts", {"days": 7})
+                ).structuredContent
+                assert plan["status"] == "available"
+                assert plan["entries"] == [
+                    {"date": (NOW + timedelta(days=1)).date().isoformat(), "title": "Threshold"}
+                ]
+                assert all(
+                    value not in json.dumps(plan)
+                    for value in (calendar_url, "Private calendar notes")
+                )
+                assert last_mcp_report(tmp_path) is None
                 invalid = await session.call_tool("list_recent_runs", {"limit": 21})
                 assert invalid.isError
                 recent = await session.call_tool("list_recent_activities", {"limit": 3})

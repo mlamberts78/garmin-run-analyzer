@@ -49,6 +49,7 @@ services:
     environment:
       <<: *settings
       DASHBOARD_PASSWORD: ""
+      GARMIN_CALENDAR_URL: ${GARMIN_CALENDAR_URL:-}
     ports:
       - "2000:2000"
     pids_limit: 32
@@ -62,6 +63,7 @@ services:
       <<: *settings
       GARMIN_API_KEY: *garmin-api-key
       MCP_ACCESS_TOKEN: ${MCP_ACCESS_TOKEN:-}
+      GARMIN_CALENDAR_URL: ${GARMIN_CALENDAR_URL:-}
     networks: [mcp-link]
     pids_limit: 64
     mem_limit: 768m

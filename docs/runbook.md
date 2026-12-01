@@ -64,6 +64,20 @@ Select a measurement to open its history. Use the date links or chart points to 
 
 On an activity, select **Fetch training analysis** and refresh the page after the worker finishes. Time in each zone uses valid, timed heart rate samples and the current Garmin sport profile (or the configured default). The report shows its zone lookup time and sample coverage. Workout comparisons show plan steps and any FIT laps linked by the recorded workout step index. Automatic laps lacking a matching index are left out of the comparison. A FIT file or Garmin workout may be unavailable for an activity, including on earlier imports. Refresh a queued request to see progress or Garmin backoff.
 
+## Upcoming Garmin workouts
+
+1. In Garmin Connect on the web, open **Calendar → ⋯ → Publish Calendar** and copy the export URL. Treat the URL like a password because anyone with the link can read the published entries. [Garmin calendar sharing](https://support.garmin.com/en-CA/?faq=UVAoDoRAgl1d75WQc4aGEA)
+2. Set `GARMIN_CALENDAR_URL` to that URL in the ignored `.env` file next to your local `docker-compose.yml`.
+3. If you already have a local Compose file, add the following line under `environment:` for both the `dashboard` and `mcp` services. The example Compose file already includes it.
+
+   ```yaml
+   GARMIN_CALENDAR_URL: ${GARMIN_CALENDAR_URL:-}
+   ```
+
+4. Run `docker compose config --quiet` and `docker compose up -d --build`. Open **Training** on the current week to see the upcoming seven days, including today. Refresh the existing ChatGPT connection to discover `list_planned_workouts`. [Refresh the ChatGPT connection](mcp.md#refresh-an-existing-garmin-connection)
+
+Garmin publishes up to 30 days of scheduled workouts and events. The analyzer reads dates and titles. Run Coach entries appear when Garmin includes them in the export. For workout steps and targets, use Garmin Connect. Each service refreshes the feed on demand after five minutes. Following a failed refresh, the previous snapshot can appear with its fetch time for up to one day. The calendar URL stays in the server configuration. Calendar data is cached in memory.
+
 ## Calendar summaries
 
 Open **Training** and select **Day**, **Week** or **Month**. Select a date to choose its calendar period. Weeks start on Monday in the configured time zone. Activities count toward the date they started. The summary includes all stored sports, run distance, timer time, elevation gain, training load and links to individual activities. Daily totals link to the corresponding **Day** view.

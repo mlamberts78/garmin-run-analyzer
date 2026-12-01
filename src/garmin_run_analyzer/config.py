@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -45,6 +45,7 @@ class Config:
     grace: int = 21600
     batch: int = 8
     bin_seconds: int = 60
+    calendar_url: str = field(default="", repr=False)
 
     @classmethod
     def load(cls) -> Config:
@@ -66,6 +67,7 @@ class Config:
             grace=integer("IMPORT_GRACE_SECONDS", 21600, 0, 604800),
             batch=integer("BATCH_SIZE", 8, 1, 100),
             bin_seconds=integer("BIN_SECONDS", 60, 15, 3600),
+            calendar_url=env.get("GARMIN_CALENDAR_URL", "").strip(),
         )
         if cfg.overlap > cfg.lookback:
             raise AppError("overlap_exceeds_lookback")

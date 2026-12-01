@@ -68,14 +68,39 @@ def request(server, path, *, password=True, host="127.0.0.1:2000", body=None, or
     return int(headers.split()[1]), headers, content
 
 
-def configure(tmp_path, monkeypatch):
+def configure(tmp_path, monkeypatch, *, calendar_url=""):
     monkeypatch.setattr(Dashboard, "server_bind", lambda _: None)
     monkeypatch.setattr(Dashboard, "server_activate", lambda _: None)
     secret = tmp_path / "dashboard_password"
     secret.write_text("synthetic-dashboard-password")
     secret.chmod(0o600)
-    config = Config(data=tmp_path, secrets=tmp_path)
+    config = Config(data=tmp_path, secrets=tmp_path, calendar_url=calendar_url)
     return Dashboard(("127.0.0.1", 0), config, lambda: {**read_status(config), "worker": "healthy"})
+
+
+def test_training_shows_upcoming_calendar_entries_to_authenticated_users(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 1, 13, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    calls = []
+
+    def fetch(url):
+        calls.append(url)
+        return (
+            b"BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART:20261202\n"
+            b"SUMMARY:<em>Threshold</em>\nDESCRIPTION:Private notes\nEND:VEVENT\nEND:VCALENDAR"
+        )
+
+    monkeypatch.setattr("garmin_run_analyzer.calendar_feed.fetch_calendar", fetch)
+    url = "https://connect.garmin.com/modern/calendar/export/synthetic-calendar-token"
+    with configure(tmp_path, monkeypatch, calendar_url=url) as server:
+        assert request(server, "/summary", password=False)[0] == 401
+        assert "Upcoming Garmin workouts" not in request(server, "/summary?date=2026-11-20")[2]
+        assert calls == []
+        code, _, page = request(server, "/summary")
+        assert code == 200 and "Upcoming Garmin workouts" in page
+        assert "2026-12-02</td><td>&lt;em&gt;Threshold&lt;/em&gt;" in page
+        assert url not in page and "Private notes" not in page
+        assert request(server, "/summary")[0] == 200 and calls == [url]
 
 
 def test_dashboard_run_details_and_download(tmp_path, monkeypatch):

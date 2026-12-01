@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 from .analysis import comparable_pace
+from .calendar_feed import CalendarFeed
 from .config import AppError, Config
 from .health import Cache, calendar_days, fresh, previous_date, read_health_cache
 from .health_data import DATASETS, UNSUPPORTED_METRICS, metric_definitions
@@ -1048,6 +1049,26 @@ def summary_health(
 <div class="summary-actions"><a href="/health?date={end.isoformat()}">Health details</a>{action}</div></div>{status_view}{content}</section>"""
 
 
+def planned_workouts(report: dict[str, Any]) -> str:
+    status = report["status"]
+    notes = []
+    if status == "unavailable":
+        details = ", ".join(report["warnings"])
+        notes.append(f"The Garmin calendar could not be read{f' ({details})' if details else ''}.")
+    elif status == "stale":
+        notes.append("The latest refresh failed. Showing the previous calendar snapshot.")
+    if report["fetched_at"] and status in {"available", "stale"}:
+        checked = clock_time(report["fetched_at"], ZoneInfo(report["timezone"]))
+        notes.append(f"Calendar checked {checked}.")
+    rows = [(text(entry["date"]), text(entry["title"])) for entry in report["entries"]]
+    if not rows and status in {"available", "stale"}:
+        notes.append("No entries were published for this period.")
+    note = f'<p class="muted">{text(" ".join(notes))}</p>' if notes else ""
+    dates = f"{report['start_date']} to {report['end_date']}"
+    entries = table(("Date", "Workout or event"), rows) if rows else ""
+    return f'<section class="panel"><h2>Upcoming Garmin workouts</h2><p class="muted">{text(dates)}</p>{entries}{note}</section>'
+
+
 def period_detail(
     period: str,
     start: date,
@@ -1064,6 +1085,7 @@ def period_detail(
     health_pending: bool,
     sync_result: dict[str, Any] | None,
     weeks: str,
+    planned: str,
 ) -> str:
     groups: dict[str, list[dict[str, Any]]] = {}
     sessions = []
@@ -1152,7 +1174,7 @@ def period_detail(
 <nav class="pagination" aria-label="Summary periods"><a href="{text(summary_url(period, previous_date(start, 1)))}">Previous</a>{next_link}</nav></section>'''
     return layout(
         "Training summary",
-        f'<h1 class="heading">{text(period_label)}</h1>{controls}{activity_totals}'
+        f'<h1 class="heading">{text(period_label)}</h1>{controls}{activity_totals}{planned}'
         f"{zone_summary(activities, pending, csrf, period, start, backoff, initialized)}"
         f"{summary_health(cache, period, start, latest, csrf, initialized, health_pending, backoff, sync_result)}"
         f"{by_date}{activity_details}{weeks}",
@@ -1616,6 +1638,7 @@ class Dashboard(ThreadingHTTPServer):
     ):
         self.config = config
         self.status = status
+        self.calendar = CalendarFeed(config, utcnow)
         password = config.secret("dashboard_password")
         self.auth = b"Basic " + base64.b64encode(f"analyzer:{password}".encode())
         self.csrf = secrets.token_hex(32)
@@ -1881,6 +1904,11 @@ class Handler(BaseHTTPRequestHandler):
         health_pending = health_request_path(
             config.data, last_day, (last_day - start).days + 1
         ).is_file()
+        planned = (
+            planned_workouts(self.server.calendar.upcoming())
+            if config.calendar_url and start <= today < end
+            else ""
+        )
         self.reply(
             period_detail(
                 period,
@@ -1898,6 +1926,7 @@ class Handler(BaseHTTPRequestHandler):
                 health_pending,
                 sync_result,
                 weeks,
+                planned,
             )
         )
 
