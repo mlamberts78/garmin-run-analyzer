@@ -4426,7 +4426,7 @@ class Handler(BaseHTTPRequestHandler):
                 max_num_fields=8
                 if planner
                 else 4
-                if self.path == "/health/sync"
+                if self.path in {"/health/sync", "/summary/zones"}
                 else 3
                 if self.path.startswith("/summary/")
                 else 2,

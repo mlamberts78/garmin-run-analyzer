@@ -908,7 +908,19 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
         assert "Aeroob trainingseffect</td><td>—</td><td>—</td><td>0 van 1" in day
         assert request(server, month_url, peer="8.8.8.8")[0] == 403
         assert request(server, "/summary?period=year")[0] == 200
-        form = {"csrf": server.csrf, "period": "week", "date": "2026-11-30"}
+        zone_form = re.search(
+            r'<form method="post" action="/summary/zones">(.*?)</form>', week, re.DOTALL
+        )
+        assert zone_form is not None
+        form = dict(
+            re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', zone_form[1])
+        )
+        assert form == {
+            "csrf": server.csrf,
+            "period": "week",
+            "date": "2026-11-30",
+            "from": "2026-11-30",
+        }
         assert (
             request(server, "/summary/zones", body=form, origin="http://outside.invalid")[0] == 403
         )
@@ -918,7 +930,7 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
             tmp_path
         )
         assert not zone_request_path(tmp_path, 102).exists()
-        month_form = {**form, "period": "month"}
+        month_form = {"csrf": server.csrf, "period": "month", "date": "2026-11-30"}
         assert request(server, "/summary/health", body=month_form)[0] == 303
         health = health_request_path(tmp_path, datetime(2026, 11, 30).date(), 30)
         assert health.read_text() == "missing" and (
@@ -1255,8 +1267,20 @@ def test_friel_summary_uses_running_time_and_activity_load_uses_all_sports(tmp_p
         day = request(server, "/summary?period=day&date=2026-12-02")[2]
         assert "Z2 Duur" in day and "Onvoldoende gegevens voor advies" not in day
         assert not list(tmp_path.glob(".zone-request-*"))
-        form = {"csrf": server.csrf, "period": "month", "date": "2026-12-01"}
-        assert request(server, "/summary/zones", body=form)[0] == 303
+        custom = request(server, "/summary?period=custom&date=2026-12-02&from=2026-12-01")[2]
+        zone_form = re.search(
+            r'<form method="post" action="/summary/zones">(.*?)</form>', custom, re.DOTALL
+        )
+        assert zone_form is not None
+        form = dict(
+            re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', zone_form[1])
+        )
+        code, headers, _ = request(server, "/summary/zones", body=form)
+        assert (
+            code == 303
+            and "Location: /summary?period=custom&date=2026-12-02&from=2026-12-01#zone-time"
+            in headers
+        )
         assert list(tmp_path.glob(".zone-request-*")) == [zone_request_path(tmp_path, 12)]
 
 
