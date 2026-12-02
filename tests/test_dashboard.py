@@ -315,7 +315,7 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
                 "daily_summary": {"steps": 0, "body_battery_latest": 67},
                 "hrv": {"hrv_nightly_average": 46},
                 "sleep": {"sleep_duration": 27300},
-                "weight": {"weight_kg": 73.4},
+                "weight": {"weight_kg": 73.4, "body_fat_pct": 18.5, "muscle_mass_kg": 32.6},
             }.get(dataset)
             return (
                 {end.isoformat(): {"values": values, "timestamps": {}, "series": {}}}
@@ -400,6 +400,12 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
         assert "Cache-Control: no-store" in headers and "Last check" in page
         assert "46 ms" in page and "0 steps" in page and "7h 35m" in page
         assert "73.4 kg" in page and "Weight" in page
+        assert "18.5 %" in page and "32.6 kg" in page
+        assert "Body composition" in page
+        for key, label in (("body_fat_pct", "Body fat"), ("muscle_mass_kg", "Muscle mass")):
+            assert f"metric={key}" in page
+            metric_page = request(server, f"/health?metric={key}")[2]
+            assert f"{label} history" in metric_page and "data-health-chart" in metric_page
         assert "data-health-chart" in page and "Daily readings" in page
         assert len(source.calls) == len(
             DATASETS

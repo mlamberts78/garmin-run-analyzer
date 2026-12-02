@@ -147,7 +147,17 @@ def test_health_uses_installed_sdk_wrappers_and_shared_auth_with_allowlisted_fie
             response(200, json.dumps([{"rowing": {"calendarDate": iso, "vo2MaxValue": 52}}])),
             response(
                 200,
-                json.dumps([{"calendarDate": iso, "weight": 74300, "bmi": 22}]),
+                json.dumps(
+                    [
+                        {
+                            "calendarDate": iso,
+                            "weight": 74300,
+                            "bodyFat": 18.5,
+                            "muscleMass": 32700,
+                            "bmi": 22,
+                        }
+                    ]
+                ),
             ),
             response(200, json.dumps({"calendarDate": {"localDate": iso}, "restingHeartRate": 46})),
             response(200, json.dumps([{"date": iso, "charged": 55}])),
@@ -163,7 +173,7 @@ def test_health_uses_installed_sdk_wrappers_and_shared_auth_with_allowlisted_fie
         },
         "sleep": {"sleep_score": 81},
         "vo2_max": {"vo2_max_rowing": 52},
-        "weight": {"weight_kg": 74.3},
+        "weight": {"weight_kg": 74.3, "body_fat_pct": 18.5, "muscle_mass_kg": 32.7},
         "heart_rate": {"resting_heart_rate": 46},
         "body_battery": {"body_battery_report_charged": 55},
         "pulse_ox": {"spo2_report_average": 99},
@@ -201,12 +211,23 @@ def test_weight_falls_back_to_daily_summaries(synthetic_key, monkeypatch, status
             response(
                 200,
                 json.dumps(
-                    {"dailyWeightSummaries": [{"summaryDate": iso, "latestWeight": {"weight": 74}}]}
+                    {
+                        "dailyWeightSummaries": [
+                            {
+                                "summaryDate": iso,
+                                "latestWeight": {"weight": 74, "bodyFat": 19, "muscleMass": 32},
+                            }
+                        ]
+                    }
                 ),
             ),
         ],
     )
-    assert source.health("weight", day, day)[iso]["values"] == {"weight_kg": 74}
+    assert source.health("weight", day, day)[iso]["values"] == {
+        "weight_kg": 74,
+        "body_fat_pct": 19,
+        "muscle_mass_kg": 32,
+    }
     assert [urlsplit(call.url).path for call in calls[1:]] == [
         f"/weight-service/weight/all/{iso}/{iso}",
         f"/weight-service/weight/range/{iso}/{iso}",

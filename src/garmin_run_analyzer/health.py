@@ -18,6 +18,7 @@ from .health_data import (
     DETAIL_DATASETS,
     HISTORY_DATASETS,
     UNSUPPORTED_METRICS,
+    WEIGH_IN_METRICS,
     metric_definitions,
 )
 from .normalize import pace, rounded
@@ -29,7 +30,7 @@ type Cache = dict[tuple[date, str], tuple[float, dict[str, Any] | None]]
 DAY = timedelta(days=1)
 MAX_HISTORY_DAYS = 90
 TREND_METRICS = (
-    "weight_kg",
+    *WEIGH_IN_METRICS,
     "hrv_nightly_average",
     "resting_heart_rate",
     "resting_or_min_heart_rate",
@@ -64,8 +65,13 @@ def read_health_cache(store: Store, timezone: str, start: date, end: date) -> Ca
     }
 
 
-def fresh(entry: tuple[float, dict[str, Any] | None], day: date, today: date, now: float) -> bool:
+def fresh(
+    entry: tuple[float, dict[str, Any] | None], dataset: str, day: date, today: date, now: float
+) -> bool:
     fetched, result = entry
+    if dataset == "weight" and result is not None and not result.get("body_composition_checked"):
+        # Refetch pre-upgrade weigh-ins while retaining their last known weight.
+        return False
     age = (today - day).days
     limit = 300 if age == 0 else 3600 if age == 1 else 7 * 86400
     if result is None:
@@ -222,7 +228,7 @@ class HealthReports:
                         day
                         for day in requested_days(dataset)
                         if (day, dataset) not in cache
-                        or not fresh(cache[day, dataset], day, today, now_s)
+                        or not fresh(cache[day, dataset], dataset, day, today, now_s)
                     ],
                     DATASETS[dataset].range_days,
                 )
@@ -265,7 +271,7 @@ class HealthReports:
                 status: dict[str, Any] = {"status": "unavailable" if wanted else "not_requested"}
                 if entry:
                     fetched, data = entry
-                    current = fresh(entry, day, today, self.clock().timestamp())
+                    current = fresh(entry, dataset, day, today, self.clock().timestamp())
                     status = {
                         "status": ("available" if current else "stale")
                         if data
@@ -363,6 +369,8 @@ class HealthReports:
                         warnings.add("missing_previously_recorded_health_data")
                         failures[day, dataset] = "missing_previously_recorded_health_data"
                         continue
+                    if dataset == "weight" and data is not None:
+                        data = {**data, "body_composition_checked": True}
                     cache[day, dataset] = (at, data)
                     records.append(
                         (self.config.timezone, key, dataset, at, compact(data) if data else None)
@@ -536,7 +544,7 @@ def partition_day(day: dict[str, Any], start: datetime, end: datetime | None) ->
         ("respiration_latest", ("respiration_latest",)),
         ("spo2_latest", ("spo2_latest",)),
         ("spo2_report_latest", ("spo2_report_latest",)),
-        ("weight_measured_at", ("weight_kg",)),
+        ("weight_measured_at", tuple(WEIGH_IN_METRICS)),
     ):
         if at := day["timestamps"].get(stamp):
             place({name: unknown.pop(name) for name in names if name in unknown}, at, stamp)

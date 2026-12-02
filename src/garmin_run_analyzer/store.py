@@ -472,7 +472,7 @@ class Store:
 
     def latest_weight(self, timezone: str, end: str) -> sqlite3.Row | None:
         return self.db.execute(
-            """SELECT day, json_extract(payload, '$.values.weight_kg') AS weight_kg
+            """SELECT day, payload
                FROM health_cache
                WHERE timezone=? AND day<=? AND dataset='weight'
                    AND json_extract(payload, '$.values.weight_kg') IS NOT NULL

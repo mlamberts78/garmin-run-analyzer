@@ -56,7 +56,7 @@ The page shows the available HRV, resting heart rate, sleep, Body Battery, stres
 
 Select a measurement to open its history. Use the date links or chart points to select a day. Nightly HRV shows the rolling average and available Garmin baseline limits. Sleep history shows phase duration per night. Heart rate and Body Battery show available timestamped readings and links to activities on that date.
 
-**Latest saved weigh-in** shows the most recent saved measurement on or before the selected date, together with its date. Select **Sync health** to fetch weigh-ins from the chosen period. The analyzer reads individual weigh-ins through the Garmin Personal API and checks the daily summaries if that endpoint is unavailable or returns no usable measurements. The weight chart shows the latest measurement for each day with a recorded weigh-in and leaves gaps on other days.
+**Latest saved weigh-in** shows the most recent saved measurement on or before the selected date, including body fat percentage and muscle mass when that weigh-in supplies them. Select **Sync health** to fetch weigh-ins from the chosen period. The analyzer reads individual weigh-ins through the Garmin Personal API and checks the daily summaries if that endpoint is unavailable or returns no usable measurements. **Body composition** links to history for weight, body fat and muscle mass. The charts leave gaps for measurements Garmin did not provide.
 
 ## Training comparisons
 
@@ -84,7 +84,7 @@ Open **Training** and select **Day**, **Week** or **Month**. Select a date to ch
 
 **Heart rate zone time** sums measured duration per zone from saved activity analyses. The coverage count shows which share of activities contributed. Expand **By Garmin zone profile** to see groups with the same sport profile and bpm thresholds. **Fetch zone time** queues the activities with missing coverage. The worker reuses the saved Garmin zone settings, reads the FIT recordings and keeps any saved workout comparison. Refresh the page to follow the queue. Garmin backoff can delay the remaining imports.
 
-**Sync health** fills the exact selected week or month through the current date. **All health measurements** lists available values and measured-day counts. Steps, step distance, active calories and intensity minutes are totaled. Weight, VO₂max and Garmin HRV reference values show their latest measurement within the period. Other numeric measurements show available-day averages. Open **Health details** for individual readings.
+**Sync health** fills the exact selected week or month through the current date. **All health measurements** lists available values and measured-day counts. Steps, step distance, active calories and intensity minutes are totaled. Weight, body fat, muscle mass, VO₂max and Garmin HRV reference values show their latest available measurement within the period. Other numeric measurements show available-day averages. Open **Health details** for individual readings.
 
 ## Operation and recovery
 

@@ -27,7 +27,7 @@ The same plugin can retrieve daily health, 90-day history, personal recovery bas
 
 Open **Health** on the dashboard and select a measurement to view its history. **Sync health** loads the selected date and history period into the shared MCP cache. Select a week to see its activities and training load by sport, or open a run to compare it with similar efforts. **Fetch training analysis** looks up heart rate zones and Garmin workout steps for an activity. [Dashboard guide](docs/runbook.md#health-dashboard)
 
-Open **Training** for day, week and month totals and time in each heart rate zone. **Health** shows daily measurements and trends, including the latest saved weigh-in. **Status** shows the worker, MCP tunnel and Garmin import controls. [Dashboard guide](docs/runbook.md#private-dashboard)
+Open **Training** for day, week and month totals and time in each heart rate zone. **Health** shows daily measurements and trends, including weight, body fat percentage and muscle mass when Garmin reports them. **Status** shows the worker, MCP tunnel and Garmin import controls. [Dashboard guide](docs/runbook.md#private-dashboard)
 
 An optional Garmin Connect calendar export adds upcoming workouts to **Training** and the **list_planned_workouts** MCP tool. [Set up the Garmin calendar](docs/runbook.md#upcoming-garmin-workouts)
 

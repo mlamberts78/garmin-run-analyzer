@@ -26,7 +26,12 @@ def sample_for(dataset, day):
     if dataset == "weight":
         return {
             "summaryDate": iso,
-            "latestWeight": {"weight": 73.4, "timestampGMT": f"{iso}T06:00:00Z"},
+            "latestWeight": {
+                "weight": 73.4,
+                "bodyFat": 18.5,
+                "muscleMass": 32600,
+                "timestampGMT": f"{iso}T06:00:00Z",
+            },
         }
     if dataset == "daily_summary":
         return {
@@ -174,10 +179,15 @@ def test_daily_health_preserves_zero_and_source_and_caches_only_allowlisted_data
     assert day["values"]["vo2_max_generic"] == 53.7
     assert day["values"]["sleep_score"] == 79
     assert day["values"]["weight_kg"] == 73.4
+    assert day["values"]["body_fat_pct"] == 18.5
+    assert day["values"]["muscle_mass_kg"] == 32.6
     assert day["series"]["heart_rate"]["points"][1] == ["2026-11-30T08:59:00+00:00", 132]
     assert day["series"]["body_battery"]["points"][0][1] == 48
     assert day["datasets"]["pulse_ox"]["status"] == "missing"
     assert daily["metric_definitions"]["hrv_nightly_average"]["unit"] == "ms"
+    assert daily["metric_definitions"]["body_fat_pct"]["unit"] == "%"
+    assert daily["metric_definitions"]["muscle_mass_kg"]["unit"] == "kg"
+    assert "body_composition_checked" not in day
     assert (
         daily["unsupported_metrics"]["training_readiness"] == "not_exposed_by_garmin_personal_api"
     )
@@ -203,6 +213,8 @@ def test_history_batches_all_ninety_days_and_refreshes_only_new_dates(tmp_path):
     assert all((last - first).days == 29 for _, first, last in source.calls)
     assert history["statistics"]["hrv_nightly_average"]["sample_count"] == 90
     assert history["statistics"]["weight_kg"]["mean"] == 73.4
+    assert history["statistics"]["body_fat_pct"]["sample_count"] == 90
+    assert history["statistics"]["muscle_mass_kg"]["mean"] == 32.6
     assert history["statistics"]["hrv_nightly_average"]["recent_minus_earlier"] < 0
     assert history["days"][0]["datasets"]["heart_rate"]["status"] == "not_requested"
     assert "series" not in history["days"][0]
@@ -266,7 +278,10 @@ def test_training_context_separates_measurement_and_cache_time(tmp_path):
     day = context["activity_day"]
     assert any(item["values"].get("heart_rate") == 132 for item in day["before_start"])
     assert any(item["values"].get("sleep_score") == 79 for item in day["before_start"])
-    assert any(item["values"].get("weight_kg") == 73.4 for item in day["before_start"])
+    weigh_in = next(
+        item for item in day["before_start"] if item["timestamp_basis"] == "weight_measured_at"
+    )
+    assert weigh_in["values"] == {"weight_kg": 73.4, "body_fat_pct": 18.5, "muscle_mass_kg": 32.6}
     assert any(
         item["values"].get("hrv_nightly_average") == 39
         and item["timestamp_basis"] == "hrv_sleep_end"
@@ -312,13 +327,19 @@ def test_weight_uses_latest_daily_measurement_without_filling_gaps():
                 "summaryDate": before,
                 "allWeightMetrics": [
                     {"weight": 73450, "timestampGMT": f"{before}T08:00:00Z", "bodyFat": 16},
-                    {"weight": 73400, "timestampGMT": f"{before}T07:00:00Z"},
+                    {"weight": 73400, "muscleMass": 32.6, "timestampGMT": f"{before}T07:00:00Z"},
                     {"weight": 75, "calendarDate": end, "timestampGMT": f"{end}T10:00:00Z"},
                 ],
             },
             {
                 "summaryDate": end,
-                "latestWeight": {"weight": 73.25, "timestampGMT": f"{end}T09:30:00Z", "bmi": 22},
+                "latestWeight": {
+                    "weight": 73.25,
+                    "timestampGMT": f"{end}T09:30:00Z",
+                    "bodyFat": 0,
+                    "muscleMass": 75,
+                    "bmi": 22,
+                },
             },
         ],
         "previousDateWeight": {"calendarDate": earlier, "weight": 72},
@@ -326,7 +347,7 @@ def test_weight_uses_latest_daily_measurement_without_filling_gaps():
     }
     weights = normalize_health("weight", raw, TODAY - timedelta(days=2), TODAY, ZONE)
     assert list(weights) == [before, end]
-    assert weights[before]["values"] == {"weight_kg": 73.45}
+    assert weights[before]["values"] == {"weight_kg": 73.45, "body_fat_pct": 16}
     assert weights[end]["values"] == {"weight_kg": 73.25}
     assert weights[end]["timestamps"] == {"weight_measured_at": f"{end}T09:30:00+00:00"}
 
@@ -346,10 +367,29 @@ def test_individual_weigh_ins_use_latest_time_on_each_local_date():
     assert set(weights) == {before.isoformat(), TODAY.isoformat()}
     assert weights[before.isoformat()]["values"] == {"weight_kg": 73.8}
     assert weights[TODAY.isoformat()] == {
-        "values": {"weight_kg": 73.45},
+        "values": {"weight_kg": 73.45, "body_fat_pct": 16},
         "timestamps": {"weight_measured_at": measured.isoformat()},
         "series": {},
     }
+
+
+def test_body_composition_refreshes_legacy_weight_cache_without_losing_saved_weight(tmp_path):
+    source, report = setup(tmp_path)
+    day = (TODAY - timedelta(days=2)).isoformat()
+    payload = json.dumps({"values": {"weight_kg": 74.2}, "timestamps": {}, "series": {}})
+    with open_store(tmp_path, write=True) as store, store.db:
+        store.save_health([(ZONE.key, day, "weight", NOW.timestamp(), payload)])
+
+    source.missing.add("weight")
+    history = report.get_health_history(day, day)
+    assert history["days"][0]["values"]["weight_kg"] == 74.2
+    assert history["days"][0]["datasets"]["weight"]["status"] == "stale"
+    assert history["statistics"]["muscle_mass_kg"]["sample_count"] == 0
+    source.missing.clear()
+    report.get_health_history(day, day)
+    history = report.get_health_history(day, day)
+    assert history["days"][0]["values"]["muscle_mass_kg"] == 32.6
+    assert [dataset for dataset, _, _ in source.calls].count("weight") == 2
 
 
 def test_upgrade_discards_cached_weight_misses_and_keeps_saved_measurements(tmp_path):

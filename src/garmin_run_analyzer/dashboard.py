@@ -24,7 +24,7 @@ from .analysis import comparable_pace
 from .calendar_feed import CalendarFeed
 from .config import AppError, Config
 from .health import Cache, calendar_days, fresh, previous_date, read_health_cache
-from .health_data import DATASETS, UNSUPPORTED_METRICS, metric_definitions
+from .health_data import DATASETS, UNSUPPORTED_METRICS, WEIGH_IN_METRICS, metric_definitions
 from .normalize import pace
 from .store import Store, open_store
 from .training import zone_sport
@@ -80,6 +80,11 @@ RUN_NAMES = {
     "track_running": "Track run",
     "virtual_run": "Virtual run",
 }
+WEIGH_IN_LABELS = {
+    "weight_kg": "Weight",
+    "body_fat_pct": "Body fat",
+    "muscle_mass_kg": "Muscle mass",
+}
 HEALTH_SECTIONS = {
     "Recovery": (
         ("hrv_nightly_average", "Nightly HRV"),
@@ -104,8 +109,8 @@ HEALTH_SECTIONS = {
         ("sleep_respiration_average", "Sleep respiration"),
         ("sleep_spo2_average", "Sleep SpO₂"),
     ),
+    "Body composition": tuple(WEIGH_IN_LABELS.items()),
     "Daily activity and vitals": (
-        ("weight_kg", "Weight"),
         ("steps", "Steps"),
         ("step_goal", "Step goal"),
         ("step_distance", "Step distance"),
@@ -124,7 +129,7 @@ HEALTH_TRENDS = (
     ("hrv_nightly_average", "Nightly HRV", "ms", 1),
     ("resting_or_min_heart_rate", "Resting or minimum heart rate", "bpm", 1),
     ("sleep_duration", "Sleep duration", "h", 3600),
-    ("weight_kg", "Weight", "kg", 1),
+    *((key, label, WEIGH_IN_METRICS[key].unit, 1) for key, label in WEIGH_IN_LABELS.items()),
 )
 HEALTH_LABELS = {key: label for fields in HEALTH_SECTIONS.values() for key, label in fields}
 CONDITIONS = {
@@ -606,8 +611,8 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
             f"Last check {clock_time(datetime.fromtimestamp(last_fetch, UTC).isoformat(), zone)}."
         )
     if any(
-        day == end and entry[1] and not fresh(entry, end, today, now.timestamp())
-        for (day, _), entry in cache.items()
+        day == end and entry[1] and not fresh(entry, dataset, end, today, now.timestamp())
+        for (day, dataset), entry in cache.items()
     ):
         notes.append("Some measurements are from an older sync.")
     if end == today:
@@ -623,13 +628,21 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
         if not metric:
             heading = f'<a href="{weight_link}">{heading}</a>'
         if latest_weight is not None:
-            reading = health_value(latest_weight["weight_kg"], "kg")
+            weigh_in = json.loads(latest_weight["payload"])["values"]
+            reading = health_value(weigh_in["weight_kg"], "kg")
             measured_day = date.fromisoformat(latest_weight["day"])
             reading_url = text(health_url(measured_day, days, "weight_kg"))
             weight_note = (
                 "No weigh-in is saved for the selected date." if measured_day != end else ""
             )
-            weight = f'<section class="panel"><h2>{heading}</h2><p class="card-value">{reading}</p><p class="muted"><a href="{reading_url}">{measured_day.isoformat()}</a> {weight_note}</p></section>'
+            composition = "".join(
+                f'<div><dt><a href="{text(health_url(measured_day, days, key))}">{label}</a></dt>'
+                f"<dd>{health_value(weigh_in[key], definitions[key]['unit'])}</dd></div>"
+                for key, label in WEIGH_IN_LABELS.items()
+                if key != "weight_kg" and key in weigh_in
+            )
+            metrics_view = f'<dl class="metrics">{composition}</dl>' if composition else ""
+            weight = f'<section class="panel"><h2>{heading}</h2><p class="card-value">{reading}</p><p class="muted"><a href="{reading_url}">{measured_day.isoformat()}</a> {weight_note}</p>{metrics_view}</section>'
         else:
             weight = f'<section class="panel"><h2>{heading}</h2><p class="muted">No weigh-in is saved on or before the selected date.</p></section>'
 
@@ -676,7 +689,7 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
                         "sleep_score",
                         "stress_average",
                         "steps",
-                        "weight_kg",
+                        *WEIGH_IN_LABELS,
                     )
                 ),
             )
@@ -691,7 +704,7 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
                 "Sleep score",
                 "Stress",
                 "Steps",
-                "Weight",
+                *WEIGH_IN_LABELS.values(),
             ),
             rows,
         )
@@ -978,7 +991,7 @@ def summary_health(
         "steps",
         "respiration_average",
         "spo2_average",
-        "weight_kg",
+        *WEIGH_IN_METRICS,
         "vo2_max_generic",
     )
     items = []
@@ -996,7 +1009,7 @@ def summary_health(
         if period == "day":
             value = latest
         elif (
-            key == "weight_kg"
+            key in WEIGH_IN_METRICS
             or key.startswith(("vo2_max_", "hrv_baseline_"))
             or unit == "category"
         ):

@@ -107,6 +107,11 @@ PULSE_OX = {
 }
 VO2_TYPES = ("generic", "cycling", "rowing")
 WEIGHT = Metric("weight", "kg", 1, 650)
+WEIGH_IN_METRICS = {
+    "weight_kg": WEIGHT,
+    "body_fat_pct": Metric("bodyFat", "%", 0.1, 100),
+    "muscle_mass_kg": Metric("muscleMass", "kg", 1, 650),
+}
 METRIC_GROUPS = {
     "daily_summary": SUMMARY,
     "hrv": HRV,
@@ -114,7 +119,7 @@ METRIC_GROUPS = {
     "heart_rate": HEART_RATE,
     "body_battery": BODY_BATTERY,
     "pulse_ox": PULSE_OX,
-    "weight": {"weight_kg": WEIGHT},
+    "weight": WEIGH_IN_METRICS,
 }
 TIMESTAMPS = {
     "daily_summary": {
@@ -212,13 +217,17 @@ def rows_for(dataset: str, raw: object) -> list[object]:
     raise AppError("invalid_health_response")
 
 
-def weight_kg(value: object) -> float | None:
-    kg = number(value, WEIGHT.low, WEIGHT.high)
+def mass_kg(value: object, minimum: float, maximum: float) -> float | None:
+    kg = number(value, minimum, maximum)
     if kg is not None:
         return kg
-    # Garmin documents kg, but the weigh-in endpoint can also return grams.
-    grams = number(value, WEIGHT.low * 1000, WEIGHT.high * 1000)
+    # Weigh-in mass fields can also be reported in grams.
+    grams = number(value, minimum * 1000, maximum * 1000)
     return grams / 1000 if grams is not None else None
+
+
+def weight_kg(value: object) -> float | None:
+    return mass_kg(value, WEIGHT.low, WEIGHT.high)
 
 
 def last_weigh_in(summary: dict[str, Any]) -> dict[str, Any]:
@@ -275,8 +284,15 @@ def normalize_weights(
             continue
         if at is not None:
             latest[key] = at
+        values = {"weight_kg": rounded(kg)}
+        fat = WEIGH_IN_METRICS["body_fat_pct"]
+        if (percent := number(measurement.get(fat.key), fat.low, fat.high)) is not None:
+            values["body_fat_pct"] = rounded(percent)
+        muscle = WEIGH_IN_METRICS["muscle_mass_kg"]
+        if (mass := mass_kg(measurement.get(muscle.key), muscle.low, kg)) is not None:
+            values["muscle_mass_kg"] = rounded(mass)
         reports[key] = {
-            "values": {"weight_kg": rounded(kg)},
+            "values": values,
             "timestamps": {"weight_measured_at": at.isoformat()} if at is not None else {},
             "series": {},
         }
