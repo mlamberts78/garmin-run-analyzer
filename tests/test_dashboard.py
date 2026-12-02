@@ -504,6 +504,56 @@ def test_health_calendar_navigates_saved_dates_and_indexes_all_months(tmp_path, 
         assert not list(tmp_path.glob(".health-request-*"))
 
 
+def test_body_composition_charts_share_dates_and_keep_missing_measurements(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 2, 11, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.set_meta("initialized", str(now.timestamp()))
+            store.save_health(
+                [
+                    (
+                        server.config.timezone,
+                        day,
+                        dataset,
+                        now.timestamp(),
+                        json.dumps({"values": values, "timestamps": {}, "series": {}}),
+                    )
+                    for day, dataset, values in (
+                        ("2024-06-03", "weight", {"body_fat_pct": 19.8}),
+                        ("2025-01-03", "daily_summary", {"steps": 500}),
+                        ("2026-11-18", "weight", {"weight_kg": 73.4}),
+                        ("2026-11-20", "weight", {"body_fat_pct": 18.5, "muscle_mass_kg": 32.6}),
+                    )
+                ]
+            )
+        overview = request(server, "/health?date=2026-11-20&period=month")[2]
+        assert (
+            '<a href="/health?date=2026-11-20&amp;period=month&amp;metric=body_composition">'
+            "Lichaamssamenstelling</a>" in overview
+        )
+        page = request(server, "/health?date=2026-11-20&period=month&metric=body_composition")[2]
+        assert "<h1>Lichaamssamenstelling</h1>" in page and "data-linked-health-charts" in page
+        charts = [
+            json.loads(unescape(data)) for data in re.findall(r'data-health-chart="([^"]+)', page)
+        ]
+        assert [chart["label"] for chart in charts] == ["Gewicht", "Vetpercentage", "Spiermassa"]
+        assert all(
+            chart["start"] == "2026-11-01" and chart["end"] == "2026-11-30" for chart in charts
+        )
+        assert all(chart["links"] == charts[0]["links"] for chart in charts)
+        assert (
+            charts[0]["links"][19] == "/health?date=2026-11-20&period=day&metric=body_composition"
+        )
+        assert [chart["points"][17] for chart in charts] == [73.4, None, None]
+        assert [chart["points"][19] for chart in charts] == [None, 18.5, 32.6]
+        assert "Dagelijkse metingen" in page
+        assert "18,5 %" in page and "32,6 kg" in page
+        archive = request(server, "/health?period=archive&metric=body_composition")[2]
+        assert "Juni 2024" in archive and "Januari 2025" not in archive
+        assert "date=2024-06-01&amp;period=month&amp;metric=body_composition" in archive
+
+
 def test_health_metric_week_and_similar_run_links_use_local_activity_types(tmp_path, monkeypatch):
     now = datetime(2026, 11, 30, 18, tzinfo=UTC)
     monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)

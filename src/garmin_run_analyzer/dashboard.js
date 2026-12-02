@@ -194,20 +194,39 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
   new ResizeObserver(() => tracks.forEach(draw)).observe(timeline);
 }
 
-for (const chart of document.querySelectorAll("[data-health-chart]")) {
+const healthCharts = Array.from(document.querySelectorAll("[data-health-chart]"), (chart) =>
+  [chart, JSON.parse(chart.dataset.healthChart)]);
+const linkedHealthCharts = new Map();
+for (const [chart, { points }] of healthCharts) {
+  const container = chart.closest("[data-linked-health-charts]");
+  if (!container) continue;
+  if (!linkedHealthCharts.has(container)) {
+    linkedHealthCharts.set(container, { days: new Set(), listeners: [] });
+  }
+  const group = linkedHealthCharts.get(container);
+  points.forEach((value, index) => {
+    if (value !== null) group.days.add(index);
+  });
+}
+for (const group of linkedHealthCharts.values()) {
+  group.indices = Array.from(group.days).sort((a, b) => a - b);
+}
+
+for (const [chart, data] of healthCharts) {
   const {
     points, label, unit, start, end, timestamps, timezone,
     links = [], overlays = [], overlayLabels = [], markers = [], stacks = [],
-  } = JSON.parse(chart.dataset.healthChart);
+  } = data;
   const canvas = chart.querySelector("canvas");
   const context = canvas?.getContext("2d");
   if (!context) continue;
   const readings = [points, ...overlays].flat().filter((point) => point !== null);
-  const indices = points.flatMap((value, index) =>
+  const group = linkedHealthCharts.get(chart.closest("[data-linked-health-charts]"));
+  const indices = group?.indices ?? points.flatMap((value, index) =>
     value !== null || overlays.some((series) => series[index] !== null) ? [index] : []);
-  if (!indices.length) continue;
-  const low = stacks.length ? 0 : Math.min(...readings);
-  const high = Math.max(...readings);
+  if (!indices.length && !group) continue;
+  const low = stacks.length || !readings.length ? 0 : Math.min(...readings);
+  const high = readings.length ? Math.max(...readings) : 1;
   const padding = Math.max(0.1, (high - low) * 0.1);
   const left = 44;
   const rightMargin = 10;
@@ -239,7 +258,12 @@ for (const chart of document.querySelectorAll("[data-health-chart]")) {
     if (stacks.length) {
       return [when, ...stacks[index].map((value, phase) => `${phases[phase]}: ${readingLabel(value)}`)].join("\n");
     }
-    const values = points[index] === null ? [] : [`${label}: ${readingLabel(points[index])}`];
+    const values = [];
+    if (points[index] !== null) {
+      values.push(`${label}: ${readingLabel(points[index])}`);
+    } else if (group) {
+      values.push(`${label}: Geen meting`);
+    }
     overlays.forEach((series, overlay) => {
       if (series[index] !== null) values.push(`${overlayLabels[overlay]}: ${readingLabel(series[index])}`);
     });
@@ -261,7 +285,7 @@ for (const chart of document.querySelectorAll("[data-health-chart]")) {
     context.fillStyle = "#aebfcb";
     context.strokeStyle = "#34434f";
     context.textAlign = "right";
-    for (const tick of new Set([low, high])) {
+    for (const tick of readings.length ? new Set([low, high]) : []) {
       context.fillText(number.format(tick), left - 5, y(tick) + 4);
       context.beginPath();
       context.moveTo(left, y(tick));
@@ -272,6 +296,10 @@ for (const chart of document.querySelectorAll("[data-health-chart]")) {
     context.fillText(start.length === 10 ? `${start.slice(8)}-${start.slice(5, 7)}` : start, left, height - 6);
     context.textAlign = "right";
     context.fillText(end.length === 10 ? `${end.slice(8)}-${end.slice(5, 7)}` : end, right, height - 6);
+    if (!readings.length) {
+      context.textAlign = "center";
+      context.fillText("Geen metingen in deze periode", (left + right) / 2, bottom / 2);
+    }
 
     context.strokeStyle = "#7994a6";
     context.setLineDash([3, 4]);
@@ -333,11 +361,20 @@ for (const chart of document.querySelectorAll("[data-health-chart]")) {
     }
   }
 
-  function inspect(index) {
+  function updateSelection(index) {
     if (selected === index) return;
     selected = index;
     if (index === null) showTooltip(canvas, null);
     draw();
+  }
+  if (group) group.listeners.push(updateSelection);
+
+  function inspect(index) {
+    if (group) {
+      group.listeners.forEach((update) => update(index));
+    } else {
+      updateSelection(index);
+    }
   }
 
   function hit(event) {
@@ -375,7 +412,7 @@ for (const chart of document.querySelectorAll("[data-health-chart]")) {
     }
     if (link) window.location.assign(link);
   });
-  canvas.addEventListener("focus", () => inspect(selected ?? indices[0]));
+  canvas.addEventListener("focus", () => inspect(selected ?? indices[0] ?? null));
   canvas.addEventListener("blur", () => {
     touchSelection = null;
     inspect(null);
@@ -386,7 +423,7 @@ for (const chart of document.querySelectorAll("[data-health-chart]")) {
       inspect(null);
     } else if (event.key === "Enter" && selected !== null && links[selected]) {
       window.location.assign(links[selected]);
-    } else if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+    } else if (indices.length && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
       event.preventDefault();
       if (event.key === "Home" || event.key === "End") {
         inspect(indices.at(event.key === "Home" ? 0 : -1));

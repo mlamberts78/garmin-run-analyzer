@@ -198,6 +198,8 @@ WEIGH_IN_LABELS = {
     "body_fat_pct": "Vetpercentage",
     "muscle_mass_kg": "Spiermassa",
 }
+BODY_COMPOSITION_VIEW = "body_composition"
+BODY_COMPOSITION_LABEL = "Lichaamssamenstelling"
 HEALTH_SYNC_DATASETS = {
     "weight": "Wegingen",
     "daily_summary": "Dagelijkse gezondheidsgegevens",
@@ -233,7 +235,7 @@ HEALTH_SECTIONS = {
         ("sleep_respiration_average", "Ademhaling tijdens slaap"),
         ("sleep_spo2_average", "SpO₂ tijdens slaap"),
     ),
-    "Lichaamssamenstelling": tuple(WEIGH_IN_LABELS.items()),
+    BODY_COMPOSITION_LABEL: tuple(WEIGH_IN_LABELS.items()),
     "Dagelijkse activiteit en metingen": (
         ("steps", "Stappen"),
         ("step_goal", "Stappendoel"),
@@ -619,9 +621,15 @@ def health_tabs(day: date, period: str | int, metric: str) -> str:
 
 def health_archive(config: Config, selected: date, today: date, metric: str) -> str:
     months = []
+    composition = metric == BODY_COMPOSITION_VIEW
     if (config.data / "analyzer.sqlite3").is_file():
         with open_store(config.data) as store:
-            months = store.health_months(config.timezone, today.isoformat(), metric)
+            months = store.health_months(
+                config.timezone,
+                today.isoformat(),
+                "" if composition else metric,
+                dataset="weight" if composition else "",
+            )
     if months:
         rows = []
         for row in months:
@@ -637,11 +645,10 @@ def health_archive(config: Config, selected: date, today: date, metric: str) -> 
         content = table(("Maand", "Meetdagen", "Eerste meetdag", "Laatste meetdag"), rows)
     else:
         content = '<p class="muted">Er zijn nog geen metingen opgeslagen. <a href="/status#archive">Bekijk de geschiedenisimport</a>.</p>'
-    context = (
-        f'<p class="muted">{text(HEALTH_LABELS[metric])} · <a href="{text(health_url(selected, "archive"))}">Alle metingen</a></p>'
-        if metric
-        else ""
-    )
+    context = ""
+    if metric:
+        label = BODY_COMPOSITION_LABEL if composition else HEALTH_LABELS[metric]
+        context = f'<p class="muted">{text(label)} · <a href="{text(health_url(selected, "archive"))}">Alle metingen</a></p>'
     return layout(
         "Gezondheidsarchief",
         f'<h1 class="heading">Gezondheidsarchief</h1><section class="panel">{health_tabs(selected, "archive", metric)}</section>'
@@ -658,6 +665,44 @@ def health_chart(label: str, unit: str, data: dict[str, Any], link: str = "") ->
     return f'''<div class="chart" data-health-chart="{chart}" hidden><h3>{title} <span class="muted">{text(unit)}</span></h3>
 <div class="chart-frame"><canvas tabindex="0" aria-label="{text(label)}. {instruction}"></canvas>
 <output class="chart-tooltip" aria-live="polite" hidden></output></div></div>'''
+
+
+def body_composition_detail(
+    history: dict[date, dict[str, Any]], selected: date, period: str | int
+) -> str:
+    start, end = next(iter(history)), next(reversed(history))
+    dates = [health_url(day, "day", BODY_COMPOSITION_VIEW) for day in history]
+    charts = []
+    has_gaps = False
+    for metric, label in WEIGH_IN_LABELS.items():
+        points = [values.get(metric) for values in history.values()]
+        has_gaps |= reading_gap(points)
+        charts.append(
+            health_chart(
+                label,
+                WEIGH_IN_METRICS[metric].unit,
+                {
+                    "points": points,
+                    "start": start.isoformat(),
+                    "end": end.isoformat(),
+                    "links": dates,
+                },
+                health_url(selected, period, metric),
+            )
+        )
+    rows = [
+        (
+            f'<a href="{text(health_url(day, "day", BODY_COMPOSITION_VIEW))}">{display_date(day)}</a>',
+            *(health_value(values.get(key), WEIGH_IN_METRICS[key].unit) for key in WEIGH_IN_LABELS),
+        )
+        for day, values in reversed(history.items())
+    ]
+    readings = table(("Datum", *WEIGH_IN_LABELS.values()), rows)
+    return f"""<section class="panel">
+<p class="muted chart-note">Wijs een meetdatum aan, tik op de grafiek of gebruik de pijltjestoetsen om de drie waarden op dezelfde dag te bekijken.</p>
+<div class="composition-charts" data-linked-health-charts>{"".join(charts)}</div>
+{GAP_NOTE if has_gaps else ""}
+<details><summary>Dagelijkse metingen</summary>{readings}</details></section>"""
 
 
 def reading_gap(points: list[float | None]) -> bool:
@@ -974,6 +1019,11 @@ def health_measurements(
     daily = period == "day" or isinstance(period, int)
     window = {selected: history[selected]} if daily else history
     available = {key for values in window.values() for key in values}
+    composition_period = "month" if period == "day" else period
+    composition_link = (
+        f'<a href="{text(health_url(selected, composition_period, BODY_COMPOSITION_VIEW))}">'
+        f"{BODY_COMPOSITION_LABEL}</a>"
+    )
     if not available:
         if not ready:
             message = "Na de eerste Garmin-import kun je gezondheidsgegevens synchroniseren."
@@ -981,7 +1031,7 @@ def health_measurements(
             message = "Voor deze datum zijn geen Garmin-metingen opgeslagen."
         else:
             message = "Voor deze periode zijn geen Garmin-metingen opgeslagen."
-        return f'<div class="panel empty"><p>{message}</p></div>'
+        return f'<div class="panel empty"><p>{message}</p><p>{composition_link}</p></div>'
 
     def summary(key: str) -> tuple[str, str]:
         readings = [(day, values[key]) for day, values in window.items() if key in values]
@@ -1005,8 +1055,9 @@ def health_measurements(
                 f'<div><dt><a href="{text(health_url(selected, period, key))}">{text(label)}</a></dt>'
                 f"<dd>{value}{note}</dd></div>"
             )
+        heading = composition_link if title == BODY_COMPOSITION_LABEL else text(title)
         panels.append(
-            f'<section class="panel"><h2>{text(title)}</h2><dl class="metrics">{"".join(items)}</dl></section>'
+            f'<section class="panel"><h2>{heading}</h2><dl class="metrics">{"".join(items)}</dl></section>'
         )
     shown = {key for fields in HEALTH_SECTIONS.values() for key, _ in fields}
     other = []
@@ -1032,6 +1083,7 @@ def health_overview(
     zone = ZoneInfo(config.timezone)
     now = utcnow()
     today = now.astimezone(zone).date()
+    composition = metric == BODY_COMPOSITION_VIEW
     legacy = isinstance(period, int)
     if isinstance(period, int):
         end = selected_date
@@ -1059,7 +1111,7 @@ def health_overview(
                 latest_weight = store.latest_weight(config.timezone, end.isoformat())
             summary = json.loads(store.meta("health_sync_result") or "{}")
             backoff = retry_time(store.garmin_retry_at(), zone)
-            if metric and (period == "day" or legacy):
+            if metric and not composition and (period == "day" or legacy):
                 sessions = store.activities_between(
                     datetime.combine(end, time.min, zone).timestamp(),
                     datetime.combine(end + timedelta(days=1), time.min, zone).timestamp(),
@@ -1074,8 +1126,7 @@ def health_overview(
         ready
         and (period == "day" or legacy)
         and end < today
-        and bool(metric)
-        and definitions[metric]["dataset"] in DETAIL_DATASETS
+        and definitions.get(metric, {}).get("dataset") in DETAIL_DATASETS
     )
     detail_pending = has_day_details and health_request_path(config.data, end, 1).is_file()
     status_days = (
@@ -1131,14 +1182,16 @@ def health_overview(
                     weight_note = "Voor deze datum is geen weging opgeslagen."
             elif measured_day < start:
                 weight_note = "Deze weging valt vóór de gekozen periode."
-            composition = "".join(
+            composition_metrics = "".join(
                 f'<div><dt><a href="{text(health_url(measured_day, day_period, key))}">{label}</a></dt>'
                 f"<dd>{health_value(weigh_in[key], definitions[key]['unit'])}"
                 f'<span class="muted summary-note">{text(clock_time(weigh_in_time(reading_data, key), zone))}</span></dd></div>'
                 for key, label in WEIGH_IN_LABELS.items()
                 if key != "weight_kg" and key in weigh_in
             )
-            metrics_view = f'<dl class="metrics">{composition}</dl>' if composition else ""
+            metrics_view = (
+                f'<dl class="metrics">{composition_metrics}</dl>' if composition_metrics else ""
+            )
             weight = f'<section class="panel"><h2>{heading}</h2><p class="card-value">{reading}</p><p class="muted"><a href="{reading_url}">{display_date(measured_day)}</a> {weight_note}</p>{metrics_view}</section>'
         else:
             weight = f'<section class="panel"><h2>{heading}</h2><p class="muted">Tot en met de gekozen datum is geen weging opgeslagen.</p></section>'
@@ -1228,15 +1281,14 @@ def health_overview(
         else ""
     )
     unsupported = ", ".join(UNSUPPORTED_LABELS[name] for name in UNSUPPORTED_METRICS)
-    selected = (
-        health_metric_detail(metric, end, period, zone, cache, history, sessions, definitions)
-        if metric
-        else ""
-    )
     hidden_metric = f'<input type="hidden" name="metric" value="{text(metric)}">' if metric else ""
     content = f"{weight}{panels}{trends}"
-    if metric:
-        content = f"{weight}{selected}"
+    if composition:
+        content = body_composition_detail(history, selected_date, period)
+    elif metric:
+        content = weight + health_metric_detail(
+            metric, end, period, zone, cache, history, sessions, definitions
+        )
     back = (
         f'<a class="back" href="{text(health_url(selected_date, period))}">Alle gezondheidsmetingen</a>'
         if metric
@@ -1248,16 +1300,18 @@ def health_overview(
         f'<a href="{text(health_url(next_date, period, metric))}">Volgende</a>' if next_date else ""
     )
     period_parameter = "days" if legacy else "period"
+    heading = BODY_COMPOSITION_LABEL if composition else "Gezondheid en herstel"
+    main = f"{content}{status}" if composition else f"{status}{content}"
     return layout(
         "Gezondheid",
-        f'''{back}<div class="heading"><div><h1>Gezondheid en herstel</h1><p class="muted">{text(title)}</p></div><a class="button secondary" href="{text(health_url(selected_date, period, metric))}">Vernieuwen</a></div>
+        f'''{back}<div class="heading"><div><h1>{heading}</h1><p class="muted">{text(title)}</p></div><a class="button secondary" href="{text(health_url(selected_date, period, metric))}">Vernieuwen</a></div>
 <section class="panel"><div class="heading health-controls">{health_tabs(selected_date, period, metric)}<form class="controls" action="/health">
 <input type="hidden" name="{period_parameter}" value="{period}">{hidden_metric}
 <label>Datum <input type="date" name="date" value="{selected_date.isoformat()}" max="{today.isoformat()}" required></label>
 <button class="secondary" type="submit">Tonen</button></form></div>
 <div class="health-period-actions"><nav aria-label="Periodes in het gezondheidsoverzicht"><a href="{previous_url}">Vorige</a><a href="{today_url}">Vandaag</a>{next_link}</nav>{sync}</div>
 {sync_note}{other_sync}{day_detail}</section>
-{status}{content}<p class="muted">De Garmin Personal API levert geen gegevens voor {text(unsupported)}.</p><script src="/dashboard.js" defer></script>''',
+{main}<p class="muted">De Garmin Personal API levert geen gegevens voor {text(unsupported)}.</p><script src="/dashboard.js" defer></script>''',
     )
 
 
@@ -2589,7 +2643,7 @@ class Handler(BaseHTTPRequestHandler):
                 metric = query.get("metric", [""])[0]
                 period: str | int
                 try:
-                    if metric and metric not in HEALTH_LABELS:
+                    if metric and metric != BODY_COMPOSITION_VIEW and metric not in HEALTH_LABELS:
                         raise ValueError("invalid_health_metric")
                     if "days" in query and "period" not in query:
                         day, period = health_window(
