@@ -5,12 +5,12 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from statistics import median
 
-RUN_LOAD_DAYS = 90
-MIN_RUN_SCORES = 8
+ACTIVITY_LOAD_DAYS = 90
+MIN_ACTIVITY_SCORES = 8
 VISIBLE_LOAD_PERIODS = {"day": 14, "week": 6, "month": 6}
 RECOVERY_BASELINE_DAYS = 28
 MIN_RECOVERY_BASELINE = 7
-type RunScore = tuple[float, float]
+type ActivityScore = tuple[float, float]
 
 
 @dataclass(frozen=True)
@@ -31,7 +31,7 @@ def load_total(scores: Iterable[float | None]) -> LoadTotal:
 
 
 @dataclass(frozen=True)
-class RunLoadComparison:
+class ActivityLoadComparison:
     level: str | None
     typical: float | None
     count: int
@@ -75,16 +75,16 @@ def load_advice(level: str | None, flags: int, checked: int) -> str:
     return "steady" if level == "Typical" else "light"
 
 
-def compare_run_load(
-    points: float, started: float, history: Iterable[RunScore]
-) -> RunLoadComparison:
-    start = started - RUN_LOAD_DAYS * 86400
+def compare_activity_load(
+    points: float, started: float, history: Iterable[ActivityScore]
+) -> ActivityLoadComparison:
+    start = started - ACTIVITY_LOAD_DAYS * 86400
     baseline = [score for when, score in history if start <= when < started]
     count = len(baseline)
-    if count < MIN_RUN_SCORES:
-        return RunLoadComparison(None, None, count)
+    if count < MIN_ACTIVITY_SCORES:
+        return ActivityLoadComparison(None, None, count)
     typical = median(baseline)
-    return RunLoadComparison(load_level(points, typical), typical, count)
+    return ActivityLoadComparison(load_level(points, typical), typical, count)
 
 
 @dataclass(frozen=True)

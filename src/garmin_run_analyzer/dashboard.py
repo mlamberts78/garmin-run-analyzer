@@ -39,16 +39,16 @@ from .normalize import pace
 from .store import Store, open_store
 from .training import zone_sport
 from .training_load import (
+    ACTIVITY_LOAD_DAYS,
+    MIN_ACTIVITY_SCORES,
     MIN_RECOVERY_BASELINE,
-    MIN_RUN_SCORES,
     RECOVERY_BASELINE_DAYS,
-    RUN_LOAD_DAYS,
     VISIBLE_LOAD_PERIODS,
+    ActivityScore,
     LoadTotal,
     LoadWindow,
-    RunScore,
+    compare_activity_load,
     compare_recovery,
-    compare_run_load,
     load_advice,
     load_change_percent,
     load_level,
@@ -117,6 +117,8 @@ COMPARISON_HEALTH = (
     ("Stappen totaal", "steps", sum),
 )
 ZONE_LABELS = ("Onder zone 1", "Zone 1", "Zone 2", "Zone 3", "Zone 4", "Zone 5")
+ZONE_BALANCE_MIN_COVERAGE = 75
+ZONE_BALANCE_QUIET_SHARE = 70
 HOST = re.compile(r"(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::[0-9]{1,5})?", re.IGNORECASE)
 RUN_NAMES = {
     "running": "Hardlopen",
@@ -1479,11 +1481,11 @@ def training_totals(group: list[dict[str, Any]]) -> tuple[str, str, str]:
     )
 
 
-def run_scores(rows: list[sqlite3.Row]) -> list[RunScore]:
+def activity_scores(rows: list[sqlite3.Row]) -> list[ActivityScore]:
     return [
         (row["started"], row["activity_training_load"])
         for row in rows
-        if row["is_run"] and row["activity_training_load"] is not None
+        if row["activity_training_load"] is not None
     ]
 
 
@@ -1504,21 +1506,26 @@ def load_badge(level: str) -> str:
     return f'<span class="load-level load-{color}">{label}</span>'
 
 
-def run_load_reading(
-    value: float | None, started: float, history: list[RunScore], *, detail: bool = False
+def activity_load_reading(
+    value: float | None, started: float, history: list[ActivityScore], *, detail: bool = False
 ) -> str:
     if value is None:
         return "—"
     load = health_value(value, "punten")
-    comparison = compare_run_load(value, started, history)
+    comparison = compare_activity_load(value, started, history)
     if comparison.typical is None:
-        note = f"{comparison.count} eerdere hardlooptrainingen met een score in 90 dagen. Voor een niveau zijn er minstens {MIN_RUN_SCORES} nodig."
+        load += ' <span class="load-level load-unrated">Te weinig historie</span>'
+        note = f"{comparison.count} eerdere activiteiten met een score in {ACTIVITY_LOAD_DAYS} dagen. Voor een niveau zijn er minstens {MIN_ACTIVITY_SCORES} nodig."
     else:
-        if comparison.level is not None:
-            load += f" {load_badge(comparison.level)}"
+        badge = (
+            load_badge(comparison.level)
+            if comparison.level is not None
+            else '<span class="load-level load-unrated">Referentie 0</span>'
+        )
+        load += f" {badge}"
         note = (
             f"{load_difference(value, comparison.typical).capitalize()} van "
-            f"{format_number(comparison.typical, 1)} punten, gebaseerd op {comparison.count} eerdere hardlooptrainingen in 90 dagen."
+            f"{format_number(comparison.typical, 1)} punten, gebaseerd op {comparison.count} eerdere activiteiten in {ACTIVITY_LOAD_DAYS} dagen."
         )
     return f'{load}<span class="muted summary-note">{text(note)}</span>' if detail else load
 
@@ -1926,6 +1933,34 @@ def zone_meter(label: str, seconds: float, total: float) -> str:
     return f'<meter min="0" max="100" value="{share:.2f}" aria-label="{description}" title="{description}"></meter> {share:.0f}%'
 
 
+def zone_balance(seconds: list[float], covered: int, coverage: float | None) -> str:
+    coverage_text = (
+        f"{format_number(coverage, 1)}% van de trainingstijd gemeten. "
+        if coverage is not None
+        else ""
+    )
+    if covered < 2 or coverage is None or coverage < ZONE_BALANCE_MIN_COVERAGE:
+        return f"""<div class="zone-balance advice-unknown"><p><strong>Onvoldoende zonegegevens</strong></p>
+<p class="muted">{coverage_text}Voor een beoordeling zijn minstens twee activiteiten met zonetijd en {ZONE_BALANCE_MIN_COVERAGE}% gemeten trainingstijd nodig.</p></div>"""
+
+    total = sum(seconds)
+    quiet = round(100 * sum(seconds[:3]) / total, 1)
+    moderate = 100 * seconds[3] / total
+    intense = 100 * sum(seconds[4:]) / total
+    mostly_quiet = quiet >= ZONE_BALANCE_QUIET_SHARE
+    state = "steady" if mostly_quiet else "monitor"
+    heading = "Overwegend rustig" if mostly_quiet else "Relatief veel matige of intensieve tijd"
+    shares = " · ".join(
+        f"{label} {format_number(share, 1)}%"
+        for label, share in (("Rustig", quiet), ("Matig", moderate), ("Intensief", intense))
+    )
+    note = f"Richtpunt voor duursport is minstens {ZONE_BALANCE_QUIET_SHARE}% in zone 2 of lager."
+    if not mostly_quiet:
+        note += " Houd je rustige sessies in die zones."
+    return f"""<div class="zone-balance advice-{state}"><p><strong>{heading}</strong> · {shares}</p>
+<p class="muted">{coverage_text}{note}</p></div>"""
+
+
 def zone_summary(
     activities: list[sqlite3.Row],
     pending: int,
@@ -1938,8 +1973,20 @@ def zone_summary(
     groups: dict[tuple[str, tuple[int, ...]], list[float]] = {}
     total = [0.0] * len(ZONE_LABELS)
     covered = 0
+    activities_with_timer = 0
+    total_timer = 0.0
+    measured_timer = 0.0
     for row in activities:
-        if (result := activity_zones(row)) is None:
+        result = activity_zones(row)
+        timer = result.get("timer_s") if result else None
+        if timer is None or timer <= 0:
+            timer = json.loads(row["metrics"] or "{}").get("timer_s")
+        if timer is not None and timer > 0:
+            activities_with_timer += 1
+            total_timer += timer
+            if result:
+                measured_timer += min(timer, sum(result["seconds"]))
+        if result is None:
             continue
         covered += 1
         key = (result["sport"], tuple(result["floors"]))
@@ -1957,6 +2004,14 @@ def zone_summary(
         status += f" {pending} in de wachtrij. Vernieuw de pagina om de voortgang te zien."
         if backoff:
             status += f" Garmin-aanvragen worden hervat na {backoff}."
+    balance = ""
+    if period in COMPARISON_PERIODS and activities:
+        coverage = (
+            round(100 * measured_timer / total_timer, 1)
+            if total_timer and activities_with_timer == len(activities)
+            else None
+        )
+        balance = zone_balance(total, covered, coverage)
     rows = (
         [
             (
@@ -1986,7 +2041,7 @@ def zone_summary(
         breakdown = f"""{table(("Zone", "Opgenomen tijd", "Aandeel"), rows)}
 <details><summary>Per Garmin-zoneprofiel</summary>{table(("Profiel", "Zonegrenzen (bpm)", "Onder Z1", "Z1", "Z2", "Z3", "Z4", "Z5"), profiles)}</details>
 <p class="muted">De totale zonetijd gebruikt de zonenummers uit het opgeslagen profiel per activiteit.</p>"""
-    return f'<section class="panel" id="zone-time"><div class="heading"><h2>Tijd per hartslagzone</h2>{action}</div><p class="muted" role="status">{text(status)}</p>{breakdown}</section>'
+    return f'<section class="panel" id="zone-time"><div class="heading"><h2>Tijd per hartslagzone</h2>{action}</div><p class="muted" role="status">{text(status)}</p>{balance}{breakdown}</section>'
 
 
 def summary_health(
@@ -2127,7 +2182,7 @@ def period_detail(
     sync_result: dict[str, Any] | None,
     weeks: str,
     planned: str,
-    load_history: list[RunScore],
+    load_history: list[ActivityScore],
     load_view: str,
 ) -> str:
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -2151,9 +2206,7 @@ def period_detail(
                 text(clock_time(when.isoformat(), zone)),
                 distance(metrics.get("distance_m")),
                 duration(metrics.get("timer_s")),
-                run_load_reading(load, row["started"], load_history)
-                if row["is_run"]
-                else health_value(load, "points"),
+                activity_load_reading(load, row["started"], load_history),
                 *(measure(metrics.get(key), "", 1) for key in EFFECT_LABELS),
             )
         )
@@ -2436,7 +2489,11 @@ def training_panel(
 
 
 def activity_detail(
-    activity: sqlite3.Row, zone: ZoneInfo, import_status: str, training: str = ""
+    activity: sqlite3.Row,
+    zone: ZoneInfo,
+    import_status: str,
+    training: str,
+    load_history: list[ActivityScore],
 ) -> str:
     activity_id = activity["id"]
     title = activity_name(activity["kind"])
@@ -2459,7 +2516,13 @@ def activity_detail(
         ("Hoogtemeters stijgen", "elevation_gain_m", lambda n: measure(n, "m")),
         ("Hoogtemeters dalen", "elevation_loss_m", lambda n: measure(n, "m")),
         ("Slagfrequentie", "stroke_rate_spm", lambda n: measure(n, "spm")),
-        ("Trainingsbelasting", "activity_training_load", lambda n: health_value(n, "points")),
+        (
+            "Trainingsbelasting",
+            "activity_training_load",
+            lambda value: activity_load_reading(
+                value, activity["started"], load_history, detail=True
+            ),
+        ),
         *((label, key, lambda n: measure(n, "/ 5", 1)) for key, label in EFFECT_LABELS.items()),
     )
     summary = "".join(
@@ -2917,9 +2980,9 @@ class Handler(BaseHTTPRequestHandler):
                 else None
             )
             scores = (
-                run_scores(
+                activity_scores(
                     store.training_activities(
-                        run["started"] - RUN_LOAD_DAYS * 86400, run["started"]
+                        run["started"] - ACTIVITY_LOAD_DAYS * 86400, run["started"]
                     )
                 )
                 if run is not None and not download and load is not None
@@ -2940,7 +3003,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             zone = ZoneInfo(self.server.config.timezone)
             load_summary = (
-                run_load_reading(load, run["started"], scores, detail=True)
+                activity_load_reading(load, run["started"], scores, detail=True)
                 if load is not None
                 else ""
             )
@@ -3055,7 +3118,7 @@ class Handler(BaseHTTPRequestHandler):
                 backoff = retry_time(store.garmin_retry_at(), zone)
                 sync_result = json.loads(store.meta("health_sync_result") or "null")
                 initialized = store.meta("initialized") is not None
-                first = current_window.start.timestamp() - RUN_LOAD_DAYS * 86400
+                first = current_window.start.timestamp() - ACTIVITY_LOAD_DAYS * 86400
                 if previous_windows:
                     first = min(first, previous_windows[-1].start.timestamp())
                 loads = store.training_activities(first, current_window.end.timestamp())
@@ -3092,7 +3155,7 @@ class Handler(BaseHTTPRequestHandler):
                 sync_result,
                 weeks,
                 planned,
-                run_scores(loads),
+                activity_scores(loads),
                 training_load_panel(
                     period,
                     current_window,
@@ -3115,6 +3178,15 @@ class Handler(BaseHTTPRequestHandler):
             listing_error = store.meta("listing_error")
             garmin_retry_at = store.garmin_retry_at()
             analyses = store.training_analysis(activity_id) if activity is not None else None
+            scores = (
+                activity_scores(
+                    store.training_activities(
+                        activity["started"] - ACTIVITY_LOAD_DAYS * 86400, activity["started"]
+                    )
+                )
+                if activity is not None
+                else []
+            )
         if activity is None:
             self.not_found()
             return
@@ -3138,7 +3210,7 @@ class Handler(BaseHTTPRequestHandler):
             running=False,
             retry_at=garmin_retry_at,
         )
-        self.reply(activity_detail(activity, zone, status, training))
+        self.reply(activity_detail(activity, zone, status, training, scores))
 
     def do_POST(self) -> None:
         if not self.permitted():

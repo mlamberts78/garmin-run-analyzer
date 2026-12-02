@@ -97,6 +97,7 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .load-typical, .advice-steady { --level-color: #83efc1; --level-background: #1b3d34; }
 .load-high, .advice-monitor { --level-color: #ffd78b; --level-background: #463821; }
 .load-very-high, .advice-prioritize { --level-color: #ffaba2; --level-background: #4b2c2d; }
+.load-unrated { --level-color: var(--muted); --level-background: #273541; }
 .load-level {
   display: inline-block;
   margin-inline-start: .2rem;
@@ -112,6 +113,8 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .load-advice p + p { margin-top: .5rem; }
 .load-advice .advice-status { color: var(--level-color, var(--muted)); font-size: 1.2rem; font-weight: 650; }
 .load-advice ul { margin-block: .35rem .8rem; padding-inline-start: 1.35rem; }
+.zone-balance { margin-block: .75rem; padding: .5rem .75rem; border-inline-start: .2rem solid var(--level-color, var(--border)); background: var(--level-background, #202e39); }
+.zone-balance strong { color: var(--level-color, var(--muted)); }
 .load-comparison meter { width: 5rem; }
 .load-comparison meter::-webkit-meter-optimum-value { background: var(--level-color, var(--muted)); }
 .load-comparison meter::-moz-meter-bar { background: var(--level-color, var(--muted)); }

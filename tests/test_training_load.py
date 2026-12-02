@@ -6,8 +6,8 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from garmin_run_analyzer.training_load import (
+    compare_activity_load,
     compare_recovery,
-    compare_run_load,
     load_advice,
     load_level,
     load_total,
@@ -19,19 +19,19 @@ from garmin_run_analyzer.training_load import (
     ("score", "level"),
     [(10, "Low"), (90, "Typical"), (130, "High"), (180, "Very high")],
 )
-def test_run_rating_uses_earlier_scores_in_the_reference_window(score, level):
+def test_activity_rating_uses_earlier_scores_in_the_reference_window(score, level):
     started = 2_000_000_000
     history = [(started - i * 86400, float(i * 20)) for i in range(1, 9)]
     history += [(started, 600), (started + 1, 1000), (started - 91 * 86400, 0)]
-    comparison = compare_run_load(score, started, history)
+    comparison = compare_activity_load(score, started, history)
     assert (comparison.level, comparison.typical, comparison.count) == (level, 90, 8)
 
 
-def test_run_rating_handles_a_short_baseline_equal_scores_and_zero_load():
+def test_activity_rating_handles_a_short_baseline_equal_scores_and_zero_load():
     history = [(1, 0)] * 8
-    assert compare_run_load(0, 100, history).level == "Typical"
-    assert compare_run_load(5, 100, history).level is None
-    assert compare_run_load(0, 100, history[:-1]).level is None
+    assert compare_activity_load(0, 100, history).level == "Typical"
+    assert compare_activity_load(5, 100, history).level is None
+    assert compare_activity_load(0, 100, history[:-1]).level is None
     complete = load_total([0, 0])
     assert complete.points == 0 and complete.complete
     partial = load_total([None, 0])

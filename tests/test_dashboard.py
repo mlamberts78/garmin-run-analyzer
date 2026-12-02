@@ -766,6 +766,8 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
             and "Zone 2</td><td>1:00" in week
         )
         assert "/activities/103" in week and "/activities/101" not in week
+        assert 'class="zone-balance advice-unknown"' in week
+        assert "7,5% van de trainingstijd gemeten" in week
         assert "60 ms" in week and "Dagelijkse trainingstotalen" in week
         assert "Aeroob trainingseffect" in week and "Hoogste" in week
         day = request(server, "/summary?period=day&date=2026-12-01")[2]
@@ -999,7 +1001,7 @@ def test_training_load_shows_personal_run_rating_and_comparable_periods(tmp_path
             and "Oktober 2026" in month
         )
         detail = request(server, "/runs/9")[2]
-        assert "Zeer hoog" in detail and "8 eerdere hardlooptrainingen in 90 dagen" in detail
+        assert "Zeer hoog" in detail and "8 eerdere activiteiten in 90 dagen" in detail
         assert 'href="/summary?period=week&amp;date=2026-12-02#hersteladvies"' in detail
         day = request(server, "/summary?period=day&date=2026-11-23")[2]
         assert "Er zijn geen belastingsscores voor deze periode." in day
@@ -1027,6 +1029,79 @@ def test_training_load_shows_personal_run_rating_and_comparable_periods(tmp_path
         assert "advice-prioritize" in week and "Geef herstel voorrang" in week
         assert "6 u 00 min tegenover 7 u 00 min gebruikelijk (7 metingen) · Wijkt af" in week
         assert "1 van de 3 herstelsignalen" in week
+
+
+def test_zone_balance_and_load_labels_use_the_saved_period_and_all_sports(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 2, 11, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+
+    def save_zones(store, activity_id, seconds):
+        store.save_training_analysis(
+            activity_id,
+            now.timestamp(),
+            {
+                "zones": {
+                    "sport": "DEFAULT",
+                    "floors": [90, 110, 125, 150, 170],
+                    "seconds": seconds,
+                    "timer_s": 1000,
+                    "fetched": now.timestamp(),
+                },
+                "checked_at": now.isoformat(),
+                "workouts": [],
+                "matched_laps": [],
+                "errors": {},
+            },
+        )
+
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.set_meta("initialized", str(now.timestamp()))
+            for activity_id in range(1, 9):
+                store.discover_activity(
+                    Activity(
+                        activity_id,
+                        "cycling",
+                        datetime(2026, 11, 10 + activity_id, 9, tzinfo=UTC),
+                        {"activity_training_load": 100},
+                    ),
+                    now.timestamp(),
+                )
+            for activity_id, kind, month, day, points in (
+                (9, "walking", 11, 30, 10),
+                (10, "indoor_rowing", 12, 1, 130),
+                (11, "running", 12, 2, 140),
+            ):
+                started = datetime(2026, month, day, 9, tzinfo=UTC)
+                metrics = {"activity_training_load": points, "timer_s": 1000}
+                if kind == "running":
+                    store.discover(Run(activity_id, kind, started, metrics), now.timestamp())
+                else:
+                    store.discover_activity(
+                        Activity(activity_id, kind, started, metrics), now.timestamp()
+                    )
+                save_zones(store, activity_id, [100, 350, 400, 80, 40, 30])
+        week = request(server, "/summary")[2]
+        assert 'class="zone-balance advice-steady"' in week
+        assert "Overwegend rustig" in week and "Rustig 85,0%" in week
+        assert "100,0% van de trainingstijd gemeten" in week
+        assert '10 punten <span class="load-level load-low">Laag</span>' in week
+        assert '130 punten <span class="load-level load-high">Hoog</span>' in week
+        assert '140 punten <span class="load-level load-high">Hoog</span>' in week
+        detail = request(server, "/activities/10")[2]
+        assert 'class="load-level load-high">Hoog' in detail
+        assert "9 eerdere activiteiten in 90 dagen" in detail
+        assert "Te weinig historie" in request(server, "/activities/1")[2]
+
+        with open_store(tmp_path, write=True) as store, store.db:
+            for activity_id in (10, 11):
+                save_zones(store, activity_id, [0, 50, 100, 250, 500, 100])
+        month = request(server, "/summary?period=month&date=2026-12-02")[2]
+        assert 'class="zone-balance advice-monitor"' in month
+        assert "Rustig 15,0%" in month and "Intensief 60,0%" in month
+        day = request(server, "/summary?period=day&date=2026-12-02")[2]
+        assert "zone-balance" not in day
+        assert not list(tmp_path.glob(".zone-request-*"))
 
 
 def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):
