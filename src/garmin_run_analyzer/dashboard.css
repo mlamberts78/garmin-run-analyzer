@@ -81,6 +81,7 @@ h2 { margin-bottom: 0.9rem; }
 .controls label { color: var(--muted); }
 select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; padding: 0.4rem; color: inherit; background: #101b24; border: 1px solid var(--border); border-radius: 0.45rem; font: inherit; }
 .health-controls { margin-bottom: 0; }
+.health-period-actions { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .75rem; margin-block: .8rem .35rem; }
 #archive { margin-bottom: 1.15rem; }
 #archive h3 { margin-block: 0 .4rem; }
 #archive p + p { margin-top: .45rem; }
@@ -137,6 +138,7 @@ button:disabled { opacity: 0.6; cursor: default; filter: none; }
 
 @media (max-width: 42rem) {
   .shell { width: calc(100% - 2rem); }
+  #health-archive td, #health-archive th { padding-inline-end: .4rem; white-space: normal; }
   #archive td, #archive th { padding-inline: .35rem; }
   #archive td:first-child, #archive th:first-child { padding-inline-start: 0; }
   .top .shell { align-items: flex-start; flex-direction: column; padding-block: 0.8rem; gap: 0.6rem; }

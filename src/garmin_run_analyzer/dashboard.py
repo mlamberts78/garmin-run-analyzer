@@ -68,6 +68,7 @@ from .util import (
     compact,
     health_request_path,
     history_request_path,
+    next_health_request,
     operational_error_code,
     parse_time,
     run_retry_path,
@@ -411,7 +412,7 @@ def layout(title: str, body: str) -> str:
 <a class="brand" href="/"><span class="mark" aria-hidden="true">G</span> Garmin Run Analyzer</a>
 <nav aria-label="Hoofdnavigatie"><a href="/"{' aria-current="page"' if title == "Activiteiten" else ""}>Activiteiten</a>
 <a href="/summary"{' aria-current="page"' if title == "Trainingsoverzicht" else ""}>Training</a>
-<a href="/health"{' aria-current="page"' if title == "Gezondheid" else ""}>Gezondheid</a>
+<a href="/health"{' aria-current="page"' if title in {"Gezondheid", "Gezondheidsarchief"} else ""}>Gezondheid</a>
 <a href="/status"{' aria-current="page"' if title == "Status" else ""}>Status</a></nav>
 </div></header>
 <main id="main" class="shell">{body}</main><footer class="shell">Gegevens van Garmin. Afgeleide waarden worden lokaal berekend.</footer>
@@ -574,15 +575,15 @@ def select_options(choices: Iterable[tuple[str | int, str]], selected: str | int
     )
 
 
-def health_window(value: str, period: str, today: date) -> tuple[date, int]:
+def health_window(
+    value: str, period: str, today: date, *, allow_any_window: bool = False
+) -> tuple[date, int]:
     end = date.fromisoformat(value)
-    if (
-        value != end.isoformat()
-        or end > today
-        or period not in {str(days) for days in HEALTH_WINDOWS}
-    ):
+    days = int(period)
+    allowed = 1 <= days <= max(HEALTH_WINDOWS) if allow_any_window else days in HEALTH_WINDOWS
+    if value != end.isoformat() or end > today or str(days) != period or not allowed:
         raise ValueError("invalid_health_window")
-    return end, int(period)
+    return end, days
 
 
 def health_value(value: object, unit: str) -> str:
@@ -600,8 +601,52 @@ def health_value(value: object, unit: str) -> str:
     return measure(value, DISPLAY_UNITS.get(unit, unit), 0 if value == int(value) else 1)
 
 
-def health_url(day: date, days: int, metric: str = "") -> str:
-    return f"/health?date={day.isoformat()}&days={days}" + (f"&metric={metric}" if metric else "")
+def health_url(day: date, period: str | int, metric: str = "") -> str:
+    parameter = "days" if isinstance(period, int) else "period"
+    return f"/health?date={day.isoformat()}&{parameter}={period}" + (
+        f"&metric={metric}" if metric else ""
+    )
+
+
+def health_tabs(day: date, period: str | int, metric: str) -> str:
+    labels = {**PERIOD_LABELS, "archive": "Archief"}
+    tabs = "".join(
+        f'<a href="{text(health_url(day, item, metric))}"{' aria-current="page"' if item == period else ""}>{label}</a>'
+        for item, label in labels.items()
+    )
+    return f'<nav aria-label="Gezondheidsperiode">{tabs}</nav>'
+
+
+def health_archive(config: Config, selected: date, today: date, metric: str) -> str:
+    months = []
+    if (config.data / "analyzer.sqlite3").is_file():
+        with open_store(config.data) as store:
+            months = store.health_months(config.timezone, today.isoformat(), metric)
+    if months:
+        rows = []
+        for row in months:
+            month = date.fromisoformat(row["month"] + "-01")
+            rows.append(
+                (
+                    f'<a href="{text(health_url(month, "month", metric))}">{display_month(month)}</a>',
+                    str(row["measured_days"]),
+                    display_date(date.fromisoformat(row["first_day"])),
+                    display_date(date.fromisoformat(row["last_day"])),
+                )
+            )
+        content = table(("Maand", "Meetdagen", "Eerste meetdag", "Laatste meetdag"), rows)
+    else:
+        content = '<p class="muted">Er zijn nog geen metingen opgeslagen. <a href="/status#archive">Bekijk de geschiedenisimport</a>.</p>'
+    context = (
+        f'<p class="muted">{text(HEALTH_LABELS[metric])} · <a href="{text(health_url(selected, "archive"))}">Alle metingen</a></p>'
+        if metric
+        else ""
+    )
+    return layout(
+        "Gezondheidsarchief",
+        f'<h1 class="heading">Gezondheidsarchief</h1><section class="panel">{health_tabs(selected, "archive", metric)}</section>'
+        f'<section class="panel" id="health-archive"><h2>Opgeslagen maanden</h2>{context}{content}</section>',
+    )
 
 
 def health_chart(label: str, unit: str, data: dict[str, Any], link: str = "") -> str:
@@ -669,7 +714,7 @@ def daily_timeline(
 def health_metric_detail(
     metric: str,
     end: date,
-    days: int,
+    period: str | int,
     zone: ZoneInfo,
     cache: Cache,
     history: dict[date, dict[str, Any]],
@@ -679,6 +724,7 @@ def health_metric_detail(
     label = HEALTH_LABELS[metric]
     key_unit = definitions[metric]["unit"]
     divisor = 3600 if key_unit == "s" else 1
+    day_period = period if isinstance(period, int) else "day"
     unit = {"s": "h", "category": "", "score_0_100": "score / 100"}.get(
         key_unit, DISPLAY_UNITS.get(key_unit, key_unit)
     )
@@ -693,7 +739,7 @@ def health_metric_detail(
             "points": points,
             "start": next(iter(history)).isoformat(),
             "end": end.isoformat(),
-            "links": [health_url(day, days, metric) for day in history],
+            "links": [health_url(day, day_period, metric) for day in history],
         }
         if metric == "hrv_nightly_average":
             data["overlays"] = [
@@ -722,7 +768,7 @@ def health_metric_detail(
                     "points": summary_points,
                     "start": next(iter(history)).isoformat(),
                     "end": end.isoformat(),
-                    "links": [health_url(day, days, metric) for day in history],
+                    "links": [health_url(day, day_period, metric) for day in history],
                 },
             )
     if metric.startswith("hrv_"):
@@ -764,24 +810,23 @@ def health_metric_detail(
                     "stacks": stages,
                     "start": next(iter(history)).isoformat(),
                     "end": end.isoformat(),
-                    "links": [health_url(day, days, metric) for day in history],
+                    "links": [health_url(day, day_period, metric) for day in history],
                 },
             )
             chart += '<p class="muted">Diepe slaap is blauw, lichte slaap groen, REM-slaap paars en wakkere tijd goud.</p>'
     rows = [
         (
-            f'<a href="{text(health_url(day, days, metric))}">{display_date(day)}</a>',
+            f'<a href="{text(health_url(day, day_period, metric))}">{display_date(day)}</a>',
             *(health_value(row.get(key), definitions[key]["unit"]) for key in keys),
         )
         for day, row in reversed(history.items())
     ]
     content = table(("Datum", *(HEALTH_LABELS[key] for key in keys)), rows)
     timeline = ""
-    if metric.startswith("resting_") or metric in {
-        "min_heart_rate",
-        "max_heart_rate",
-        "body_battery_latest",
-    }:
+    if (period == "day" or isinstance(period, int)) and (
+        metric.startswith("resting_")
+        or metric in {"min_heart_rate", "max_heart_rate", "body_battery_latest"}
+    ):
         dataset = "body_battery" if metric == "body_battery_latest" else "heart_rate"
         timeline = daily_timeline(end, zone, cache, dataset, sessions)
         if sessions:
@@ -895,11 +940,111 @@ def health_sync_panel(
 <details{expanded}><summary>Dekking per gegevenssoort</summary>{coverage}</details></section>"""
 
 
-def health_overview(config: Config, end: date, days: int, csrf: str, metric: str = "") -> str:
+def period_health_value(
+    key: str, unit: str, readings: list[tuple[date, Any]], *, daily: bool
+) -> tuple[Any, str]:
+    latest = readings[-1][1]
+    if daily:
+        return latest, "Gemeten"
+    if (
+        key in WEIGH_IN_METRICS
+        or key.startswith(("vo2_max_", "hrv_baseline_"))
+        or unit == "category"
+    ):
+        return latest, "Laatste"
+    values = [value for _, value in readings]
+    if key in {
+        "steps",
+        "step_distance",
+        "moderate_intensity",
+        "vigorous_intensity",
+        "active_energy",
+    }:
+        return sum(values), "Totaal"
+    return mean(values), "Gemiddelde"
+
+
+def health_measurements(
+    history: dict[date, dict[str, Any]],
+    selected: date,
+    period: str | int,
+    ready: bool,
+    definitions: dict[str, dict[str, str]],
+) -> str:
+    daily = period == "day" or isinstance(period, int)
+    window = {selected: history[selected]} if daily else history
+    available = {key for values in window.values() for key in values}
+    if not available:
+        if not ready:
+            message = "Na de eerste Garmin-import kun je gezondheidsgegevens synchroniseren."
+        elif daily:
+            message = "Voor deze datum zijn geen Garmin-metingen opgeslagen."
+        else:
+            message = "Voor deze periode zijn geen Garmin-metingen opgeslagen."
+        return f'<div class="panel empty"><p>{message}</p></div>'
+
+    def summary(key: str) -> tuple[str, str]:
+        readings = [(day, values[key]) for day, values in window.items() if key in values]
+        if not readings:
+            return "—", ""
+        unit = definitions[key]["unit"]
+        value, basis = period_health_value(key, unit, readings, daily=daily)
+        if daily:
+            return health_value(value, unit), ""
+        note = f"{basis} · {len(readings)} meetdagen"
+        if basis == "Laatste":
+            note += f" · {display_date(readings[-1][0])}"
+        return health_value(value, unit), f'<span class="muted summary-note">{text(note)}</span>'
+
+    panels = []
+    for title, fields in HEALTH_SECTIONS.items():
+        items = []
+        for key, label in fields:
+            value, note = summary(key)
+            items.append(
+                f'<div><dt><a href="{text(health_url(selected, period, key))}">{text(label)}</a></dt>'
+                f"<dd>{value}{note}</dd></div>"
+            )
+        panels.append(
+            f'<section class="panel"><h2>{text(title)}</h2><dl class="metrics">{"".join(items)}</dl></section>'
+        )
+    shown = {key for fields in HEALTH_SECTIONS.values() for key, _ in fields}
+    other = []
+    for key in definitions:
+        if key in available and key not in shown:
+            value, note = summary(key)
+            other.append(
+                (
+                    f'<a href="{text(health_url(selected, period, key))}">{text(HEALTH_LABELS[key])}</a>',
+                    f"{value}{note}",
+                )
+            )
+    if other:
+        panels.append(
+            f'<details class="panel"><summary>Meer opgeslagen metingen</summary>{table(("Meting", "Waarde"), other)}</details>'
+        )
+    return "".join(panels)
+
+
+def health_overview(
+    config: Config, selected_date: date, period: str | int, csrf: str, metric: str = ""
+) -> str:
     zone = ZoneInfo(config.timezone)
     now = utcnow()
     today = now.astimezone(zone).date()
-    start = previous_date(end, days - 1)
+    legacy = isinstance(period, int)
+    if isinstance(period, int):
+        end = selected_date
+        start = previous_date(end, period - 1)
+        next_date = min(today, end + timedelta(days=period)) if end < today else None
+        title = f"{display_date(start)} t/m {display_date(end)}"
+    else:
+        start, stop = summary_window(period, selected_date.isoformat(), today)
+        end = min(today, stop - timedelta(days=1))
+        next_date = stop if stop <= today else None
+        title = period_title(period, start)
+    day_period = period if legacy else "day"
+    days = (end - start).days + 1
     cache: Cache = {}
     summary: dict[str, Any] = {}
     backoff = ""
@@ -914,7 +1059,7 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
                 latest_weight = store.latest_weight(config.timezone, end.isoformat())
             summary = json.loads(store.meta("health_sync_result") or "{}")
             backoff = retry_time(store.garmin_retry_at(), zone)
-            if metric:
+            if metric and (period == "day" or legacy):
                 sessions = store.activities_between(
                     datetime.combine(end, time.min, zone).timestamp(),
                     datetime.combine(end + timedelta(days=1), time.min, zone).timestamp(),
@@ -924,10 +1069,13 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
     for (day, _dataset), (_, recorded) in cache.items():
         if recorded:
             history[day].update(recorded["values"])
-    values = history[end]
     definitions = metric_definitions(tuple(DATASETS))
     has_day_details = (
-        ready and end < today and bool(metric) and definitions[metric]["dataset"] in DETAIL_DATASETS
+        ready
+        and (period == "day" or legacy)
+        and end < today
+        and bool(metric)
+        and definitions[metric]["dataset"] in DETAIL_DATASETS
     )
     detail_pending = has_day_details and health_request_path(config.data, end, 1).is_file()
     status_days = (
@@ -956,10 +1104,18 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
         if ready
         else ""
     )
+    other_sync = ""
+    if ready and not pending and (request := next_health_request(config.data)):
+        _, request_day, request_days = request
+        request_url = text(health_url(request_day, request_days))
+        other_sync = (
+            '<p class="muted chart-note" role="status">Gezondheidssynchronisatie staat in de wachtrij '
+            f'voor een andere periode. <a href="{request_url}#health-sync">Bekijk de voortgang</a>.</p>'
+        )
 
     weight = ""
     if metric in ("", "weight_kg"):
-        weight_link = text(health_url(end, days, "weight_kg"))
+        weight_link = text(health_url(selected_date, period, "weight_kg"))
         heading = "Laatst opgeslagen weging"
         if not metric:
             heading = f'<a href="{weight_link}">{heading}</a>'
@@ -968,12 +1124,15 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
             weigh_in = reading_data["values"]
             reading = health_value(weigh_in["weight_kg"], "kg")
             measured_day = date.fromisoformat(latest_weight["day"])
-            reading_url = text(health_url(measured_day, days, "weight_kg"))
-            weight_note = (
-                "Voor deze datum is geen weging opgeslagen." if measured_day != end else ""
-            )
+            reading_url = text(health_url(measured_day, day_period, "weight_kg"))
+            weight_note = ""
+            if legacy or period == "day":
+                if measured_day != end:
+                    weight_note = "Voor deze datum is geen weging opgeslagen."
+            elif measured_day < start:
+                weight_note = "Deze weging valt vóór de gekozen periode."
             composition = "".join(
-                f'<div><dt><a href="{text(health_url(measured_day, days, key))}">{label}</a></dt>'
+                f'<div><dt><a href="{text(health_url(measured_day, day_period, key))}">{label}</a></dt>'
                 f"<dd>{health_value(weigh_in[key], definitions[key]['unit'])}"
                 f'<span class="muted summary-note">{text(clock_time(weigh_in_time(reading_data, key), zone))}</span></dd></div>'
                 for key, label in WEIGH_IN_LABELS.items()
@@ -984,19 +1143,11 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
         else:
             weight = f'<section class="panel"><h2>{heading}</h2><p class="muted">Tot en met de gekozen datum is geen weging opgeslagen.</p></section>'
 
-    panels = ""
-    if values:
-        for title, fields in HEALTH_SECTIONS.items():
-            items = "".join(
-                f'<div><dt><a href="{text(health_url(end, days, key))}">{text(label)}</a></dt><dd>{health_value(values.get(key), definitions[key]["unit"])}</dd></div>'
-                for key, label in fields
-            )
-            panels += f'<section class="panel"><h2>{text(title)}</h2><dl class="metrics">{items}</dl></section>'
-    else:
-        message = "Voor deze datum zijn geen Garmin-metingen opgeslagen."
-        if not ready:
-            message = "Na de eerste Garmin-import kun je gezondheidsgegevens synchroniseren."
-        panels = f'<div class="panel empty"><p>{message}</p></div>'
+    panels = (
+        health_measurements(history, selected_date, period, ready, definitions)
+        if not metric
+        else ""
+    )
 
     charts = ""
     has_gaps = False
@@ -1011,15 +1162,15 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
                     "points": points,
                     "start": start.isoformat(),
                     "end": end.isoformat(),
-                    "links": [health_url(day, days, key) for day in history],
+                    "links": [health_url(day, day_period, key) for day in history],
                 },
-                health_url(end, days, key),
+                health_url(selected_date, period, key),
             )
     trends = ""
     if any(history.values()):
         rows = [
             (
-                f'<a href="/health?date={day.isoformat()}&amp;days={days}">{display_date(day)}</a>',
+                f'<a href="{text(health_url(day, day_period))}">{display_date(day)}</a>',
                 *(
                     health_value(row.get(key), definitions[key]["unit"])
                     for key in (
@@ -1053,7 +1204,6 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
 <details{" open" if not charts else ""}><summary>Dagelijkse metingen</summary>{readings}</details></section>
 """
 
-    options = select_options(((period, f"{period} dagen") for period in HEALTH_WINDOWS), days)
     recent_pending = health_request_path(config.data, today, RECENT_HEALTH_DAYS).is_file()
     recent_link = text(health_url(today, RECENT_HEALTH_DAYS))
     sync = (
@@ -1079,7 +1229,7 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
     )
     unsupported = ", ".join(UNSUPPORTED_LABELS[name] for name in UNSUPPORTED_METRICS)
     selected = (
-        health_metric_detail(metric, end, days, zone, cache, history, sessions, definitions)
+        health_metric_detail(metric, end, period, zone, cache, history, sessions, definitions)
         if metric
         else ""
     )
@@ -1088,17 +1238,25 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
     if metric:
         content = f"{weight}{selected}"
     back = (
-        f'<a class="back" href="{text(health_url(end, days))}">Alle gezondheidsmetingen</a>'
+        f'<a class="back" href="{text(health_url(selected_date, period))}">Alle gezondheidsmetingen</a>'
         if metric
         else ""
     )
+    previous_url = text(health_url(previous_date(start, 1), period, metric))
+    today_url = text(health_url(today, period, metric))
+    next_link = (
+        f'<a href="{text(health_url(next_date, period, metric))}">Volgende</a>' if next_date else ""
+    )
+    period_parameter = "days" if legacy else "period"
     return layout(
         "Gezondheid",
-        f'''{back}<div class="heading"><h1>Gezondheid en herstel</h1><a class="button secondary" href="{text(health_url(end, days, metric))}">Vernieuwen</a></div>
-<section class="panel"><div class="heading health-controls"><form class="controls" action="/health">
-{hidden_metric}
-<label>Datum <input type="date" name="date" value="{end.isoformat()}" max="{today.isoformat()}" required></label>
-<label>Tonen over <select name="days">{options}</select></label><button class="secondary" type="submit">Tonen</button></form>{sync}</div>{sync_note}{day_detail}</section>
+        f'''{back}<div class="heading"><div><h1>Gezondheid en herstel</h1><p class="muted">{text(title)}</p></div><a class="button secondary" href="{text(health_url(selected_date, period, metric))}">Vernieuwen</a></div>
+<section class="panel"><div class="heading health-controls">{health_tabs(selected_date, period, metric)}<form class="controls" action="/health">
+<input type="hidden" name="{period_parameter}" value="{period}">{hidden_metric}
+<label>Datum <input type="date" name="date" value="{selected_date.isoformat()}" max="{today.isoformat()}" required></label>
+<button class="secondary" type="submit">Tonen</button></form></div>
+<div class="health-period-actions"><nav aria-label="Periodes in het gezondheidsoverzicht"><a href="{previous_url}">Vorige</a><a href="{today_url}">Vandaag</a>{next_link}</nav>{sync}</div>
+{sync_note}{other_sync}{day_detail}</section>
 {status}{content}<p class="muted">De Garmin Personal API levert geen gegevens voor {text(unsupported)}.</p><script src="/dashboard.js" defer></script>''',
     )
 
@@ -1500,6 +1658,14 @@ def summary_url(period: str, day: date) -> str:
     return f"/summary?period={period}&date={day.isoformat()}"
 
 
+def period_title(period: str, start: date) -> str:
+    if period == "month":
+        return display_month(start)
+    if period == "week":
+        return f"Week van {display_date(start)}"
+    return display_date(start)
+
+
 def weekly_overview(store: Store, zone: ZoneInfo) -> str:
     now = utcnow()
     today = now.astimezone(zone).date()
@@ -1657,29 +1823,8 @@ def summary_health(
                 if period != "day"
                 else "Laatste Body Battery"
             )
-        basis = "Gemeten"
-        last, latest = measured[-1]
-        if period == "day":
-            value = latest
-        elif (
-            key in WEIGH_IN_METRICS
-            or key.startswith(("vo2_max_", "hrv_baseline_"))
-            or unit == "category"
-        ):
-            value = latest
-            basis = "Laatste"
-        elif key in {
-            "steps",
-            "step_distance",
-            "moderate_intensity",
-            "vigorous_intensity",
-            "active_energy",
-        }:
-            value = sum(value for _, value in measured)
-            basis = "Totaal"
-        else:
-            value = mean(value for _, value in measured)
-            basis = "Gemiddelde"
+        last = measured[-1][0]
+        value, basis = period_health_value(key, unit, measured, daily=period == "day")
         formatted = health_value(value, unit)
         details.append(
             (text(label), text(basis), formatted, str(len(measured)), display_date(last))
@@ -1723,7 +1868,7 @@ def summary_health(
         status += " Garmin-synchronisatie gaf " + ", ".join(sync_result["warnings"]) + "."
     status_view = f'<p class="muted" role="status">{text(status.strip())}</p>' if status else ""
     return f"""<section class="panel" id="period-health"><div class="heading"><h2>Gezondheid en herstel</h2>
-<div class="summary-actions"><a href="/health?date={end.isoformat()}">Gezondheidsdetails</a>{action}</div></div>{status_view}{content}</section>"""
+<div class="summary-actions"><a href="{text(health_url(end, period))}">Gezondheidsdetails</a>{action}</div></div>{status_view}{content}</section>"""
 
 
 def planned_workouts(report: dict[str, Any]) -> str:
@@ -1867,11 +2012,7 @@ def period_detail(
                 )
             )
         by_date = f'<details class="panel"><summary>Dagelijkse trainingstotalen</summary>{table(("Datum", "Activiteiten", "Afstand", "Tijd", "Trainingsbelasting"), daily)}</details>'
-    period_label = {
-        "day": display_date(start),
-        "week": f"Week van {display_date(start)}",
-        "month": display_month(start),
-    }[period]
+    period_label = period_title(period, start)
     tabs = "".join(
         f'<a href="{text(summary_url(item, selected))}"{' aria-current="page"' if item == period else ""}>{PERIOD_LABELS[item]}</a>'
         for item in SUMMARY_PERIODS
@@ -2443,20 +2584,35 @@ class Handler(BaseHTTPRequestHandler):
             elif route.path == "/health":
                 query = parse_qs(route.query, keep_blank_values=True)
                 config = self.server.config
-                today = utcnow().astimezone(ZoneInfo(config.timezone)).date()
+                today = self.summary_today()
+                day_value = query.get("date", [today.isoformat()])[0]
+                metric = query.get("metric", [""])[0]
+                period: str | int
                 try:
-                    day, period = health_window(
-                        query.get("date", [today.isoformat()])[0],
-                        query.get("days", ["14"])[0],
-                        today,
-                    )
-                    metric = query.get("metric", [""])[0]
                     if metric and metric not in HEALTH_LABELS:
                         raise ValueError("invalid_health_metric")
+                    if "days" in query and "period" not in query:
+                        day, period = health_window(
+                            day_value, query["days"][0], today, allow_any_window=True
+                        )
+                    else:
+                        day = date.fromisoformat(day_value)
+                        default = "day" if "date" in query or metric else "week"
+                        period = query.get("period", [default])[0]
+                        if (
+                            day.isoformat() != day_value
+                            or day > today
+                            or period not in (*SUMMARY_PERIODS, "archive")
+                        ):
+                            raise ValueError("invalid_health_period")
                 except ValueError:
                     self.reply("Kies een geldige datum en periode.", status=HTTPStatus.BAD_REQUEST)
                     return
-                self.reply(health_overview(config, day, period, self.server.csrf, metric))
+                self.reply(
+                    health_archive(config, day, today, metric)
+                    if period == "archive"
+                    else health_overview(config, day, period, self.server.csrf, metric)
+                )
             elif match := WEEK_PATH.fullmatch(route.path):
                 self.show_week(match[1])
             elif route.path == "/summary":
@@ -2939,7 +3095,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(
             "",
             status=HTTPStatus.SEE_OTHER,
-            headers={"Location": health_url(end, view_days, metric)},
+            headers={"Location": health_url(end, "day" if days == 1 else view_days, metric)},
         )
 
     def request_analysis(self, activity_id: int, *, running: bool) -> None:

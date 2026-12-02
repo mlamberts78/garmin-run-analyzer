@@ -365,7 +365,7 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
             "Gewicht door de tijd" in weight_detail and "Alle gezondheidsmetingen" in weight_detail
         )
         assert "Dagelijkse metingen" not in weight_detail
-        assert "Voor deze datum is geen weging opgeslagen." in empty
+        assert "Deze weging valt vóór de gekozen periode." in empty
         assert (
             "Tot en met de gekozen datum is geen weging opgeslagen"
             in request(server, "/health?date=2026-11-17")[2]
@@ -409,6 +409,7 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
             "Gezondheidssynchronisatie staat in de wachtrij" in queued
             and "Status gezondheidssynchronisatie" in queued
         )
+        queued = request(server, "/health?date=2026-12-01&days=14")[2]
         assert "<td>Vetpercentage</td><td>14</td><td>0</td><td>0</td><td>14</td>" in queued
         assert source.calls == []
         with open_store(tmp_path, write=True) as store, process_lock(tmp_path / ".worker.lock"):
@@ -442,6 +443,65 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
         assert len(source.calls) == len(
             DATASETS
         )  # Rendering reads SQLite and makes no Garmin calls.
+
+
+def test_health_calendar_navigates_saved_dates_and_indexes_all_months(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 2, 11, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.set_meta("initialized", str(now.timestamp()))
+            store.save_health(
+                [
+                    (
+                        zone,
+                        day,
+                        "daily_summary",
+                        now.timestamp(),
+                        json.dumps({"values": values, "timestamps": {}, "series": {}})
+                        if values is not None
+                        else None,
+                    )
+                    for zone, day, values in (
+                        ("Europe/Amsterdam", "2024-06-03", {"steps": 0, "respiration_max": 18}),
+                        ("Europe/Amsterdam", "2024-07-03", None),
+                        ("Europe/Amsterdam", "2026-11-29", {"steps": 1000}),
+                        ("Europe/Amsterdam", "2026-11-30", {"steps": 2000, "stress_average": 10}),
+                        ("Europe/Amsterdam", "2026-12-01", {"steps": 3000, "stress_average": 20}),
+                        ("UTC", "2024-01-03", {"steps": 500}),
+                    )
+                ]
+            )
+        week = request(server, "/health")[2]
+        assert 'aria-current="page">Week' in week and "Week van 30 november 2026" in week
+        assert "5.000 stappen" in week and "Totaal · 2 meetdagen" in week
+        assert "Gemiddelde · 2 meetdagen" in week
+        assert 'period=week">Vorige' in week and 'period=week">Vandaag' in week
+        assert 'select name="days"' not in week
+
+        month = request(server, "/health?period=month&date=2026-11-03")[2]
+        assert 'aria-current="page">Maand' in month and "November 2026" in month
+        assert "3.000 stappen" in month and 'date=2026-12-01&amp;period=month">Volgende' in month
+        day = request(server, "/health?period=day&date=2024-06-03")[2]
+        assert 'aria-current="page">Dag' in day and "0 stappen" in day
+        assert "Meer opgeslagen metingen" in day and "metric=respiration_max" in day
+
+        detail = request(server, "/health?period=month&date=2026-11-03&metric=steps")[2]
+        data = json.loads(unescape(re.search(r'data-health-chart="([^"]+)', detail)[1]))
+        assert data["start"] == "2026-11-01" and data["end"] == "2026-11-30"
+        assert data["points"][-2:] == [1000, 2000]
+        assert data["links"][-1] == "/health?date=2026-11-30&period=day&metric=steps"
+
+        archive = request(server, "/health?period=archive")[2]
+        assert 'aria-current="page">Archief' in archive and "Juni 2024" in archive
+        assert "Juli 2024" not in archive and "Januari 2024" not in archive
+        assert "date=2024-06-01&amp;period=month" in archive
+        filtered = request(server, "/health?period=archive&metric=stress_average")[2]
+        assert "Juni 2024" not in filtered and "November 2026" in filtered
+        assert "period=month&amp;metric=stress_average" in filtered
+        assert request(server, "/health?period=year")[0] == 400
+        assert request(server, "/health?period=month&date=2026-12-03")[0] == 400
+        assert not list(tmp_path.glob(".health-request-*"))
 
 
 def test_health_metric_week_and_similar_run_links_use_local_activity_types(tmp_path, monkeypatch):
@@ -737,7 +797,10 @@ def test_archive_request_and_recent_health_update_are_separate_from_view(tmp_pat
             "/health/sync",
             body={**form, "date": "2024-01-03", "days": "1", "metric": "resting_heart_rate"},
         )
-        assert code == 303 and "/health?date=2024-01-03&days=7&metric=resting_heart_rate" in headers
+        assert (
+            code == 303
+            and "/health?date=2024-01-03&period=day&metric=resting_heart_rate" in headers
+        )
 
 
 def test_training_load_shows_personal_run_rating_and_comparable_periods(tmp_path, monkeypatch):

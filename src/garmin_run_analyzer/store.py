@@ -480,6 +480,17 @@ class Store:
             (timezone, start, end),
         ).fetchall()
 
+    def health_months(self, timezone: str, end: str, metric: str) -> list[sqlite3.Row]:
+        return self.db.execute(
+            """SELECT substr(day, 1, 7) AS month, count(DISTINCT day) AS measured_days,
+                      min(day) AS first_day, max(day) AS last_day
+               FROM health_cache
+               WHERE timezone=? AND day<=? AND payload IS NOT NULL
+                   AND (?='' OR json_extract(payload, ?) IS NOT NULL)
+               GROUP BY month ORDER BY month DESC""",
+            (timezone, end, metric, f"$.values.{metric}"),
+        ).fetchall()
+
     def health_coverage(self, timezone: str, start: str, end: str) -> dict[str, dict[str, int]]:
         return {
             dataset: {"saved": saved, "empty": empty}
