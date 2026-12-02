@@ -35,6 +35,13 @@ from garmin_run_analyzer.util import (
 )
 from garmin_run_analyzer.worker import Worker
 
+CLOUDFLARE_HOST = "garmin.example.com"
+CLOUDFLARE_HEADERS = (
+    ("CF-Connecting-IP", "203.0.113.42"),
+    ("X-Forwarded-For", "203.0.113.42"),
+    ("X-Forwarded-Proto", "https"),
+)
+
 
 class Request:
     def __init__(self, raw: bytes):
@@ -91,20 +98,44 @@ def configure(tmp_path, monkeypatch, *, calendar_url="", workouts=False):
     return Dashboard(("127.0.0.1", 0), config, lambda: {**read_status(config), "worker": "healthy"})
 
 
-def test_login_free_dashboard_accepts_only_direct_local_access(tmp_path, monkeypatch):
+def test_login_free_dashboard_accepts_lan_and_cloudflare_access(tmp_path, monkeypatch):
     with configure(tmp_path, monkeypatch) as server:
         assert not (tmp_path / "dashboard_password").exists()
         with open_store(tmp_path, write=True) as store, store.db:
             store.set_meta("initialized", str(START.timestamp()))
         assert request(server, "/", host="192.168.2.3:2000", peer="192.168.2.40")[0] == 200
         assert request(server, "/", host="rocky.lan:2000", peer="::ffff:192.168.2.40")[0] == 200
-        assert request(server, "/", host="garmin.example.com")[0] == 403
-        assert request(server, "/", peer="8.8.8.8")[0] == 403
-        assert request(server, "/", request_headers=[("CF-Connecting-IP", "8.8.8.8")])[0] == 403
-        authless = {"id": "test", "csrf": server.csrf}
-        assert request(server, "/sync", origin="https://outside.invalid", body=authless)[0] == 403
+        proxy = {
+            "host": CLOUDFLARE_HOST,
+            "peer": "172.18.0.2",
+            "request_headers": CLOUDFLARE_HEADERS,
+        }
+        code, headers, _ = request(server, "/", **proxy)
+        assert code == 200 and "WWW-Authenticate" not in headers
+        assert request(server, "/dashboard.js", **proxy)[0] == 200
+        external = proxy | {"peer": "198.51.100.10"}
+        assert request(server, "/", **external)[0] == 403
+        form = {"csrf": server.csrf}
+        assert (
+            request(
+                server,
+                "/sync",
+                host=CLOUDFLARE_HOST,
+                request_headers=(*CLOUDFLARE_HEADERS, ("X-Forwarded-Host", "outside.invalid")),
+                origin="https://outside.invalid",
+                body=form,
+            )[0]
+            == 403
+        )
         assert request(server, "/sync", body={"csrf": "bad"})[0] == 403
-        assert request(server, "/sync", body={"csrf": server.csrf})[0] == 303
+        assert (
+            request(server, "/sync", body=form, origin=f"https://{CLOUDFLARE_HOST}", **external)[0]
+            == 403
+        )
+        assert (
+            request(server, "/sync", body=form, origin=f"https://{CLOUDFLARE_HOST}", **proxy)[0]
+            == 303
+        )
 
 
 def test_training_planner_requires_local_access_and_exact_website_approval(tmp_path, monkeypatch):
@@ -505,7 +536,7 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
         assert request(server, "/health/sync", body=form, origin="http://outside.invalid")[0] == 403
         assert request(server, "/health/sync", body={**form, "csrf": "bad"})[0] == 403
         assert request(server, "/health/sync", body={**form, "days": "91"})[0] == 400
-        host = "garmin.lan"
+        host = CLOUDFLARE_HOST
         assert (
             request(server, "/health/sync", body=form, host=host, origin="https://outside.invalid")[
                 0
@@ -523,11 +554,17 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
                 body={**form, "csrf": "bad"},
                 host=host,
                 origin=f"https://{host}",
+                request_headers=CLOUDFLARE_HEADERS,
             )[0]
             == 403
         )
         code, headers, _ = request(
-            server, "/health/sync", body=form, host=f"{host}:443", origin=f"https://{host}"
+            server,
+            "/health/sync",
+            body=form,
+            host=f"{host}:443",
+            origin=f"https://{host}",
+            request_headers=CLOUDFLARE_HEADERS,
         )
         assert code == 303 and "Location: /health?date=2026-12-01&days=14" in headers
         marker = health_request_path(tmp_path, (now + timedelta(hours=1)).date(), 14)
@@ -893,7 +930,9 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
         assert "Aeroob trainingseffect</td><td>3,5 / 5</td><td>3,5 / 5</td><td>1 van 2" in month
         assert "Anaeroob trainingseffect</td><td>0,0 / 5</td><td>0,0 / 5</td><td>1 van 2" in month
         assert "Anaeroob trainingseffect</dt><dd>0,0 / 5" in request(server, "/activities/102")[2]
-        week = request(server, week_url)[2]
+        proxy = {"host": CLOUDFLARE_HOST, "request_headers": CLOUDFLARE_HEADERS}
+        week_code, _, week = request(server, week_url, **proxy)
+        assert week_code == 200
         assert (
             "Week van 30 november 2026" in week
             and "1 van 2 activiteiten" in week
@@ -924,7 +963,12 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
         assert (
             request(server, "/summary/zones", body=form, origin="http://outside.invalid")[0] == 403
         )
-        assert request(server, "/summary/zones", body=form)[0] == 303
+        assert (
+            request(
+                server, "/summary/zones", body=form, origin=f"https://{CLOUDFLARE_HOST}", **proxy
+            )[0]
+            == 303
+        )
         queued = zone_request_path(tmp_path, 103)
         assert queued.is_file() and (queued, queued.stat().st_mtime_ns) in dashboard_requests(
             tmp_path

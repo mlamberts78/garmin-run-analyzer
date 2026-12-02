@@ -13,7 +13,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
-from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
+from ipaddress import IPv6Address, ip_address, ip_network
 from statistics import mean, median
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -125,15 +125,6 @@ FORM_BYTES = 1024
 LAN_NETWORKS = tuple(
     ip_network(value)
     for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10")
-)
-PROXY_HEADERS = (
-    "Forwarded",
-    "X-Forwarded-For",
-    "X-Forwarded-Host",
-    "X-Forwarded-Proto",
-    "X-Real-IP",
-    "CF-Connecting-IP",
-    "True-Client-IP",
 )
 RUN_PATH = re.compile(r"/runs/([1-9][0-9]{0,18})(\.json)?")
 ACTIVITY_PATH = re.compile(r"/activities/([1-9][0-9]{0,18})")
@@ -449,26 +440,14 @@ def same_dashboard_origin(host: str, origins: list[str]) -> bool:
     return False
 
 
-def local_address(address: IPv4Address | IPv6Address) -> bool:
+def private_peer(peer: str) -> bool:
+    try:
+        address = ip_address(peer)
+    except ValueError:
+        return False
     if isinstance(address, IPv6Address) and address.ipv4_mapped:
         address = address.ipv4_mapped
     return address.is_loopback or any(address in network for network in LAN_NETWORKS)
-
-
-def local_dashboard(host: str, peer: str) -> bool:
-    try:
-        if not local_address(ip_address(peer)):
-            return False
-    except ValueError:
-        return False
-    name = host[1:].partition("]")[0] if host.startswith("[") else host.partition(":")[0]
-    try:
-        return local_address(ip_address(name))
-    except ValueError:
-        name = name.casefold().rstrip(".")
-        return bool(
-            re.fullmatch(r"[a-z0-9-]+", name) or name.endswith((".local", ".lan", ".home.arpa"))
-        )
 
 
 def retry_time(timestamp: float, zone: ZoneInfo) -> str:
@@ -3878,23 +3857,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def permitted(self) -> bool:
-        host = self.headers.get("Host", "")
-        if not HOST.fullmatch(host):
+    def valid_request(self) -> bool:
+        if not HOST.fullmatch(self.headers.get("Host", "")):
             self.reply("Ongeldige dashboardhost.", status=HTTPStatus.BAD_REQUEST)
             return False
-        if any(header in self.headers for header in PROXY_HEADERS) or not local_dashboard(
-            host, self.client_address[0]
-        ):
-            self.reply(
-                "Dit dashboard is alleen rechtstreeks via het lokale netwerk bereikbaar.",
-                status=HTTPStatus.FORBIDDEN,
-            )
+        # A local reverse proxy can forward a public hostname and client IP.
+        if not private_peer(self.client_address[0]):
+            self.reply(HTTPStatus.FORBIDDEN.phrase, status=HTTPStatus.FORBIDDEN)
             return False
         return True
 
     def do_GET(self) -> None:
-        if not self.permitted():
+        if not self.valid_request():
             return
         if not self.path.startswith("/") or self.path.startswith("//"):
             self.not_found()
@@ -4369,7 +4343,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(activity_detail(activity, zone, status, training, scores))
 
     def do_POST(self) -> None:
-        if not self.permitted():
+        if not self.valid_request():
             return
         retry = RETRY_PATH.fullmatch(self.path)
         analysis = ANALYSIS_PATH.fullmatch(self.path)

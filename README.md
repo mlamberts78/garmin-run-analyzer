@@ -17,7 +17,7 @@ docker compose up -d --build
 docker compose logs -f analyzer
 ```
 
-On the first start, the analyzer loads 42 days of summaries. Docker keeps the database and exports in the `data` volume. Git ignores your local Compose file. Open `http://<server-private-ip>:2000` directly from your local network. On the Docker host, use [127.0.0.1:2000](http://127.0.0.1:2000). [Private dashboard](docs/runbook.md#private-dashboard)
+On the first start, the analyzer loads 42 days of summaries. Docker keeps the database and exports in the `data` volume. Git ignores your local Compose file. Open `http://<server-private-ip>:2000` from your local network or use your Cloudflare Access hostname. On the Docker host, use [127.0.0.1:2000](http://127.0.0.1:2000). [Private dashboard](docs/runbook.md#private-dashboard)
 
 ## What happens after a run
 
@@ -51,7 +51,7 @@ For commands against an active service, use `docker compose exec analyzer garmin
 | `watch` | Repeats the cycle on the configured interval. The Compose file uses `watch --bootstrap-if-needed` to initialize an empty database. |
 | `status` | Shows the poll watermark, worker condition, dashboard requests, recent operational errors, and tunnel readiness. |
 | `health` | Checks worker liveness, listing freshness, and upstream degradation locally. |
-| `dashboard` | Serves the dashboard at port 2000 for direct local network access. |
+| `dashboard` | Serves the dashboard at port 2000 for local or authenticated proxy access. |
 | `mcp` | Serves authenticated, read-only run tools for the private OpenAI tunnel. |
 
 Exit codes are 0 for success, 1 for operational failure, 2 for invalid CLI usage, 3 when a requested run is absent, and 130 on interrupted one-shot commands. Operational errors go to stderr. `once` can return 1 after committing independent successful work.

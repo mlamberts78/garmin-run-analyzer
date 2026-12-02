@@ -30,7 +30,7 @@ The status should show an initialized database and a healthy worker after the fi
 
 ## Private dashboard
 
-Open `http://<server-private-ip>:2000` directly from your trusted local network, or use [127.0.0.1:2000](http://127.0.0.1:2000) on the Docker host. A local hostname such as `rocky.lan` also works. The local network can read dashboard data and perform dashboard actions. Keep port 2000 private at the router and firewall. The dashboard rejects public hostnames, public peers and known forwarding headers. Use the local address if you previously reached the dashboard through Cloudflare. Garmin Connect and the MCP tunnel use their own authentication. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+Open `http://<server-private-ip>:2000` from your trusted local network, or use [127.0.0.1:2000](http://127.0.0.1:2000) on the Docker host. A local hostname such as `rocky.lan` also works. The dashboard has no built-in login. Keep port 2000 private at the router and firewall. For remote access, Cloudflare Access handles sign-in and the tunnel connects to the dashboard from the Docker host or a private network address. Preserve the browser's hostname in the upstream `Host` header so form submissions match the browser's origin. Garmin Connect and the MCP tunnel use their own authentication. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
 Open **Activiteiten** for **Laatste hardlooptraining**, **Nu synchroniseren** and the recent activity list. Choose **Nu synchroniseren** after Garmin Connect has received the activity. The worker runs its normal discovery and import checks between scheduled polls. Sync requests remain queued during Garmin backoff.
 
