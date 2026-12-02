@@ -29,6 +29,7 @@ from .health_data import (
     WEIGH_IN_METRICS,
     merge_weigh_in,
     normalize_health,
+    normalize_weights,
 )
 from .normalize import Metrics, activity_metrics, number, rest_metrics
 from .training import workout_steps, zone_profiles
@@ -321,38 +322,76 @@ class Garmin:
         return self.call(lambda: self.client.download_activity(activity_id))
 
     def health(self, dataset: str, start: date, end: date) -> dict[str, dict[str, Any]]:
-        zone = ZoneInfo(self.config.timezone)
-        reports: dict[str, dict[str, Any]] = {}
         if dataset == "weight":
-            # The Personal API also exposes individual weigh-ins without daily summaries.
-            try:
-                raw = self.call(
-                    partial(self.client.get, f"/weight-service/weight/all/{start}/{end}")
-                )
-            except AppError as exc:
-                if exc.status not in (404, 405):
-                    raise
-            else:
-                reports = normalize_health(dataset, raw, start, end, zone)
-                if len(reports) == (end - start).days + 1 and all(
-                    WEIGH_IN_METRICS.keys() <= day["values"].keys() for day in reports.values()
-                ):
-                    return reports
+            return self.weigh_ins(start, end)
         method = getattr(self.client, DATASETS[dataset].method)
         args = (start,) if dataset in SINGLE_DATE_METHODS else (start, end)
-        try:
-            raw = self.call(partial(method, *args))
-        except AppError as exc:
-            if reports and exc.status in (404, 405):
+        raw = self.call(partial(method, *args))
+        return normalize_health(dataset, raw, start, end, ZoneInfo(self.config.timezone))
+
+    def weigh_ins(
+        self, start: date, end: date, *, checks: list[dict[str, Any]] | None = None
+    ) -> dict[str, dict[str, Any]]:
+        zone = ZoneInfo(self.config.timezone)
+        reports: dict[str, dict[str, Any]] = {}
+        attempts = (
+            ("range_all", partial(self.client.get_weight_measurements, start, end)),
+            ("individual", partial(self.client.get, f"/weight-service/weight/all/{start}/{end}")),
+            (
+                "range_latest",
+                partial(
+                    self.client.get,
+                    f"/weight-service/weight/range/{start}/{end}",
+                    params={"includeAll": "false"},
+                ),
+            ),
+        )
+        accepted = False
+        errors: list[AppError] = []
+        for endpoint, fetch in attempts:
+            if checks is None and endpoint == "range_latest" and reports:
+                break
+            check: dict[str, Any] = {"endpoint": endpoint}
+            if checks is not None:
+                checks.append(check)
+            try:
+                raw = self.call(fetch)
+                batch = normalize_weights(
+                    raw, start, end, zone, check=check if checks is not None else None
+                )
+            except AppError as exc:
+                check["error"] = exc.code
+                if exc.retry_after or (
+                    exc.status not in (400, 404, 405)
+                    and exc.code
+                    not in {
+                        "unknown_weight_response",
+                        "weight_entries_missing",
+                        "invalid_health_date",
+                        "unusable_weight_measurement",
+                    }
+                ):
+                    raise
+                errors.append(exc)
+                continue
+            accepted = True
+            check["usable_days"] = len(batch)
+            for day, report in batch.items():
+                existing = reports.setdefault(day, report)
+                if existing is not report:
+                    merge_weigh_in(existing, report)
+            if (
+                checks is None
+                and len(reports) == (end - start).days + 1
+                and all(WEIGH_IN_METRICS.keys() <= day["values"].keys() for day in reports.values())
+            ):
                 return reports
-            raise
-        supplemental = normalize_health(dataset, raw, start, end, zone)
-        if dataset != "weight":
-            return supplemental
-        for day, report in supplemental.items():
-            existing = reports.setdefault(day, report)
-            if existing is not report:
-                merge_weigh_in(existing, report)
+        if not reports:
+            malformed = next((error for error in errors if not error.status), None)
+            if malformed is not None:
+                raise malformed
+            if not accepted and errors:
+                raise errors[0]
         return reports
 
     def heart_rate_zones(self) -> dict[str, list[int]]:

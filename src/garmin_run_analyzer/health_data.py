@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
@@ -210,10 +211,6 @@ def rows_for(dataset: str, raw: object) -> list[object]:
         return []
     if dataset in {"daily_summary", "hrv"} and isinstance(raw, dict):
         raw = raw.get("data" if dataset == "daily_summary" else "hrvSummaries")
-    elif dataset == "weight" and isinstance(raw, dict):
-        raw = raw.get("dailyWeightSummaries")
-        if raw is None:
-            return []
     elif dataset == "sleep" and isinstance(raw, dict):
         raw = raw.get("dailySleepDTO", raw)
     if isinstance(raw, dict) and dataset in {"sleep", "heart_rate", "pulse_ox"}:
@@ -258,26 +255,88 @@ def merge_weigh_in(target: dict[str, Any], other: dict[str, Any]) -> None:
             target["timestamps"][stamp] = at
 
 
+def weigh_in_rows(raw: object) -> tuple[str, list[Any]]:
+    if raw is None or raw == {}:
+        return "empty", []
+    if isinstance(raw, list) and len(raw) <= 500:
+        return "list", raw
+    if isinstance(raw, dict):
+        for key in ("dailyWeightSummaries", "dateWeightList"):
+            if key in raw:
+                rows = raw[key]
+                if rows is None or (isinstance(rows, list) and len(rows) <= 500):
+                    return key, rows or []
+                break
+        else:
+            if raw.keys() <= {"totalAverage", "previousDateWeight", "nextDateWeight"}:
+                return "range_context_only", []
+    raise AppError("unknown_weight_response")
+
+
+def weigh_in_value(raw: object) -> object:
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6})?", raw):
+        return float(raw)
+    return raw
+
+
+def weigh_in_values(measurement: dict[str, Any]) -> dict[str, float]:
+    weight = weight_kg(weigh_in_value(measurement.get("weight")))
+    fat = WEIGH_IN_METRICS["body_fat_pct"]
+    muscle = WEIGH_IN_METRICS["muscle_mass_kg"]
+    values = {
+        "weight_kg": weight,
+        "body_fat_pct": number(weigh_in_value(measurement.get(fat.key)), fat.low, fat.high),
+        "muscle_mass_kg": mass_kg(
+            weigh_in_value(measurement.get(muscle.key)), muscle.low, weight or muscle.high
+        ),
+    }
+    return {key: rounded(value) for key, value in values.items() if value is not None}
+
+
 def normalize_weights(
-    raw: object, start: date, end: date, zone: ZoneInfo
+    raw: object, start: date, end: date, zone: ZoneInfo, *, check: dict[str, Any] | None = None
 ) -> dict[str, dict[str, Any]]:
     reports: dict[str, dict[str, Any]] = {}
-    for row in rows_for("weight", raw):
+    unusable = False
+    shape, rows = weigh_in_rows(raw)
+    if check is not None:
+        check.update(
+            shape=shape,
+            rows=len(rows),
+            measurements=0,
+            usable_rows=0,
+            reported_fields=dict.fromkeys(WEIGH_IN_METRICS, 0),
+        )
+    for row in rows:
         if not isinstance(row, dict):
-            raise AppError("invalid_health_response")
+            raise AppError("unknown_weight_response")
         summary_day = row.get("summaryDate")
         additional = row.get("allWeightMetrics")
-        entries = (
-            [row.get("latestWeight"), *(additional if isinstance(additional, list) else ())]
-            if "summaryDate" in row
-            else [row]
-        )
+        entries: list[object] = [row]
+        if "latestWeight" in row or "allWeightMetrics" in row or "summaryDate" in row:
+            entries = [row.get("latestWeight")]
+            if isinstance(additional, list):
+                entries.extend(additional)
+            if row.get("numOfWeightEntries", 0) and not any(entries):
+                raise AppError("weight_entries_missing")
         for measurement in entries:
-            if (
-                not isinstance(measurement, dict)
-                or (kg := weight_kg(measurement.get("weight"))) is None
-            ):
+            if not isinstance(measurement, dict):
                 continue
+            supplied = [
+                key
+                for key, spec in WEIGH_IN_METRICS.items()
+                if measurement.get(spec.key) not in (None, 0, "0", "")
+            ]
+            if check is not None:
+                check["measurements"] += 1
+                for key in supplied:
+                    check["reported_fields"][key] += 1
+            values = weigh_in_values(measurement)
+            if not values:
+                unusable |= bool(supplied)
+                continue
+            if check is not None:
+                check["usable_rows"] += 1
             calendar = measurement.get("calendarDate")
             if summary_day is not None and calendar not in (None, summary_day):
                 continue
@@ -298,13 +357,6 @@ def normalize_weights(
                 raise AppError("invalid_health_date") from None
             if not start <= day <= end:
                 continue
-            values = {"weight_kg": rounded(kg)}
-            fat = WEIGH_IN_METRICS["body_fat_pct"]
-            if (percent := number(measurement.get(fat.key), fat.low, fat.high)) is not None:
-                values["body_fat_pct"] = rounded(percent)
-            muscle = WEIGH_IN_METRICS["muscle_mass_kg"]
-            if (mass := mass_kg(measurement.get(muscle.key), muscle.low, kg)) is not None:
-                values["muscle_mass_kg"] = rounded(mass)
             timestamps = (
                 {WEIGH_IN_TIMESTAMPS[key]: at.isoformat() for key in values}
                 if at is not None
@@ -319,6 +371,8 @@ def normalize_weights(
             existing = reports.setdefault(day.isoformat(), reading)
             if existing is not reading:
                 merge_weigh_in(existing, reading)
+    if not reports and unusable:
+        raise AppError("unusable_weight_measurement")
     return reports
 
 

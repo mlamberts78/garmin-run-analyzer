@@ -148,15 +148,19 @@ def test_health_uses_installed_sdk_wrappers_and_shared_auth_with_allowlisted_fie
             response(
                 200,
                 json.dumps(
-                    [
-                        {
-                            "calendarDate": iso,
-                            "weight": 74300,
-                            "bodyFat": 18.5,
-                            "muscleMass": 32700,
-                            "bmi": 22,
-                        }
-                    ]
+                    {
+                        "dailyWeightSummaries": [
+                            {
+                                "summaryDate": iso,
+                                "latestWeight": {
+                                    "weight": 74300,
+                                    "bodyFat": 18.5,
+                                    "muscleMass": 32700,
+                                    "bmi": 22,
+                                },
+                            }
+                        ]
+                    }
                 ),
             ),
             response(200, json.dumps({"calendarDate": {"localDate": iso}, "restingHeartRate": 46})),
@@ -187,7 +191,7 @@ def test_health_uses_installed_sdk_wrappers_and_shared_auth_with_allowlisted_fie
         f"/hrv-service/hrv/daily/{iso}/{iso}",
         "/sleep-service/sleep/dailySleepSummariesByDate",
         f"/metrics-service/metrics/maxmet/daily/{iso}/{iso}",
-        f"/weight-service/weight/all/{iso}/{iso}",
+        f"/weight-service/weight/range/{iso}/{iso}",
         "/wellness-service/wellness/dailyHeartRate",
         "/wellness-service/wellness/bodyBattery/reports/daily",
         f"/wellness-service/wellness/daily/spo2acclimation/{iso}",
@@ -198,8 +202,8 @@ def test_health_uses_installed_sdk_wrappers_and_shared_auth_with_allowlisted_fie
     )
 
 
-@pytest.mark.parametrize(("status", "body"), [(200, "[]"), (404, "")])
-def test_weight_falls_back_to_daily_summaries(synthetic_key, monkeypatch, status, body):
+@pytest.mark.parametrize(("status", "body"), [(200, "[]"), (400, ""), (404, "")])
+def test_weight_falls_back_to_individual_weigh_ins(synthetic_key, monkeypatch, status, body):
     day = START.date()
     iso = day.isoformat()
     source, calls = fake_garmin(
@@ -210,16 +214,7 @@ def test_weight_falls_back_to_daily_summaries(synthetic_key, monkeypatch, status
             response(status, body),
             response(
                 200,
-                json.dumps(
-                    {
-                        "dailyWeightSummaries": [
-                            {
-                                "summaryDate": iso,
-                                "latestWeight": {"weight": 74, "bodyFat": 19, "muscleMass": 32},
-                            }
-                        ]
-                    }
-                ),
+                json.dumps([{"calendarDate": iso, "weight": 74, "bodyFat": 19, "muscleMass": 32}]),
             ),
         ],
     )
@@ -229,10 +224,98 @@ def test_weight_falls_back_to_daily_summaries(synthetic_key, monkeypatch, status
         "muscle_mass_kg": 32,
     }
     assert [urlsplit(call.url).path for call in calls[1:]] == [
-        f"/weight-service/weight/all/{iso}/{iso}",
         f"/weight-service/weight/range/{iso}/{iso}",
+        f"/weight-service/weight/all/{iso}/{iso}",
     ]
-    assert parse_qs(urlsplit(calls[-1].url).query) == {"includeAll": ["true"]}
+    assert parse_qs(urlsplit(calls[1].url).query) == {"includeAll": ["true"]}
+
+
+@pytest.mark.parametrize("diagnostics", [False, True])
+def test_weight_recovers_measurements_when_full_range_is_empty_and_individual_endpoint_rejects(
+    synthetic_key, monkeypatch, diagnostics
+):
+    day = START.date()
+    iso = day.isoformat()
+    source, calls = fake_garmin(
+        synthetic_key.parent,
+        monkeypatch,
+        [
+            response(200, jwt(time() + 9000)),
+            response(200, '{"dailyWeightSummaries":[]}'),
+            response(400, ""),
+            response(
+                200,
+                json.dumps(
+                    {
+                        "dateWeightList": [
+                            {
+                                "calendarDate": iso,
+                                "weight": "73.85",
+                                "timestampGMT": iso + "T06:00:00Z",
+                            },
+                            {
+                                "calendarDate": iso,
+                                "bodyFat": "18.5",
+                                "muscleMass": "32600",
+                                "timestampGMT": iso + "T06:00:00Z",
+                            },
+                        ]
+                    }
+                ),
+            ),
+        ],
+    )
+    checks = []
+    reports = (
+        source.weigh_ins(day, day, checks=checks)
+        if diagnostics
+        else source.health("weight", day, day)
+    )
+    assert reports[iso]["values"] == {
+        "weight_kg": 73.85,
+        "body_fat_pct": 18.5,
+        "muscle_mass_kg": 32.6,
+    }
+    assert parse_qs(urlsplit(calls[-1].url).query) == {"includeAll": ["false"]}
+    if not diagnostics:
+        return
+    assert checks == [
+        {
+            "endpoint": "range_all",
+            "measurements": 0,
+            "rows": 0,
+            "usable_days": 0,
+            "shape": "dailyWeightSummaries",
+            "usable_rows": 0,
+            "reported_fields": {"weight_kg": 0, "body_fat_pct": 0, "muscle_mass_kg": 0},
+        },
+        {"endpoint": "individual", "error": "garmin_http_400"},
+        {
+            "endpoint": "range_latest",
+            "measurements": 2,
+            "rows": 2,
+            "usable_days": 1,
+            "shape": "dateWeightList",
+            "usable_rows": 2,
+            "reported_fields": {"weight_kg": 1, "body_fat_pct": 1, "muscle_mass_kg": 1},
+        },
+    ]
+
+
+def test_weight_does_not_cache_unknown_shape_as_empty(synthetic_key, monkeypatch):
+    day = START.date()
+    source, _ = fake_garmin(
+        synthetic_key.parent,
+        monkeypatch,
+        [
+            response(200, jwt(time() + 9000)),
+            response(200, '{"unrecognized":[]}'),
+            response(200, "[]"),
+            response(200, "{}"),
+        ],
+    )
+    with pytest.raises(AppError, match="unknown_weight_response"):
+        source.health("weight", day, day)
 
 
 def test_weight_obeys_garmin_backoff_without_another_request(synthetic_key, monkeypatch):
@@ -262,12 +345,6 @@ def test_weight_combines_sparse_official_endpoints_without_changing_observation_
             response(
                 200,
                 json.dumps(
-                    [{"calendarDate": first, "weight": 74, "timestampGMT": first + "T08:00:00Z"}]
-                ),
-            ),
-            response(
-                200,
-                json.dumps(
                     {
                         "dailyWeightSummaries": [
                             {
@@ -284,6 +361,12 @@ def test_weight_combines_sparse_official_endpoints_without_changing_observation_
                             {"summaryDate": last, "latestWeight": {"weight": 73.8}},
                         ]
                     }
+                ),
+            ),
+            response(
+                200,
+                json.dumps(
+                    [{"calendarDate": first, "weight": 74, "timestampGMT": first + "T08:00:00Z"}]
                 ),
             ),
         ],

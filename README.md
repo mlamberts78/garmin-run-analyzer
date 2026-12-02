@@ -43,6 +43,7 @@ For commands against an active service, use `docker compose exec analyzer garmin
 | `doctor` | Checks configuration, private directories, key readability, and the local database. |
 | `doctor --online` | Also checks Garmin authentication and a read-only activity list request. |
 | `preview --latest` | Fetches the latest qualifying run inside the lookback and prints one sanitized JSON document. |
+| `diagnose-weight --date YYYY-MM-DD` | Checks Garmin weigh-in responses for one date and prints shapes, counts, field presence and safe error codes. |
 | `bootstrap --days 42` | Initializes or extends local summary history and preserves the existing listing watermark. |
 | `once` | Runs listing, import and export. |
 | `watch` | Repeats the cycle on the configured interval. The Compose file uses `watch --bootstrap-if-needed` to initialize an empty database. |

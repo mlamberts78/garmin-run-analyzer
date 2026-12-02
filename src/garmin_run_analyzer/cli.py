@@ -10,7 +10,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from .config import AppError, Config
 from .fit import parse_activity
 from .garmin import Garmin, Run, garmin_source
+from .health_data import WEIGH_IN_METRICS
 from .payload import build
 from .store import open_store
 from .tunnel_status import last_mcp_report, read_tunnel_status
@@ -72,6 +73,7 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("doctor").add_argument("--online", action="store_true")
     commands.add_parser("preview").add_argument("--latest", action="store_true", required=True)
+    commands.add_parser("diagnose-weight").add_argument("--date", required=True)
     commands.add_parser("bootstrap").add_argument("--days", type=int)
     dashboard = commands.add_parser("dashboard")
     dashboard.add_argument("--port", type=int, default=2000)
@@ -223,6 +225,44 @@ def preview(cfg: Config, stop: Stop) -> None:
         print(compact(build(run, information, fit, cfg, warnings=[], history=history)))
 
 
+def diagnose_weight(cfg: Config, stop: Stop, value: str) -> int:
+    check_directory(cfg.data)
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        raise AppError("invalid_health_date") from None
+    now = utcnow()
+    if day.isoformat() != value or day > now.astimezone(ZoneInfo(cfg.timezone)).date():
+        raise AppError("invalid_health_date")
+    checks: list[dict[str, Any]] = []
+    with process_lock(cfg.data / ".worker.lock"):
+        initialized = (cfg.data / "analyzer.sqlite3").is_file()
+        if initialized:
+            with open_store(cfg.data) as store:
+                if store.garmin_retry_at() > now.timestamp():
+                    raise AppError("garmin_backoff")
+        with garmin_client(cfg, stop) as source:
+            try:
+                reports = source.weigh_ins(day, day, checks=checks)
+            except AppError as exc:
+                if initialized and (exc.retry_after or exc.status == 429):
+                    with open_store(cfg.data, write=True) as store, store.db:
+                        store.defer_garmin(utcnow().timestamp(), exc)
+                print(compact({"date": value, "checks": checks, "error": exc.code}))
+                return 1
+    values = reports.get(value, {}).get("values", {})
+    print(
+        compact(
+            {
+                "date": value,
+                "checks": checks,
+                "fields": {key: key in values for key in WEIGH_IN_METRICS},
+            }
+        )
+    )
+    return 0
+
+
 def dashboard_requests(data: Path) -> set[tuple[Path, int]]:
     requests = set()
     paths = [
@@ -369,6 +409,8 @@ def main(argv: list[str] | None = None) -> int:
             doctor(cfg, stop, args.online)
         elif command == "preview":
             preview(cfg, stop)
+        elif command == "diagnose-weight":
+            return diagnose_weight(cfg, stop, args.date)
         elif command == "dashboard":
             from .dashboard import serve
 

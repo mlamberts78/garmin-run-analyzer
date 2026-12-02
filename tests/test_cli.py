@@ -73,6 +73,37 @@ def test_compose_credentials_and_file_fallback(synthetic_key, monkeypatch, capsy
     assert capsys.readouterr().err.strip() == "invalid_garmin_api_key"
 
 
+def test_weight_diagnostic_discloses_counts_and_field_presence_only(
+    synthetic_key, monkeypatch, capsys
+):
+    path = synthetic_key.parent
+    monkeypatch.setenv("GRA_DATA_DIR", str(path))
+    monkeypatch.setattr(cli, "utcnow", lambda: START)
+
+    class Garmin:
+        def __init__(self, *_):
+            self.session = self
+
+        def weigh_ins(self, start, end, *, checks):
+            assert start == end == START.date()
+            checks.append({"endpoint": "range_all", "rows": 1, "usable_days": 1})
+            return {start.isoformat(): {"values": {"weight_kg": 72.65}, "private": "do not print"}}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("garmin_run_analyzer.garmin.Garmin", Garmin)
+    assert cli.main(["diagnose-weight", "--date", START.date().isoformat()]) == 0
+    captured = capsys.readouterr()
+    assert "72.65" not in captured.out and "do not print" not in captured.out
+    assert json.loads(captured.out)["fields"] == {
+        "weight_kg": True,
+        "body_fat_pct": False,
+        "muscle_mass_kg": False,
+    }
+    assert not (path / "analyzer.sqlite3").exists()
+
+
 def test_health_distinguishes_worker_failure_upstream_and_stale(tmp_path):
     cfg = Config(data=tmp_path)
     value = {
