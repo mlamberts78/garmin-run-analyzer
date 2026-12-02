@@ -480,6 +480,16 @@ class Store:
             (timezone, start, end),
         ).fetchall()
 
+    def health_values_between(self, timezone: str, start: str, end: str) -> list[sqlite3.Row]:
+        return self.db.execute(
+            """SELECT day, json_extract(payload, '$.values') AS metrics
+               FROM health_cache
+               WHERE timezone=? AND day BETWEEN ? AND ? AND payload IS NOT NULL
+                   AND json_type(payload, '$.values') = 'object'
+               ORDER BY day, dataset""",
+            (timezone, start, end),
+        ).fetchall()
+
     def health_months(
         self, timezone: str, end: str, metric: str, *, dataset: str = ""
     ) -> list[sqlite3.Row]:

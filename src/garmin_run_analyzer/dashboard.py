@@ -101,6 +101,21 @@ ANALYSIS_PATH = re.compile(r"/(runs|activities)/([1-9][0-9]{0,18})/analysis")
 WEEK_PATH = re.compile(r"/weeks/([0-9]{4}-[0-9]{2}-[0-9]{2})")
 SUMMARY_PERIODS = ("day", "week", "month")
 PERIOD_LABELS = {"day": "Dag", "week": "Week", "month": "Maand"}
+COMPARISON_PERIODS = {"week": "Weken", "month": "Maanden"}
+COMPARISON_COLUMNS = 6
+COMPARISON_HEALTH = (
+    ("Slaap totaal", "sleep_duration", sum),
+    ("Gem. slaap per meetdag", "sleep_duration", mean),
+    ("Gem. slaapscore", "sleep_score", mean),
+    ("Gem. gewicht", "weight_kg", mean),
+    ("Gem. vetpercentage", "body_fat_pct", mean),
+    ("Gem. spiermassa", "muscle_mass_kg", mean),
+    ("Gem. nachtelijke HRV", "hrv_nightly_average", mean),
+    ("Gem. rusthartslag", "resting_heart_rate", mean),
+    ("Gem. rusthartslag of laagste hartslag", "resting_or_min_heart_rate", mean),
+    ("Gem. stress", "stress_average", mean),
+    ("Stappen totaal", "steps", sum),
+)
 ZONE_LABELS = ("Onder zone 1", "Zone 1", "Zone 2", "Zone 3", "Zone 4", "Zone 5")
 HOST = re.compile(r"(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::[0-9]{1,5})?", re.IGNORECASE)
 RUN_NAMES = {
@@ -413,7 +428,7 @@ def layout(title: str, body: str) -> str:
 <body><a class="skip" href="#main">Naar de inhoud</a><header class="top"><div class="shell">
 <a class="brand" href="/"><span class="mark" aria-hidden="true">G</span> Garmin Run Analyzer</a>
 <nav aria-label="Hoofdnavigatie"><a href="/"{' aria-current="page"' if title == "Activiteiten" else ""}>Activiteiten</a>
-<a href="/summary"{' aria-current="page"' if title == "Trainingsoverzicht" else ""}>Training</a>
+<a href="/summary"{' aria-current="page"' if title in {"Trainingsoverzicht", "Periodes vergelijken"} else ""}>Training</a>
 <a href="/health"{' aria-current="page"' if title in {"Gezondheid", "Gezondheidsarchief"} else ""}>Gezondheid</a>
 <a href="/status"{' aria-current="page"' if title == "Status" else ""}>Status</a></nav>
 </div></header>
@@ -1309,7 +1324,7 @@ def health_overview(
 <input type="hidden" name="{period_parameter}" value="{period}">{hidden_metric}
 <label>Datum <input type="date" name="date" value="{selected_date.isoformat()}" max="{today.isoformat()}" required></label>
 <button class="secondary" type="submit">Tonen</button></form></div>
-<div class="health-period-actions"><nav aria-label="Periodes in het gezondheidsoverzicht"><a href="{previous_url}">Vorige</a><a href="{today_url}">Vandaag</a>{next_link}</nav>{sync}</div>
+<div class="health-period-actions"><nav aria-label="Periodes in het gezondheidsoverzicht"><a href="{previous_url}">Vorige</a><a href="{today_url}">Vandaag</a>{next_link}<a href="{text(comparison_url(period, selected_date))}">Periodes vergelijken</a></nav>{sync}</div>
 {sync_note}{other_sync}{day_detail}</section>
 {main}<p class="muted">De Garmin Personal API levert geen gegevens voor {text(unsupported)}.</p><script src="/dashboard.js" defer></script>''',
     )
@@ -1720,6 +1735,146 @@ def period_title(period: str, start: date) -> str:
     return display_date(start)
 
 
+def comparison_url(period: str | int, day: date) -> str:
+    if period not in COMPARISON_PERIODS:
+        period = "week"
+    return f"/compare?period={period}&date={day.isoformat()}"
+
+
+def comparison_cell(value: str, count: int, total: int, unit: str) -> str:
+    return f'{value}<span class="muted summary-note">{count}/{total} {unit}</span>'
+
+
+def comparison_training(rows: list[sqlite3.Row]) -> tuple[str, ...]:
+    runs = [row for row in rows if row["is_run"]]
+
+    def total(entries: list[sqlite3.Row], key: str, format_value: Callable[[float], str]) -> str:
+        values = [row[key] for row in entries if row[key] is not None]
+        if not values:
+            return "—"
+        return comparison_cell(format_value(sum(values)), len(values), len(entries), "met meting")
+
+    return (
+        str(len(runs)),
+        total(runs, "running_distance_m", distance),
+        total(runs, "timer_s", duration),
+        str(len(rows)),
+        total(rows, "timer_s", duration),
+        total(rows, "activity_training_load", lambda value: measure(value, "punten", 1)),
+    )
+
+
+def comparison_health(daily: list[dict[str, Any]], days: int) -> tuple[str, ...]:
+    definitions = metric_definitions(tuple(DATASETS))
+    result = []
+    for _, key, aggregate in COMPARISON_HEALTH:
+        values = [row[key] for row in daily if key in row]
+        value = health_value(aggregate(values), definitions[key]["unit"]) if values else "—"
+        result.append(comparison_cell(value, len(values), days, "meetdagen"))
+    return tuple(result)
+
+
+def comparison_group(title: str, labels: Sequence[str], columns: list[tuple[str, ...]]) -> str:
+    width = len(columns) + 1
+    heading = f'<tr class="comparison-section"><th colspan="{width}" scope="rowgroup">{text(title)}</th></tr>'
+    rows = []
+    for label, *values in zip(labels, *columns, strict=True):
+        cells = "".join(f"<td>{value}</td>" for value in values)
+        rows.append(f'<tr><th scope="row">{text(label)}</th>{cells}</tr>')
+    return f"<tbody>{heading}{''.join(rows)}</tbody>"
+
+
+def period_comparison(config: Config, period: str, value: str) -> str:
+    zone = ZoneInfo(config.timezone)
+    now = utcnow().astimezone(zone)
+    today = now.date()
+    if period not in COMPARISON_PERIODS:
+        raise ValueError("invalid_comparison_period")
+    start, stop = summary_window(period, value, today)
+    selected = date.fromisoformat(value)
+    windows = [(start, stop)]
+    while len(windows) < COMPARISON_COLUMNS and windows[-1][0] > date.min:
+        earlier = previous_date(windows[-1][0], 1)
+        windows.append(summary_window(period, earlier.isoformat(), today))
+    first = windows[-1][0]
+    last = min(today, stop - timedelta(days=1))
+    activities: list[sqlite3.Row] = []
+    daily: dict[date, dict[str, Any]] = {}
+    if (config.data / "analyzer.sqlite3").is_file():
+        with open_store(config.data) as store:
+            activities = store.training_activities(
+                datetime.combine(first, time.min, zone).timestamp(),
+                min(now, datetime.combine(stop, time.min, zone)).timestamp(),
+            )
+            for row in store.health_values_between(
+                config.timezone, first.isoformat(), last.isoformat()
+            ):
+                daily.setdefault(date.fromisoformat(row["day"]), {}).update(
+                    json.loads(row["metrics"])
+                )
+
+    headings = []
+    training = []
+    health = []
+    for begin, end in windows:
+        ongoing = begin <= today < end
+        period_end = min(today, end - timedelta(days=1))
+        start_s = datetime.combine(begin, time.min, zone).timestamp()
+        stop_s = min(now, datetime.combine(end, time.min, zone)).timestamp()
+        training.append(
+            comparison_training([row for row in activities if start_s <= row["started"] < stop_s])
+        )
+        health.append(
+            comparison_health(
+                [daily[day] for day in calendar_days(begin, period_end) if day in daily],
+                (period_end - begin).days + 1,
+            )
+        )
+        ongoing_label = '<span class="muted summary-note">Lopende periode</span>' if ongoing else ""
+        label = display_month(begin) if period == "month" else display_date(begin)
+        headings.append(
+            f'<th scope="col"><a href="{text(summary_url(period, begin))}">{text(label)}</a>'
+            f'{ongoing_label}<a class="comparison-health-link" href="{text(health_url(begin, period))}">Gezondheid</a></th>'
+        )
+
+    tables = comparison_group(
+        "Training",
+        (
+            "Hardloopsessies",
+            "Hardloopafstand",
+            "Hardlooptijd",
+            "Alle activiteiten",
+            "Totale trainingstijd",
+            "Trainingsbelasting",
+        ),
+        training,
+    )
+    tables += comparison_group("Gezondheid", [row[0] for row in COMPARISON_HEALTH], health)
+    tabs = "".join(
+        f'<a href="{text(comparison_url(key, selected))}"{' aria-current="page"' if key == period else ""}>{label}</a>'
+        for key, label in COMPARISON_PERIODS.items()
+    )
+    previous_url = text(comparison_url(period, previous_date(start, 1)))
+    today_url = text(comparison_url(period, today))
+    next_link = (
+        f'<a href="{text(comparison_url(period, stop))}">Volgende</a>' if stop <= today else ""
+    )
+    return layout(
+        "Periodes vergelijken",
+        f'''<h1 class="heading">Periodes vergelijken</h1>
+<section class="panel"><div class="heading health-controls"><nav aria-label="Soort periode">{tabs}</nav>
+<form class="controls" action="/compare"><input type="hidden" name="period" value="{period}">
+<label>Datum <input type="date" name="date" value="{selected.isoformat()}" max="{today.isoformat()}" required></label>
+<button class="secondary" type="submit">Tonen</button></form></div>
+<nav class="pagination" aria-label="Vergelijkingsperiodes"><a href="{previous_url}">Vorige</a><a href="{today_url}">Vandaag</a>{next_link}</nav></section>
+<section class="panel">
+<p class="muted chart-note">De tabel gebruikt lokaal opgeslagen gegevens. De lopende periode is nog onvolledig. Slaaptotalen tellen alleen gemeten dagen.</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Vergelijking van training en gezondheid">
+<table class="comparison-table"><thead><tr><th scope="col">Meting</th>{"".join(headings)}</tr></thead>{tables}</table>
+</div></section>''',
+    )
+
+
 def weekly_overview(store: Store, zone: ZoneInfo) -> str:
     now = utcnow()
     today = now.astimezone(zone).date()
@@ -2077,7 +2232,7 @@ def period_detail(
 <form class="controls" action="/summary"><input type="hidden" name="period" value="{period}">
 <label>Datum <input type="date" name="date" value="{selected.isoformat()}" max="{today.isoformat()}" required></label>
 <button class="secondary" type="submit">Tonen</button></form></div>
-<nav class="pagination" aria-label="Periodes in het overzicht"><a href="{text(summary_url(period, previous_date(start, 1)))}">Vorige</a>{next_link}</nav></section>'''
+<nav class="pagination" aria-label="Periodes in het overzicht"><a href="{text(summary_url(period, previous_date(start, 1)))}">Vorige</a>{next_link}<a href="{text(comparison_url(period, selected))}">Periodes vergelijken</a></nav></section>'''
     return layout(
         "Trainingsoverzicht",
         f'<h1 class="heading">{text(period_label)}</h1>{controls}{activity_totals}{load_view}{effects}{by_sport}{planned}'
@@ -2675,6 +2830,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.show_summary(
                     query.get("period", ["week"])[0], query.get("date", [today.isoformat()])[0]
                 )
+            elif route.path == "/compare":
+                query = parse_qs(route.query, keep_blank_values=True)
+                try:
+                    view = period_comparison(
+                        self.server.config,
+                        query.get("period", ["week"])[0],
+                        query.get("date", [self.summary_today().isoformat()])[0],
+                    )
+                except ValueError:
+                    self.reply("Kies een geldige datum en periode.", status=HTTPStatus.BAD_REQUEST)
+                    return
+                self.reply(view)
             elif route.path == "/status":
                 query = parse_qs(route.query)
                 feedback = ""

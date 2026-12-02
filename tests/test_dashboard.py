@@ -792,6 +792,97 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
         ) in dashboard_requests(tmp_path)
 
 
+def test_period_comparison_uses_local_boundaries_and_reports_coverage(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 2, 11, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.set_meta("initialized", str(now.timestamp()))
+            for activity_id, started, distance_m, seconds in (
+                (1, "2026-11-30T23:30:00+00:00", 6000, 1800),
+                (2, "2026-11-30T09:00:00+00:00", 5000, 1500),
+                (3, "2026-11-26T09:00:00+00:00", 3000, None),
+                (4, "2026-12-02T14:00:00+00:00", 9000, 3600),
+            ):
+                metrics = {"distance_m": distance_m}
+                if seconds is not None:
+                    metrics["timer_s"] = seconds
+                store.discover(
+                    Run(activity_id, "running", datetime.fromisoformat(started), metrics),
+                    now.timestamp(),
+                )
+            store.discover_activity(
+                Activity(5, "rowing", datetime(2026, 12, 1, 11, tzinfo=UTC), {"timer_s": 900}),
+                now.timestamp(),
+            )
+            store.save_health(
+                [
+                    (
+                        server.config.timezone,
+                        day,
+                        dataset,
+                        now.timestamp(),
+                        json.dumps({"values": values, "series": {}, "timestamps": {}}),
+                    )
+                    for day, dataset, values in (
+                        ("2026-11-26", "sleep", {"sleep_duration": 25200}),
+                        ("2026-11-30", "sleep", {"sleep_duration": 21600, "sleep_score": 70}),
+                        ("2026-12-01", "sleep", {"sleep_duration": 28800, "sleep_score": 80}),
+                        ("2026-11-30", "weight", {"weight_kg": 73}),
+                        ("2026-12-01", "weight", {"weight_kg": 75}),
+                        ("2026-11-30", "hrv", {"hrv_nightly_average": 50}),
+                        ("2026-12-01", "hrv", {"hrv_nightly_average": 60}),
+                        ("2026-11-30", "daily_summary", {"stress_average": 0}),
+                    )
+                ]
+            )
+
+        def row_prefix(page, label):
+            return page.split(f'<th scope="row">{label}</th>', 1)[1]
+
+        week = request(server, "/compare")[2]
+        assert 'aria-current="page">Weken' in week and 'role="region"' in week
+        assert "Lopende periode" in week and "23 november 2026" in week
+        assert week.count('<th scope="col">') == 7
+        assert row_prefix(week, "Hardloopsessies").startswith("<td>2</td><td>1</td><td>0</td>")
+        assert row_prefix(week, "Hardloopafstand").startswith("<td>11,00 km")
+        assert row_prefix(week, "Hardlooptijd").startswith("<td>55:00")
+        assert row_prefix(week, "Alle activiteiten").startswith("<td>3</td>")
+        assert row_prefix(week, "Totale trainingstijd").startswith("<td>1:10:00")
+        assert row_prefix(week, "Slaap totaal").startswith(
+            '<td>14 u 00 min<span class="muted summary-note">2/3 meetdagen</span></td><td>7 u 00 min'
+        )
+        assert row_prefix(week, "Gem. gewicht").startswith("<td>74 kg")
+        assert row_prefix(week, "Gem. nachtelijke HRV").startswith("<td>55 ms")
+        assert row_prefix(week, "Gem. stress").startswith("<td>0 / 100")
+        assert row_prefix(week, "Gem. rusthartslag").startswith(
+            '<td>—<span class="muted summary-note">0/3 meetdagen'
+        )
+        assert "/health?date=2026-11-30&amp;period=week" in week
+        assert "period=week&amp;date=2026-11-23" in week
+        month = request(server, "/compare?period=month&date=2026-12-02")[2]
+        assert 'aria-current="page">Maanden' in month and "November 2026" in month
+        assert row_prefix(month, "Hardloopsessies").startswith("<td>1</td><td>2</td>")
+        assert row_prefix(month, "Hardloopafstand").startswith(
+            '<td>6,00 km<span class="muted summary-note">1/1 met meting</span></td><td>8,00 km'
+        )
+        assert row_prefix(month, "Hardlooptijd").startswith(
+            '<td>30:00<span class="muted summary-note">1/1 met meting</span></td>'
+            '<td>25:00<span class="muted summary-note">1/2 met meting'
+        )
+        assert row_prefix(month, "Slaap totaal").startswith(
+            '<td>8 u 00 min<span class="muted summary-note">1/2 meetdagen</span></td><td>13 u 00 min'
+        )
+        past = request(server, "/compare?period=month&date=2026-11-12")[2]
+        assert "Lopende periode" not in past and 'date=2026-12-01">Volgende' in past
+        assert 'href="/compare?period=week&amp;date=2026-12-02"' in request(server, "/summary")[2]
+        assert 'href="/compare?period=week&amp;date=2026-12-02"' in request(server, "/health")[2]
+        assert request(server, "/compare", password=False)[0] == 401
+        assert request(server, "/compare?period=day")[0] == 400
+        assert request(server, "/compare?date=2026-12-03")[0] == 400
+        assert not list(tmp_path.glob(".health-request-*"))
+
+
 def test_archive_request_and_recent_health_update_are_separate_from_view(tmp_path, monkeypatch):
     now = datetime(2026, 12, 2, 11, tzinfo=UTC)
     monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
