@@ -248,6 +248,59 @@ def test_weight_obeys_garmin_backoff_without_another_request(synthetic_key, monk
     assert len(calls) == 2
 
 
+def test_weight_combines_sparse_official_endpoints_without_changing_observation_times(
+    synthetic_key, monkeypatch
+):
+    start = START.date()
+    end = start + timedelta(days=2)
+    first, last = start.isoformat(), end.isoformat()
+    source, calls = fake_garmin(
+        synthetic_key.parent,
+        monkeypatch,
+        [
+            response(200, jwt(time() + 9000)),
+            response(
+                200,
+                json.dumps(
+                    [{"calendarDate": first, "weight": 74, "timestampGMT": first + "T08:00:00Z"}]
+                ),
+            ),
+            response(
+                200,
+                json.dumps(
+                    {
+                        "dailyWeightSummaries": [
+                            {
+                                "summaryDate": first,
+                                "allWeightMetrics": [
+                                    {
+                                        "weight": 74.2,
+                                        "muscleMass": 32600,
+                                        "bodyFat": 18.5,
+                                        "timestampGMT": first + "T07:00:00Z",
+                                    }
+                                ],
+                            },
+                            {"summaryDate": last, "latestWeight": {"weight": 73.8}},
+                        ]
+                    }
+                ),
+            ),
+        ],
+    )
+    readings = source.health("weight", start, end)
+    assert set(readings) == {first, last}
+    assert readings[first]["values"] == {
+        "weight_kg": 74,
+        "body_fat_pct": 18.5,
+        "muscle_mass_kg": 32.6,
+    }
+    assert readings[first]["timestamps"]["weight_measured_at"] == first + "T08:00:00+00:00"
+    assert readings[first]["timestamps"]["body_fat_measured_at"] == first + "T07:00:00+00:00"
+    assert readings[last]["values"] == {"weight_kg": 73.8}
+    assert len(calls) == 3
+
+
 def test_retry_5xx_and_429_cooldown(synthetic_key, monkeypatch):
     source, calls = fake_garmin(
         synthetic_key.parent,

@@ -19,7 +19,11 @@ from .health_data import (
     HISTORY_DATASETS,
     UNSUPPORTED_METRICS,
     WEIGH_IN_METRICS,
+    WEIGH_IN_TIMESTAMPS,
+    WEIGH_IN_VERSION,
+    merge_weigh_in,
     metric_definitions,
+    weigh_in_time,
 )
 from .normalize import pace, rounded
 from .store import Store, open_store
@@ -69,7 +73,11 @@ def fresh(
     entry: tuple[float, dict[str, Any] | None], dataset: str, day: date, today: date, now: float
 ) -> bool:
     fetched, result = entry
-    if dataset == "weight" and result is not None and not result.get("body_composition_checked"):
+    if (
+        dataset == "weight"
+        and result is not None
+        and result.get("weigh_in_version") != WEIGH_IN_VERSION
+    ):
         # Refetch pre-upgrade weigh-ins while retaining their last known weight.
         return False
     age = (today - day).days
@@ -77,6 +85,21 @@ def fresh(
     if result is None:
         limit = min(limit, 86400)
     return 0 <= now - fetched < limit
+
+
+def needs_health_check(
+    entry: tuple[float, dict[str, Any] | None] | None,
+    dataset: str,
+    day: date,
+    today: date,
+    now: float,
+    sync_started: float | None = None,
+) -> bool:
+    if entry is None:
+        return True
+    if dataset == "weight" and sync_started is not None:
+        return entry[0] < sync_started
+    return not fresh(entry, dataset, day, today, now)
 
 
 def refresh_ranges(missing: list[date], limit: int) -> Iterator[tuple[date, date]]:
@@ -204,6 +227,7 @@ class HealthReports:
         include_series: bool = False,
         historical_resting_heart_rate: bool = False,
         worker_wait: Callable[[float], None] | None = None,
+        sync_started: float | None = None,
     ) -> dict[str, Any]:
         now = self.clock()
         today = now.astimezone(self.zone).date()
@@ -220,15 +244,21 @@ class HealthReports:
             return [end]
 
         def jobs() -> list[tuple[str, date, date]]:
+            ordered = (
+                ("weight", *(name for name in requested if name != "weight"))
+                if sync_started is not None
+                else requested
+            )
             return [
                 (dataset, first, last)
-                for dataset in requested
+                for dataset in ordered
                 for first, last in refresh_ranges(
                     [
                         day
                         for day in requested_days(dataset)
-                        if (day, dataset) not in cache
-                        or not fresh(cache[day, dataset], dataset, day, today, now_s)
+                        if needs_health_check(
+                            cache.get((day, dataset)), dataset, day, today, now_s, sync_started
+                        )
                     ],
                     DATASETS[dataset].range_days,
                 )
@@ -281,6 +311,10 @@ class HealthReports:
                     if data:
                         row["values"].update(data["values"])
                         row["timestamps"].update(data["timestamps"])
+                        if dataset == "weight":
+                            for key, stamp in WEIGH_IN_TIMESTAMPS.items():
+                                if key in data["values"] and (when := weigh_in_time(data, key)):
+                                    row["timestamps"][stamp] = when
                         if data.get("sleep_window_confirmed"):
                             row["sleep_window_confirmed"] = True
                         if include_series:
@@ -370,7 +404,15 @@ class HealthReports:
                         failures[day, dataset] = "missing_previously_recorded_health_data"
                         continue
                     if dataset == "weight" and data is not None:
-                        data = {**data, "body_composition_checked": True}
+                        previous = cache.get((day, dataset), (0, None))[1]
+                        data = {
+                            **data,
+                            "values": dict(data["values"]),
+                            "timestamps": dict(data["timestamps"]),
+                            "weigh_in_version": WEIGH_IN_VERSION,
+                        }
+                        if previous is not None:
+                            merge_weigh_in(data, previous)
                     cache[day, dataset] = (at, data)
                     records.append(
                         (self.config.timezone, key, dataset, at, compact(data) if data else None)
@@ -544,10 +586,15 @@ def partition_day(day: dict[str, Any], start: datetime, end: datetime | None) ->
         ("respiration_latest", ("respiration_latest",)),
         ("spo2_latest", ("spo2_latest",)),
         ("spo2_report_latest", ("spo2_report_latest",)),
-        ("weight_measured_at", tuple(WEIGH_IN_METRICS)),
     ):
         if at := day["timestamps"].get(stamp):
             place({name: unknown.pop(name) for name in names if name in unknown}, at, stamp)
+    weigh_ins: dict[str, dict[str, Any]] = {}
+    for key, stamp in WEIGH_IN_TIMESTAMPS.items():
+        if key in unknown and (at := day["timestamps"].get(stamp)):
+            weigh_ins.setdefault(at, {})[key] = unknown.pop(key)
+    for at, values in weigh_ins.items():
+        place(values, at, "weight_measured_at")
     for name, series in day.get("series", {}).items():
         for at, reading in series["points"]:
             place({name: reading}, at, "garmin_recording")

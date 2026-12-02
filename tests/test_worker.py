@@ -26,6 +26,7 @@ from garmin_run_analyzer.util import (
     ENRICHMENT_REQUEST,
     SYNC_CLAIM,
     SYNC_REQUEST,
+    health_request_path,
     history_request_path,
     process_lock,
     run_retry_path,
@@ -363,6 +364,69 @@ def test_watch_processes_dashboard_requests_during_poll_sleep(tmp_path, monkeypa
     status = cli.read_status(cfg)
     assert status["requests"] == {"details": False, "history": [], "sync": False}
     assert status["counts"]["awaiting_details"] == 1
+
+
+@pytest.mark.parametrize(
+    "pause",
+    [
+        AppError("garmin_http_429", status=429, retry_after=3),
+        AppError("health_refresh_time_budget"),
+    ],
+)
+def test_watch_resumes_health_sync_without_waiting_for_next_poll(tmp_path, monkeypatch, pause):
+    cfg = Config(data=tmp_path, poll=900)
+    clock, source = Clock(START), Source()
+    with open_store(tmp_path, write=True) as store:
+        Worker(cfg, store, source, lambda _: None, clock).bootstrap(42)
+    calls = []
+
+    class HealthSource:
+        def health(self, dataset, start, end):
+            calls.append(dataset)
+            if len(calls) == 2:
+                raise pause
+            return {}
+
+    @contextmanager
+    def client(*_):
+        yield source
+
+    @contextmanager
+    def health_client(*_):
+        yield HealthSource()
+
+    marker = health_request_path(tmp_path, START.date(), 7)
+    marker.touch()
+    seen_waiting = False
+
+    def wait(_, seconds):
+        nonlocal seen_waiting
+        if seconds <= 0:
+            return
+        if not marker.exists():
+            raise cli.Stopped()
+        assert clock.now < START + timedelta(seconds=10), "Health request did not resume"
+        with open_store(tmp_path) as store:
+            progress = json.loads(store.meta("health_sync_result"))
+        assert progress["state"] == "waiting" and progress["retry_at"] > clock.now.timestamp()
+        seen_waiting = True
+        clock.now += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(cli, "garmin_client", client)
+    monkeypatch.setattr(
+        cli, "Worker", lambda *args: Worker(*args, clock=clock, health_source=health_client)
+    )
+    monkeypatch.setattr(cli, "utcnow", clock)
+    monkeypatch.setattr(cli, "monotonic", lambda: (clock.now - START).total_seconds())
+    monkeypatch.setattr(cli.Stop, "wait", wait)
+    with pytest.raises(cli.Stopped):
+        cli.watch(cfg, cli.Stop())
+
+    assert seen_waiting and not marker.exists()
+    assert calls[:3] == ["weight", "daily_summary", "daily_summary"] and calls.count("weight") == 1
+    assert len(source.requested) == 2  # Bootstrap and the first scheduled listing.
+    with open_store(tmp_path) as store:
+        assert json.loads(store.meta("health_sync_result"))["state"] == "complete"
 
 
 @pytest.mark.parametrize("failure", ["missing", "corrupt"])

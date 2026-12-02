@@ -23,7 +23,13 @@ from garmin_personal_api.constants import DEFAULT_BASE_URL
 from garmin_personal_api.errors import GarminPersonalApiError, HttpError
 
 from .config import AppError, Config
-from .health_data import DATASETS, SINGLE_DATE_METHODS, normalize_health
+from .health_data import (
+    DATASETS,
+    SINGLE_DATE_METHODS,
+    WEIGH_IN_METRICS,
+    merge_weigh_in,
+    normalize_health,
+)
 from .normalize import Metrics, activity_metrics, number, rest_metrics
 from .training import workout_steps, zone_profiles
 from .util import parse_time, utcnow
@@ -316,6 +322,7 @@ class Garmin:
 
     def health(self, dataset: str, start: date, end: date) -> dict[str, dict[str, Any]]:
         zone = ZoneInfo(self.config.timezone)
+        reports: dict[str, dict[str, Any]] = {}
         if dataset == "weight":
             # The Personal API also exposes individual weigh-ins without daily summaries.
             try:
@@ -326,12 +333,27 @@ class Garmin:
                 if exc.status not in (404, 405):
                     raise
             else:
-                if reports := normalize_health(dataset, raw, start, end, zone):
+                reports = normalize_health(dataset, raw, start, end, zone)
+                if len(reports) == (end - start).days + 1 and all(
+                    WEIGH_IN_METRICS.keys() <= day["values"].keys() for day in reports.values()
+                ):
                     return reports
         method = getattr(self.client, DATASETS[dataset].method)
         args = (start,) if dataset in SINGLE_DATE_METHODS else (start, end)
-        raw = self.call(partial(method, *args))
-        return normalize_health(dataset, raw, start, end, zone)
+        try:
+            raw = self.call(partial(method, *args))
+        except AppError as exc:
+            if reports and exc.status in (404, 405):
+                return reports
+            raise
+        supplemental = normalize_health(dataset, raw, start, end, zone)
+        if dataset != "weight":
+            return supplemental
+        for day, report in supplemental.items():
+            existing = reports.setdefault(day, report)
+            if existing is not report:
+                merge_weigh_in(existing, report)
+        return reports
 
     def heart_rate_zones(self) -> dict[str, list[int]]:
         return zone_profiles(self.call(self.client.get_heart_rate_zones))

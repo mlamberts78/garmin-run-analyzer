@@ -6,6 +6,7 @@ import os
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from .config import AppError, Config
 from .fit import FitRun, parse_activity
@@ -59,6 +60,7 @@ class Worker:
         self.wait = wait
         self.clock = clock
         self.health_source = health_source
+        self.health_retry_at = 0.0
 
     def report(self, stage: str, code: str) -> None:
         now = self.clock().timestamp()
@@ -324,26 +326,66 @@ class Worker:
             return
         marker, end, days = request
         reports = HealthReports(self.cfg, self.health_source, self.clock)
-        if end > self.clock().astimezone(reports.zone).date():
+        now = self.clock()
+        if end > now.astimezone(reports.zone).date():
             marker.unlink(missing_ok=True)
             return
+        try:
+            request_id = marker.stat().st_mtime_ns
+        except FileNotFoundError:
+            return
+        previous = json.loads(self.store.meta("health_sync_result") or "{}")
+        same_request = (
+            previous.get("request_id") == request_id
+            and previous["date"] == end.isoformat()
+            and previous["days"] == days
+        )
+        if same_request and previous["state"] in {"complete", "partial"}:
+            marker.unlink(missing_ok=True)
+            return
+        if same_request and previous.get("retry_at", 0) > now.timestamp():
+            self.health_retry_at = previous["retry_at"]
+            return
+        started = float(previous["started_at"]) if same_request else now.timestamp()
+        progress: dict[str, Any] = {
+            "date": end.isoformat(),
+            "days": days,
+            "request_id": request_id,
+            "started_at": started,
+            "at": now.isoformat(),
+            "state": "running",
+            "warnings": [],
+            "errors": {},
+        }
+        with self.store.db:
+            self.store.set_meta("health_sync_result", compact(progress))
         result = reports.query(
-            previous_date(end, days - 1), end, extra=DETAIL_DATASETS, worker_wait=self.wait
+            previous_date(end, days - 1),
+            end,
+            extra=DETAIL_DATASETS,
+            worker_wait=self.wait,
+            sync_started=started,
         )
         warnings = result["warnings"]
+        retry = result["retry_after_seconds"] or (
+            2 if "health_refresh_time_budget" in warnings else 0
+        )
+        self.health_retry_at = self.clock().timestamp() + retry if retry else 0.0
+        errors: dict[str, dict[str, str]] = {}
+        for day in result["days"]:
+            for dataset, status in day["datasets"].items():
+                if error := status.get("error"):
+                    errors.setdefault(dataset, {})[day["date"]] = error
+        progress.update(
+            at=result["as_of"],
+            state="waiting" if retry else "partial" if warnings else "complete",
+            retry_at=self.health_retry_at,
+            warnings=warnings,
+            errors=errors,
+        )
         with self.store.db:
-            self.store.set_meta(
-                "health_sync_result",
-                compact(
-                    {
-                        "date": end.isoformat(),
-                        "days": days,
-                        "at": result["as_of"],
-                        "warnings": warnings,
-                    }
-                ),
-            )
-        if not result["retry_after_seconds"] and "health_refresh_time_budget" not in warnings:
+            self.store.set_meta("health_sync_result", compact(progress))
+        if not retry:
             marker.unlink(missing_ok=True)
 
     def process_training_request(self) -> None:

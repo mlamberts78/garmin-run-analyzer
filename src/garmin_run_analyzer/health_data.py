@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from typing import Any, TypeGuard
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from .config import AppError
@@ -112,6 +112,12 @@ WEIGH_IN_METRICS = {
     "body_fat_pct": Metric("bodyFat", "%", 0.1, 100),
     "muscle_mass_kg": Metric("muscleMass", "kg", 1, 650),
 }
+WEIGH_IN_TIMESTAMPS = {
+    "weight_kg": "weight_measured_at",
+    "body_fat_pct": "body_fat_measured_at",
+    "muscle_mass_kg": "muscle_mass_measured_at",
+}
+WEIGH_IN_VERSION = 2
 METRIC_GROUPS = {
     "daily_summary": SUMMARY,
     "hrv": HRV,
@@ -230,72 +236,89 @@ def weight_kg(value: object) -> float | None:
     return mass_kg(value, WEIGHT.low, WEIGHT.high)
 
 
-def last_weigh_in(summary: dict[str, Any]) -> dict[str, Any]:
-    day = summary.get("summaryDate")
+def weigh_in_time(report: dict[str, Any], key: str) -> str | None:
+    stamps = report["timestamps"]
+    if report.get("weigh_in_version") != WEIGH_IN_VERSION:
+        return stamps.get("weight_measured_at")
+    return stamps.get(WEIGH_IN_TIMESTAMPS[key])
 
-    def valid(row: object) -> TypeGuard[dict[str, Any]]:
-        return (
-            isinstance(row, dict)
-            and row.get("calendarDate") in (None, day)
-            and weight_kg(row.get("weight")) is not None
-        )
 
-    latest = summary.get("latestWeight")
-    if valid(latest):
-        return latest
-    entries = summary.get("allWeightMetrics")
-    if not isinstance(entries, list):
-        return {}
-    dated = [
-        (at, entry)
-        for entry in entries
-        if valid(entry) and (at := timestamp(entry.get("timestampGMT")))
-    ]
-    return max(dated, key=lambda pair: pair[0])[1] if dated else {}
+def merge_weigh_in(target: dict[str, Any], other: dict[str, Any]) -> None:
+    """Keep the latest valid observation separately for each composition field."""
+    for key, stamp in WEIGH_IN_TIMESTAMPS.items():
+        if key not in other["values"]:
+            continue
+        at = weigh_in_time(other, key)
+        if key in target["values"]:
+            current = weigh_in_time(target, key)
+            if at is None or (current is not None and parse_time(at) <= parse_time(current)):
+                continue
+        target["values"][key] = other["values"][key]
+        if at is not None:
+            target["timestamps"][stamp] = at
 
 
 def normalize_weights(
     raw: object, start: date, end: date, zone: ZoneInfo
 ) -> dict[str, dict[str, Any]]:
     reports: dict[str, dict[str, Any]] = {}
-    latest: dict[str, datetime] = {}
     for row in rows_for("weight", raw):
         if not isinstance(row, dict):
             raise AppError("invalid_health_response")
-        daily = "summaryDate" in row
-        measurement = last_weigh_in(row) if daily else row
-        kg = weight_kg(measurement.get("weight"))
-        if kg is None:
-            continue
-        at = timestamp(measurement.get("timestampGMT"))
-        calendar = row.get("summaryDate" if daily else "calendarDate")
-        if calendar is None and at is not None and not daily:
-            calendar = at.astimezone(zone).date().isoformat()
-        if not isinstance(calendar, str) or len(calendar) != 10:
-            raise AppError("invalid_health_date")
-        try:
-            day = date.fromisoformat(calendar)
-        except ValueError:
-            raise AppError("invalid_health_date") from None
-        if not start <= day <= end:
-            continue
-        key = day.isoformat()
-        if key in reports and (at is None or (key in latest and at <= latest[key])):
-            continue
-        if at is not None:
-            latest[key] = at
-        values = {"weight_kg": rounded(kg)}
-        fat = WEIGH_IN_METRICS["body_fat_pct"]
-        if (percent := number(measurement.get(fat.key), fat.low, fat.high)) is not None:
-            values["body_fat_pct"] = rounded(percent)
-        muscle = WEIGH_IN_METRICS["muscle_mass_kg"]
-        if (mass := mass_kg(measurement.get(muscle.key), muscle.low, kg)) is not None:
-            values["muscle_mass_kg"] = rounded(mass)
-        reports[key] = {
-            "values": values,
-            "timestamps": {"weight_measured_at": at.isoformat()} if at is not None else {},
-            "series": {},
-        }
+        summary_day = row.get("summaryDate")
+        additional = row.get("allWeightMetrics")
+        entries = (
+            [row.get("latestWeight"), *(additional if isinstance(additional, list) else ())]
+            if "summaryDate" in row
+            else [row]
+        )
+        for measurement in entries:
+            if (
+                not isinstance(measurement, dict)
+                or (kg := weight_kg(measurement.get("weight"))) is None
+            ):
+                continue
+            calendar = measurement.get("calendarDate")
+            if summary_day is not None and calendar not in (None, summary_day):
+                continue
+            at = timestamp(measurement.get("timestampGMT"))
+            calendar = calendar or summary_day
+            if calendar is None:
+                # The DTO's date field encodes the local calendar date as epoch milliseconds.
+                local = timestamp(measurement.get("date"))
+                if local is not None:
+                    calendar = local.date().isoformat()
+                elif at is not None:
+                    calendar = at.astimezone(zone).date().isoformat()
+            if not isinstance(calendar, str) or len(calendar) != 10:
+                raise AppError("invalid_health_date")
+            try:
+                day = date.fromisoformat(calendar)
+            except ValueError:
+                raise AppError("invalid_health_date") from None
+            if not start <= day <= end:
+                continue
+            values = {"weight_kg": rounded(kg)}
+            fat = WEIGH_IN_METRICS["body_fat_pct"]
+            if (percent := number(measurement.get(fat.key), fat.low, fat.high)) is not None:
+                values["body_fat_pct"] = rounded(percent)
+            muscle = WEIGH_IN_METRICS["muscle_mass_kg"]
+            if (mass := mass_kg(measurement.get(muscle.key), muscle.low, kg)) is not None:
+                values["muscle_mass_kg"] = rounded(mass)
+            timestamps = (
+                {WEIGH_IN_TIMESTAMPS[key]: at.isoformat() for key in values}
+                if at is not None
+                else {}
+            )
+            reading = {
+                "values": values,
+                "timestamps": timestamps,
+                "series": {},
+                "weigh_in_version": WEIGH_IN_VERSION,
+            }
+            existing = reports.setdefault(day.isoformat(), reading)
+            if existing is not reading:
+                merge_weigh_in(existing, reading)
     return reports
 
 

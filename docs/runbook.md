@@ -50,13 +50,13 @@ To use a different dashboard host port, edit the first number in `2000:2000`.
 
 ## Health dashboard
 
-Open **Health** in the dashboard navigation. Select a date and a history period of 7, 14, 28 or 90 days. **View** shows saved measurements and **Sync health** asks the worker to fill or refresh that range. The worker checks for requests between scheduled polls. Refresh the page to see progress or the latest check. Requests wait during Garmin backoff.
+Open **Health** in the dashboard navigation. Select a date and a history period of 7, 14, 28 or 90 days. **View** shows saved measurements and **Sync health** asks the worker to fill or refresh that range. **Health sync status** shows whether the request is queued, running, paused or finished. Expand **Data coverage by dataset** for saved, empty, waiting, unchecked and failed days, plus the latest saved date in the selected window. History datasets cover the selected range. Single-day datasets are requested for the selected date. Refresh the page to see current progress. Paused requests resume after Garmin backoff or the current work budget.
 
 The page shows the available HRV, resting heart rate, sleep, Body Battery, stress, activity and other wellness measurements from the same private cache as MCP. Trend charts use separate scales for nightly HRV, sleep duration and Garmin's resting-or-minimum heart rate. **Daily readings** provides the underlying dates and values. Dashes indicate unavailable measurements. Today's totals can still change.
 
 Select a measurement to open its history. Use the date links or chart points to select a day. Nightly HRV shows the rolling average and available Garmin baseline limits. Sleep history shows phase duration per night. Heart rate and Body Battery show available timestamped readings and links to activities on that date.
 
-**Latest saved weigh-in** shows the most recent saved measurement on or before the selected date, including body fat percentage and muscle mass when that weigh-in supplies them. Select **Sync health** to fetch weigh-ins from the chosen period. The analyzer reads individual weigh-ins through the Garmin Personal API and checks the daily summaries if that endpoint is unavailable or returns no usable measurements. **Body composition** links to history for weight, body fat and muscle mass. The charts leave gaps for measurements Garmin did not provide.
+**Latest saved weigh-in** shows the most recent saved weight on or before the selected date and available body composition for that day. **Sync health** rechecks weigh-ins across the selected period, including dates previously reported empty. The analyzer reads individual weigh-ins and supplements any gaps with the official daily summaries. It keeps the latest valid observation for each metric, which can come from different weigh-ins on the same day. **Body composition** links to history for weight, body fat and muscle mass. The charts leave gaps for measurements Garmin did not provide.
 
 ## Training comparisons
 

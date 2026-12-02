@@ -254,6 +254,7 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                 raise AppError("bootstrap_required")
     path = cfg.data / "heartbeat.json"
     next_poll = monotonic()
+    next_health_retry = float("inf")
     seen_requests: set[tuple[Path, int]] = set()
     with process_lock(cfg.data / ".watch.lock"), garmin_client(cfg, stop) as source:
         try:
@@ -261,8 +262,13 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                 requests = dashboard_requests(cfg.data)
                 until_poll = next_poll - monotonic()
                 scheduled = until_poll <= 0
-                if not scheduled and not requests.difference(seen_requests):
-                    stop.wait(min(REQUEST_CHECK_SECONDS, until_poll))
+                until_health_retry = next_health_retry - monotonic()
+                if (
+                    not scheduled
+                    and until_health_retry > 0
+                    and not requests.difference(seen_requests)
+                ):
+                    stop.wait(min(REQUEST_CHECK_SECONDS, until_poll, until_health_retry))
                     continue
                 stop.progress, stop.last = path, 0
                 stop.wait(0)
@@ -285,6 +291,11 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                             print(compact({"bootstrap_added": added}), flush=True)
                         else:
                             worker.once()
+                        next_health_retry = (
+                            monotonic() + max(0, worker.health_retry_at - utcnow().timestamp())
+                            if worker.health_retry_at
+                            else float("inf")
+                        )
                 except AppError as exc:
                     if exc.code == "worker_lock_busy":
                         heartbeat(path, "sleeping")

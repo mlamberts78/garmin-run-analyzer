@@ -335,9 +335,10 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
                         "Europe/Amsterdam",
                         "2026-11-18",
                         "weight",
-                        now.timestamp(),
+                        now.timestamp() - 60,
                         json.dumps({"values": {"weight_kg": 74.2}, "timestamps": {}, "series": {}}),
                     ),
+                    ("Europe/Amsterdam", "2026-12-01", "weight", now.timestamp() - 60, None),
                 ]
             )
         code, _, empty = request(server, "/health")
@@ -383,7 +384,9 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
         assert marker.is_file() and (marker, marker.stat().st_mtime_ns) in dashboard_requests(
             tmp_path
         )
-        assert "Health sync queued" in request(server, "/health")[2]
+        queued = request(server, "/health")[2]
+        assert "Health sync queued" in queued and "Health sync status" in queued
+        assert "<td>Body fat</td><td>14</td><td>0</td><td>0</td><td>14</td>" in queued
         assert source.calls == []
         with open_store(tmp_path, write=True) as store, process_lock(tmp_path / ".worker.lock"):
             worker = Worker(
@@ -396,6 +399,12 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
             )
             worker.process_dashboard_requests()
         assert not marker.exists() and len(source.calls) == len(DATASETS)
+        coverage = request(server, "/health?date=2026-12-01&days=14")[2]
+        assert "Health sync finished with warnings" in coverage
+        assert (
+            "<td>Muscle mass</td><td>14</td><td>1</td><td>12</td><td>0</td><td>0</td><td>1</td>"
+            in coverage
+        )
         _, headers, page = request(server, "/health")
         assert "Cache-Control: no-store" in headers and "Last check" in page
         assert "46 ms" in page and "0 steps" in page and "7h 35m" in page

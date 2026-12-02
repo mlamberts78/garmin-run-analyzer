@@ -23,8 +23,16 @@ from zoneinfo import ZoneInfo
 from .analysis import comparable_pace
 from .calendar_feed import CalendarFeed
 from .config import AppError, Config
-from .health import Cache, calendar_days, fresh, previous_date, read_health_cache
-from .health_data import DATASETS, UNSUPPORTED_METRICS, WEIGH_IN_METRICS, metric_definitions
+from .health import Cache, calendar_days, needs_health_check, previous_date, read_health_cache
+from .health_data import (
+    DATASETS,
+    HISTORY_DATASETS,
+    UNSUPPORTED_METRICS,
+    WEIGH_IN_METRICS,
+    WEIGH_IN_VERSION,
+    metric_definitions,
+    weigh_in_time,
+)
 from .normalize import pace
 from .store import Store, open_store
 from .training import zone_sport
@@ -84,6 +92,17 @@ WEIGH_IN_LABELS = {
     "weight_kg": "Weight",
     "body_fat_pct": "Body fat",
     "muscle_mass_kg": "Muscle mass",
+}
+HEALTH_SYNC_DATASETS = {
+    "weight": "Weigh-ins",
+    "daily_summary": "Daily wellness",
+    "hrv": "HRV history",
+    "sleep": "Sleep",
+    "vo2_max": "VO₂max",
+    "hrv_night": "Overnight HRV timing",
+    "heart_rate": "Heart rate",
+    "body_battery": "Body Battery",
+    "pulse_ox": "SpO₂",
 }
 HEALTH_SECTIONS = {
     "Recovery": (
@@ -563,13 +582,108 @@ def health_metric_detail(
     return f'<section class="panel" id="metric-history"><h2>{text(label)} history</h2>{chart}{note}{timeline}{content}</section>'
 
 
+def health_sync_panel(
+    cache: Cache,
+    start: date,
+    end: date,
+    now: datetime,
+    zone: ZoneInfo,
+    pending: bool,
+    summary: dict[str, Any],
+    backoff: str,
+) -> str:
+    today = now.astimezone(zone).date()
+    days = calendar_days(start, end)
+    state = summary.get("state", "")
+    if pending:
+        message = {
+            "running": "Health sync running.",
+            "waiting": "Health sync paused. It will resume automatically.",
+        }.get(state, "Health sync queued.")
+        if retry := retry_time(summary.get("retry_at", 0), zone) or backoff:
+            message += f" Next attempt after {retry}."
+        message += " Refresh this page to check progress."
+    elif state == "partial" or summary.get("warnings"):
+        message = "Health sync finished with warnings. Use Sync health to try again."
+    elif summary:
+        message = "Health sync complete."
+    else:
+        message = "Use Sync health to check this period."
+    if summary.get("at"):
+        message += f" Last check {clock_time(summary['at'], zone)}."
+    elif last_fetch := max((entry[0] for entry in cache.values()), default=0):
+        checked_at = datetime.fromtimestamp(last_fetch, UTC).isoformat()
+        message += f" Last check in this view {clock_time(checked_at, zone)}."
+    warnings = ", ".join(summary.get("warnings", []))
+    rows = []
+    fields = [("weight", key, label) for key, label in WEIGH_IN_LABELS.items()]
+    fields += [(dataset, "", label) for dataset, label in HEALTH_SYNC_DATASETS.items()]
+    sync_started = summary.get("started_at", now.timestamp()) if pending else None
+    for dataset, key, label in fields:
+        checked_days = days if dataset in HISTORY_DATASETS else [end]
+        errors = summary.get("errors", {}).get(dataset, {})
+        counts = dict.fromkeys(("Saved", "No data returned", "Waiting", "Unchecked", "Error"), 0)
+        selected = ""
+        last_saved = ""
+        for day in checked_days:
+            entry = cache.get((day, dataset))
+            payload = entry[1] if entry else None
+            needs_check = needs_health_check(
+                entry, dataset, day, today, now.timestamp(), sync_started
+            )
+            if payload and (not key or key in payload["values"]):
+                status = "Saved"
+                last_saved = day.isoformat()
+            elif pending and needs_check:
+                status = "Waiting"
+            elif day.isoformat() in errors:
+                status = "Error"
+            elif entry is None or (
+                key and payload and payload.get("weigh_in_version") != WEIGH_IN_VERSION
+            ):
+                status = "Unchecked"
+            else:
+                status = "No data returned"
+            counts[status] += 1
+            if day == end:
+                selected = status
+        rows.append(
+            (
+                text(label),
+                str(len(checked_days)),
+                *(str(count) for count in counts.values()),
+                selected,
+                last_saved or "—",
+            )
+        )
+    coverage = table(
+        (
+            "Measurement or dataset",
+            "Days",
+            "Saved",
+            "No data returned",
+            "Waiting",
+            "Unchecked",
+            "Error",
+            "Selected date",
+            "Last saved",
+        ),
+        rows,
+    )
+    warning_view = f'<p class="muted">{text(warnings)}</p>' if warnings else ""
+    expanded = " open" if pending or warnings else ""
+    return f"""<section class="panel" id="health-sync"><h2>Health sync status</h2>
+<p role="status">{text(message)}</p>{warning_view}
+<details{expanded}><summary>Data coverage by dataset</summary>{coverage}</details></section>"""
+
+
 def health_overview(config: Config, end: date, days: int, csrf: str, metric: str = "") -> str:
     zone = ZoneInfo(config.timezone)
     now = utcnow()
     today = now.astimezone(zone).date()
     start = previous_date(end, days - 1)
     cache: Cache = {}
-    summary = None
+    summary: dict[str, Any] = {}
     backoff = ""
     ready = False
     latest_weight = None
@@ -580,7 +694,7 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
             cache = read_health_cache(store, config.timezone, start, end)
             if metric in ("", "weight_kg"):
                 latest_weight = store.latest_weight(config.timezone, end.isoformat())
-            summary = json.loads(store.meta("health_sync_result") or "null")
+            summary = json.loads(store.meta("health_sync_result") or "{}")
             backoff = retry_time(store.garmin_retry_at(), zone)
             if metric:
                 sessions = store.activities_between(
@@ -594,31 +708,19 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
             history[day].update(recorded["values"])
     values = history[end]
     definitions = metric_definitions(tuple(DATASETS))
-    notes = []
-    pending = health_request_path(config.data, end, days).is_file()
-    if pending:
-        notes.append("Health sync queued. Refresh this page to check progress.")
-        if backoff:
-            notes.append(f"Garmin requests resume after {backoff}.")
-    if summary and summary["date"] == end.isoformat() and summary["days"] == days:
-        notes.append(f"Last check {clock_time(summary['at'], zone)}.")
-        if summary["warnings"]:
-            notes.append("Garmin sync returned " + ", ".join(summary["warnings"]) + ".")
-    elif last_fetch := max(
-        (entry[0] for (day, _), entry in cache.items() if day == end), default=0
+    try:
+        request_id = health_request_path(config.data, end, days).stat().st_mtime_ns
+    except FileNotFoundError:
+        request_id = None
+    pending = request_id is not None
+    if (
+        summary.get("date") != end.isoformat()
+        or summary.get("days") != days
+        or (pending and summary.get("request_id") != request_id)
     ):
-        notes.append(
-            f"Last check {clock_time(datetime.fromtimestamp(last_fetch, UTC).isoformat(), zone)}."
-        )
-    if any(
-        day == end and entry[1] and not fresh(entry, dataset, end, today, now.timestamp())
-        for (day, dataset), entry in cache.items()
-    ):
-        notes.append("Some measurements are from an older sync.")
-    if end == today:
-        notes.append("Today's totals can still change.")
+        summary = {}
     status = (
-        f'<p class="muted health-status" role="status">{text(" ".join(notes))}</p>' if notes else ""
+        health_sync_panel(cache, start, end, now, zone, pending, summary, backoff) if ready else ""
     )
 
     weight = ""
@@ -628,7 +730,8 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
         if not metric:
             heading = f'<a href="{weight_link}">{heading}</a>'
         if latest_weight is not None:
-            weigh_in = json.loads(latest_weight["payload"])["values"]
+            reading_data = json.loads(latest_weight["payload"])
+            weigh_in = reading_data["values"]
             reading = health_value(weigh_in["weight_kg"], "kg")
             measured_day = date.fromisoformat(latest_weight["day"])
             reading_url = text(health_url(measured_day, days, "weight_kg"))
@@ -637,7 +740,8 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
             )
             composition = "".join(
                 f'<div><dt><a href="{text(health_url(measured_day, days, key))}">{label}</a></dt>'
-                f"<dd>{health_value(weigh_in[key], definitions[key]['unit'])}</dd></div>"
+                f"<dd>{health_value(weigh_in[key], definitions[key]['unit'])}"
+                f'<span class="muted summary-note">{text(clock_time(weigh_in_time(reading_data, key), zone))}</span></dd></div>'
                 for key, label in WEIGH_IN_LABELS.items()
                 if key != "weight_kg" and key in weigh_in
             )
@@ -742,8 +846,8 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
 <section class="panel"><div class="heading health-controls"><form class="controls" action="/health">
 {hidden_metric}
 <label>Date <input type="date" name="date" value="{end.isoformat()}" max="{today.isoformat()}" required></label>
-<label>History <select name="days">{options}</select></label><button class="secondary" type="submit">View</button></form>{sync}</div>{status}</section>
-{content}<p class="muted">The Garmin Personal API does not expose {text(unsupported)}.</p><script src="/dashboard.js" defer></script>''',
+<label>History <select name="days">{options}</select></label><button class="secondary" type="submit">View</button></form>{sync}</div></section>
+{status}{content}<p class="muted">The Garmin Personal API does not expose {text(unsupported)}.</p><script src="/dashboard.js" defer></script>''',
     )
 
 

@@ -187,7 +187,7 @@ def test_daily_health_preserves_zero_and_source_and_caches_only_allowlisted_data
     assert daily["metric_definitions"]["hrv_nightly_average"]["unit"] == "ms"
     assert daily["metric_definitions"]["body_fat_pct"]["unit"] == "%"
     assert daily["metric_definitions"]["muscle_mass_kg"]["unit"] == "kg"
-    assert "body_composition_checked" not in day
+    assert "weigh_in_version" not in day
     assert (
         daily["unsupported_metrics"]["training_readiness"] == "not_exposed_by_garmin_personal_api"
     )
@@ -347,7 +347,12 @@ def test_weight_uses_latest_daily_measurement_without_filling_gaps():
     }
     weights = normalize_health("weight", raw, TODAY - timedelta(days=2), TODAY, ZONE)
     assert list(weights) == [before, end]
-    assert weights[before]["values"] == {"weight_kg": 73.45, "body_fat_pct": 16}
+    assert weights[before]["values"] == {
+        "weight_kg": 73.45,
+        "body_fat_pct": 16,
+        "muscle_mass_kg": 32.6,
+    }
+    assert weights[before]["timestamps"]["muscle_mass_measured_at"] == f"{before}T07:00:00+00:00"
     assert weights[end]["values"] == {"weight_kg": 73.25}
     assert weights[end]["timestamps"] == {"weight_measured_at": f"{end}T09:30:00+00:00"}
 
@@ -366,11 +371,19 @@ def test_individual_weigh_ins_use_latest_time_on_each_local_date():
     weights = normalize_health("weight", raw, before - timedelta(days=1), TODAY, ZONE)
     assert set(weights) == {before.isoformat(), TODAY.isoformat()}
     assert weights[before.isoformat()]["values"] == {"weight_kg": 73.8}
-    assert weights[TODAY.isoformat()] == {
-        "values": {"weight_kg": 73.45, "body_fat_pct": 16},
-        "timestamps": {"weight_measured_at": measured.isoformat()},
-        "series": {},
+    assert weights[TODAY.isoformat()]["values"] == {"weight_kg": 73.45, "body_fat_pct": 16}
+    assert weights[TODAY.isoformat()]["timestamps"] == {
+        "weight_measured_at": measured.isoformat(),
+        "body_fat_measured_at": measured.isoformat(),
     }
+
+
+def test_weigh_in_local_date_does_not_invent_an_observation_timestamp():
+    local_date = int(datetime.combine(TODAY, time(23), UTC).timestamp() * 1000)
+    raw = [{"date": local_date, "weight": 74, "bodyFat": 18.5, "muscleMass": 32600}]
+    report = normalize_health("weight", raw, TODAY, TODAY, ZONE)[TODAY.isoformat()]
+    assert report["values"]["muscle_mass_kg"] == 32.6
+    assert report["timestamps"] == {}
 
 
 def test_body_composition_refreshes_legacy_weight_cache_without_losing_saved_weight(tmp_path):
