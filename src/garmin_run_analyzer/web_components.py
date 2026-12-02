@@ -1,0 +1,257 @@
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from datetime import date
+from html import escape
+from itertools import pairwise
+from typing import Any
+
+from .config import AthleteProfile
+from .intelligence import Distribution, assess_distribution
+from .util import compact
+
+NUMBER_SEPARATORS = str.maketrans(",.", ".,")
+
+
+PHASE_LABELS = {
+    "base": "Basis",
+    "build": "Opbouw",
+    "race": "Wedstrijdvoorbereiding",
+    "taper": "Taper",
+    "recovery": "Herstel",
+}
+
+
+ZONE_NAMES = ("Herstel", "Duur", "Tempo", "Drempel", "Hoge intensiteit")
+
+
+DISTRIBUTION_STATUS = {
+    "insufficient": (
+        "Onvoldoende gegevens voor advies",
+        "unrated",
+        "Controleer de meetdekking en de gebruikte drempels.",
+    ),
+    "phase": (
+        "Bekijk dit in de context van je trainingsfase",
+        "low",
+        "Je wedstrijd, taper of herstelweek kan een andere verdeling vragen.",
+    ),
+    "provisional": (
+        "Voorlopige verdeling",
+        "low",
+        "Deze periode loopt nog. Bekijk de verdeling opnieuw zodra de periode is afgerond.",
+    ),
+    "estimated": (
+        "Verdeling op basis van geschatte drempels",
+        "low",
+        "Interpreteer deze verdeling voorzichtig. Een gedateerde Garmin-waarde of ingestelde drempel geeft meer zekerheid.",
+    ),
+    "mostly_easy": (
+        "Overwegend rustig",
+        "low",
+        "Veel rustige tijd kan passen bij je trainingsfase.",
+    ),
+    "balanced": (
+        "In balans met je doel",
+        "typical",
+        "Het gemeten rustige aandeel ligt binnen je doelbereik.",
+    ),
+    "more_easy": (
+        "Meer rustige training aanbevolen",
+        "high",
+        "Een groot deel van de intensievere tijd ligt in tempozone Z3. Houd geplande rustige lopen in Z1–Z2.",
+    ),
+    "higher": (
+        "Intensiever dan gepland",
+        "high",
+        "Er is meer tijd in Z4–Z5 opgenomen. Bekijk of dat past bij je geplande kwaliteitstrainingen.",
+    ),
+}
+
+
+def text(value: object) -> str:
+    return escape(str(value))
+
+
+def duration(value: float | None) -> str:
+    if value is None:
+        return "—"
+    hours, seconds = divmod(round(value), 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+
+def format_number(value: float, decimals: int = 0) -> str:
+    return f"{value:,.{decimals}f}".translate(NUMBER_SEPARATORS)
+
+
+def measure(value: float | None, unit: str, decimals: int = 0) -> str:
+    return "—" if value is None else f"{format_number(value, decimals)} {unit}".rstrip()
+
+
+def distance(value: float | None) -> str:
+    return measure(value / 1000 if value is not None else None, "km", 2)
+
+
+def per_km(value: float | None) -> str:
+    return "—" if value is None else f"{duration(value)} /km"
+
+
+def layout(title: str, body: str, *, section: str = "") -> str:
+    navigation = (
+        ("/", "Dashboard"),
+        ("/summary", "Training"),
+        ("/activities", "Activiteiten"),
+        ("/performance", "Prestaties"),
+        ("/health", "Gezondheid"),
+        ("/status", "Systeem"),
+    )
+    section = section or {
+        "Dashboard": "/",
+        "Trainingsoverzicht": "/summary",
+        "Periodes vergelijken": "/summary",
+        "Activiteiten": "/activities",
+        "Prestaties": "/performance",
+        "Gezondheid": "/health",
+        "Gezondheidsarchief": "/health",
+        "Status": "/status",
+    }.get(title, "/activities")
+    links = "".join(
+        f'<a href="{href}"{" aria-current=page" if href == section else ""}>{name}</a>'
+        for href, name in navigation
+    )
+    return f"""<!doctype html>
+<html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{text(title)} · Garmin Run Analyzer</title><link rel="stylesheet" href="/dashboard.css"></head>
+<body><a class="skip" href="#main">Naar de inhoud</a><header class="top"><div class="shell">
+<a class="brand" href="/"><span class="mark" aria-hidden="true">G</span> Garmin Run Analyzer</a>
+<nav aria-label="Hoofdnavigatie">{links}</nav>
+</div></header>
+<main id="main" class="shell">{body}</main><footer class="shell">Gegevens van Garmin. Afgeleide waarden worden lokaal berekend.</footer>
+<script src="/dashboard.js" defer></script></body></html>"""
+
+
+def table(headers: tuple[str, ...], rows: Sequence[tuple[str, ...]]) -> str:
+    headings = "".join(f'<th scope="col">{text(label)}</th>' for label in headers)
+    body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows)
+    return f'<div class="table-scroll"><table><thead><tr>{headings}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def health_chart(label: str, unit: str, data: dict[str, Any], link: str = "") -> str:
+    title = f'<a href="{text(link)}">{text(label)}</a>' if link else text(label)
+    chart = text(compact({"label": label, "unit": unit, **data}))
+    instruction = "Gebruik de pijltjestoetsen om metingen te bekijken."
+    if data.get("links"):
+        instruction += " Druk op Enter om de gekozen datum te openen."
+    return f'''<div class="chart" data-health-chart="{chart}" hidden><h3>{title} <span class="muted">{text(unit)}</span></h3>
+<div class="chart-frame"><canvas tabindex="0" aria-label="{text(label)}. {instruction}"></canvas>
+<output class="chart-tooltip" aria-live="polite" hidden></output></div></div>'''
+
+
+def heart_rate_ranges(floors: Sequence[int]) -> list[str]:
+    return [
+        f"Onder {floors[0]} bpm",
+        *(f"{lo}–{hi - 1} bpm" for lo, hi in pairwise(floors)),
+        f"{floors[-1]} bpm en hoger",
+    ]
+
+
+def running_distribution(
+    data: Distribution,
+    profile: AthleteProfile | None = None,
+    *,
+    partial: bool = False,
+    race: bool = False,
+    floors: Sequence[int] = (),
+) -> str:
+    coverage = (
+        "Dekking onbekend"
+        if data.coverage is None
+        else f"{format_number(data.coverage, 1)}% dekking"
+    )
+    quality = {"high": "Hoog", "good": "Goed", "limited": "Beperkt", "missing": "Onvoldoende"}[
+        data.quality
+    ]
+    if data.coverage is not None:
+        coverage += f" · {quality}"
+    easy = data.easy_pct
+    intervals = heart_rate_ranges(floors[:4]) if floors else [""] * 5
+    rows = "".join(
+        f'<li class="zone-row z{index}" title="{text(bounds)}"><span>Z{index} {name}</span>'
+        + (
+            f'<meter min="0" max="100" value="{100 * elapsed / data.valid_s:.3f}" aria-label="Z{index} {name}"></meter>'
+            f"<strong>{format_number(100 * elapsed / data.valid_s, 1)}%</strong><small>{duration(elapsed)}</small>"
+            if easy is not None
+            else '<span class="zone-missing">—</span>'
+        )
+        + "</li>"
+        for index, (name, elapsed, bounds) in enumerate(
+            zip(ZONE_NAMES, data.seconds, intervals, strict=True), 1
+        )
+    )
+    verdict = ""
+    if profile:
+        assessment = assess_distribution(data, profile, partial=partial, race=race)
+        status, tone, explanation = DISTRIBUTION_STATUS[assessment]
+        if assessment == "provisional" and easy is not None:
+            relative = (
+                "onder"
+                if easy < profile.easy_min
+                else "boven"
+                if easy > profile.easy_max
+                else "binnen"
+            )
+            explanation = f"Het rustige aandeel ligt tot nu toe {relative} het richtbereik."
+        verdict = (
+            f'<p class="zone-verdict"><strong class="load-level load-{tone}">{status}</strong> {explanation}</p>'
+            f'<p class="muted chart-note">Fase {PHASE_LABELS[profile.phase]} · richtbereik {profile.easy_min}–{profile.easy_max}% rustig</p>'
+        )
+    share = (
+        f"<p><strong>{format_number(easy, 1)}% rustig</strong> · {format_number(100 - easy, 1)}% intensiever</p>"
+        if easy is not None
+        else "<p>Geen gemeten zonetijd beschikbaar.</p>"
+    )
+    missing = (
+        duration(max(0, data.eligible_s - data.valid_s)) if data.eligible_s is not None else "—"
+    )
+    estimated = f" · {data.estimated} met geschatte drempel" if data.estimated else ""
+    return f"""<div class="zone-distribution">{verdict}{share}<ul class="zone-list">{rows}</ul>
+<p class="muted chart-note">{data.included} van {data.activities} hardloopsessies · {coverage}{estimated}</p>
+<details><summary>Meetdekking</summary><p class="muted">Totale hardlooptijd {duration(data.eligible_s)} · geanalyseerd {duration(data.analyzed_s) if data.included else "—"} · geldige hartslag {duration(data.valid_s) if data.included else "—"} · zonder geldige zonetijd {missing} · {data.activities - data.included} sessies zonder zonetijd.</p></details></div>"""
+
+
+def chart_series(
+    label: str,
+    unit: str,
+    days: Sequence[date],
+    values: Sequence[float | None],
+    *,
+    overlays: Sequence[Sequence[float | None]] = (),
+    overlay_labels: Sequence[str] = (),
+) -> str:
+    if not any(value is not None for value in values):
+        return ""
+    dates = [day.isoformat() for day in days]
+    return health_chart(
+        label,
+        unit,
+        {
+            "points": list(values),
+            "start": dates[0],
+            "end": dates[-1],
+            "dates": dates,
+            "overlays": list(overlays),
+            "overlayLabels": list(overlay_labels),
+        },
+    )
+
+
+def kpi_strip(items: Iterable[tuple[str, str, str]]) -> str:
+    return (
+        '<dl class="kpi-strip">'
+        + "".join(
+            f"<div><dt>{text(label)}</dt><dd>{text(value)}</dd><small>{text(note)}</small></div>"
+            for label, value, note in items
+        )
+        + "</dl>"
+    )

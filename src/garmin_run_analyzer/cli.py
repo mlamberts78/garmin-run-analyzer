@@ -341,7 +341,15 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                         else:
                             worker.once()
                         retry_at = min(
-                            (at for at in (worker.health_retry_at, worker.archive_retry_at) if at),
+                            (
+                                at
+                                for at in (
+                                    worker.health_retry_at,
+                                    worker.archive_retry_at,
+                                    worker.training_retry_at,
+                                )
+                                if at
+                            ),
                             default=None,
                         )
                         next_background_step = (

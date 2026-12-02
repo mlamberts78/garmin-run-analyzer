@@ -69,6 +69,7 @@ class Activity:
 class Source(Protocol):
     def list_activities(self, start: datetime, end: datetime) -> list[Run | Activity]: ...
     def details(self, activity_id: int, *, activity_kind: str | None = None) -> Metrics: ...
+    def run_details(self, activity_id: int) -> tuple[Metrics, dict[str, Any]]: ...
     def activity_lactate_threshold(self, activity_id: int) -> float | None: ...
     def download(self, activity_id: int) -> bytes: ...
     def health(self, dataset: str, start: date, end: date) -> dict[str, dict[str, Any]]: ...
@@ -304,7 +305,7 @@ class Garmin:
             offset += len(page)
         raise AppError("activity_page_limit_reached")
 
-    def activity_summary_fields(self, activity_id: int) -> dict[str, Any]:
+    def activity_fields(self, activity_id: int) -> tuple[dict[str, Any], bool]:
         value = self.call(lambda: self.client.get_activity(activity_id))
         if (
             not isinstance(value, dict)
@@ -315,18 +316,29 @@ class Garmin:
         summary = value.get("summaryDTO")
         if not isinstance(summary, dict) or not summary:
             raise AppError("activity_details_unavailable")
-        return summary
+        event = value.get("eventTypeDTO")
+        return summary, isinstance(event, dict) and event.get("typeKey") == "race"
 
     def details(self, activity_id: int, *, activity_kind: str | None = None) -> Metrics:
-        summary = self.activity_summary_fields(activity_id)
+        summary, _ = self.activity_fields(activity_id)
         if activity_kind is not None:
             return activity_metrics(summary, rowing=activity_kind in ROWING_TYPES, details=True)
         return rest_metrics(summary, details=True)
 
     def activity_lactate_threshold(self, activity_id: int) -> float | None:
-        return number(
-            self.activity_summary_fields(activity_id).get("lactateThresholdHeartRate"), 1, 255
-        )
+        return number(self.activity_fields(activity_id)[0].get("lactateThresholdHeartRate"), 1, 255)
+
+    def run_details(self, activity_id: int) -> tuple[Metrics, dict[str, Any]]:
+        summary, race = self.activity_fields(activity_id)
+        context: dict[str, Any] = {"race": race}
+        for key, field, minimum, maximum in (
+            ("activity_lthr", "lactateThresholdHeartRate", 60, 255),
+            ("threshold_speed_mps", "lactateThresholdSpeed", 0.5, 12),
+            ("threshold_power_w", "directFunctionalThresholdPower", 1, 2000),
+        ):
+            if (value := number(summary.get(field), minimum, maximum)) is not None:
+                context[key] = value
+        return rest_metrics(summary, details=True), context
 
     def download(self, activity_id: int) -> bytes:
         return self.call(lambda: self.client.download_activity(activity_id))

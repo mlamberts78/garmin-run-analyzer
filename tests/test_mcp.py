@@ -95,12 +95,26 @@ def test_mcp_reads_new_run_before_poll_and_reuses_saved_report(tmp_path):
         assert store.db.execute("SELECT count(*) FROM activities").fetchone()[0] == 1
         store.discover(source.runs[-1], NOW.timestamp())
         store.finish(456, NOW.timestamp(), latest["report"])
+        store.save_training_analysis(
+            456,
+            NOW.timestamp(),
+            {
+                "heart_rate_time": {"145": 97},
+                "activity_lthr": 160,
+                "threshold_speed_mps": 4.1,
+                "threshold_power_w": 320,
+                "race": True,
+            },
+        )
     with open_store(tmp_path, write=True) as store:
         store.export_pending()
     assert (
         RunReports(config, source.connect, lambda: NOW).get_latest_run()["report"]
         == latest["report"]
     )
+    saved = RunReports(config, source.connect, lambda: NOW).get_run(456)["report"]
+    assert saved == latest["report"]
+    assert "heart_rate_time" not in saved and "threshold_power_w" not in saved
     source.runs[-1] = Run(456, "virtual_run", source.runs[-1].start, {})
     refreshed_reports = RunReports(config, source.connect, lambda: NOW)
     corrected = refreshed_reports.get_latest_run()["report"]

@@ -106,6 +106,63 @@ def test_training_shows_upcoming_calendar_entries_to_authenticated_users(tmp_pat
         assert request(server, "/summary")[0] == 200 and calls == [url]
 
 
+def test_athlete_sections_and_extended_periods_remain_useful_without_data(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 2, 14, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    with configure(tmp_path, monkeypatch) as server:
+        landing = request(server, "/")[2]
+        assert "<h1>Dashboard</h1>" in landing
+        assert "te weinig recente metingen" in landing
+        assert "In balans met je doel" not in landing
+        assert request(server, "/?period=previous-month")[0] == 200
+        assert request(server, "/?period=rolling28")[0] == 200
+        for path in ("/activities", "/performance", "/health?view=sleep&days=365", "/status"):
+            assert request(server, path, password=False)[0] == 401
+            assert request(server, path)[0] == 200
+        assert "Te weinig vergelijkbare constante lopen" in request(server, "/performance")[2]
+        assert request(server, "/performance?days=1096&surface=indoor")[0] == 200
+        assert request(server, "/health?view=recovery&days=180")[0] == 200
+        assert request(server, "/summary?period=custom&from=2026-10-25&date=2026-11-25")[0] == 200
+        assert request(server, "/summary?period=custom&from=2023-10-25&date=2026-11-25")[0] == 400
+
+
+def test_weekly_distance_range_uses_only_preceding_running_weeks(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 2, 14, tzinfo=UTC)
+    monday = datetime(2026, 11, 30, 12, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.set_meta("initialized", str(now.timestamp()))
+            for activity_id, offset, metres in (
+                (1, 0, 53000),
+                (2, 1, 30000),
+                (3, 8, 40000),
+                (4, 15, 50000),
+                (5, 22, 60000),
+                (6, 56, 175000),
+            ):
+                store.discover(
+                    Run(
+                        activity_id,
+                        "running",
+                        monday - timedelta(days=offset),
+                        {"distance_m": metres},
+                    ),
+                    now.timestamp(),
+                )
+            store.discover_activity(
+                Activity(7, "walking", monday - timedelta(days=1), {"distance_m": 100000}),
+                now.timestamp(),
+            )
+        for path in ("/", "/summary"):
+            status, _, page = request(server, path)
+            assert status == 200 and "37,5–52,5 km" in page
+            assert "uit 4 eerdere loopweken" in page
+            assert "Boven je gebruikelijke weekvolume" in page
+        previous = request(server, "/?period=previous-week")[2]
+        assert "45,0–55,0 km" in previous
+
+
 def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
     sample = json.loads(Path("docs/examples/run.json").read_text())
     run = Run(sample["activity_id"], sample["activity_type"], START, {})
@@ -124,7 +181,8 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
         status, headers, overview = request(server, "/")
         assert status == 200 and "Cache-Control: no-store" in headers
         assert '<html lang="nl">' in overview and "Gegevens van Garmin." in overview
-        assert f"/runs/{run.id}" in overview and "Geschiedenis importeren of details" in overview
+        assert f"/runs/{run.id}" in overview and "Laatste hardlooptraining" in overview
+        assert "Geschiedenis importeren of details" in request(server, "/activities")[2]
         assert "Werkt normaal" in request(server, "/status")[2]
         detail = request(server, f"/runs/{run.id}")[2]
         assert "Metingen" in detail and "Meetreeks" in detail and "Afstand" in detail
@@ -161,7 +219,7 @@ def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypat
                 store.discover(run, START.timestamp())
                 store.finish(run.id, START.timestamp(), sample)
             store.export_pending()
-        _, headers, page = request(server, "/")
+        _, headers, page = request(server, "/activities")
         assert "Referrer-Policy: same-origin" in headers
         assert "Alleen samenvatting" in page
         assert "Loopdetails ophalen (1)" in request(server, "/status")[2]
@@ -282,7 +340,7 @@ def test_dashboard_labels_run_types_and_shows_other_activities(tmp_path, monkeyp
                 store.discover_activity(rowing, start.timestamp())
                 store.discover_activity(Activity(5, "walking", start, {}), start.timestamp())
             store.export_pending()
-        _, _, page = request(server, "/")
+        _, _, page = request(server, "/activities")
         assert '/runs/1">Hardlopen</a>' in page
         assert '/runs/2">Hardlopen op de loopband</a>' in page
         assert '/runs/3">Virtueel hardlopen</a>' in page
@@ -493,7 +551,7 @@ def test_health_calendar_navigates_saved_dates_and_indexes_all_months(tmp_path, 
         assert data["links"][-1] == "/health?date=2026-11-30&period=day&metric=steps"
 
         archive = request(server, "/health?period=archive")[2]
-        assert 'aria-current="page">Archief' in archive and "Juni 2024" in archive
+        assert 'aria-current="page">Volledige historie' in archive and "Juni 2024" in archive
         assert "Juli 2024" not in archive and "Januari 2024" not in archive
         assert "date=2024-06-01&amp;period=month" in archive
         filtered = request(server, "/health?period=archive&metric=stress_average")[2]
@@ -611,7 +669,11 @@ def test_health_metric_week_and_similar_run_links_use_local_activity_types(tmp_p
         assert "/weeks/2026-11-30" in request(server, "/summary")[2]
         assert "Weekoverzicht" not in request(server, "/")[2]
         week = request(server, "/weeks/2026-11-30")[2]
-        assert "Per sport" in week and "/activities/103" in week and "/runs/100" in week
+        assert (
+            "Alle sporten en trainingstotalen" in week
+            and "/activities/103" in week
+            and "/runs/100" in week
+        )
         assert (
             "80,0 punten · 1 van 1 met score" in week and "37,0 punten · 1 van 1 met score" in week
         )
@@ -773,7 +835,7 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
         assert "/activities/103" in day and "/activities/102" not in day and "70 ms" in day
         assert "Aeroob trainingseffect</td><td>—</td><td>—</td><td>0 van 1" in day
         assert request(server, month_url, password=False)[0] == 401
-        assert request(server, "/summary?period=year")[0] == 400
+        assert request(server, "/summary?period=year")[0] == 200
         form = {"csrf": server.csrf, "period": "week", "date": "2026-11-30"}
         assert (
             request(server, "/summary/zones", body=form, origin="http://outside.invalid")[0] == 403
@@ -1098,25 +1160,28 @@ def test_friel_summary_uses_running_time_and_activity_load_uses_all_sports(tmp_p
                     else None,
                 )
         week = request(server, "/summary")[2]
-        assert "Friel-zones voor hardlopen" in week and "Garmin-zones" in week
-        assert "1 van 2 hardloopsessies · 16:40 gemeten · 50,0% van de hardlooptijd" in week
-        assert "In zone 2</dt><dd>11:40 · 70,0%" in week
-        assert "Onder zone 2</dt><dd>1:40 · 10,0%" in week
-        assert "Boven zone 2</dt><dd>3:20 · 20,0%" in week
+        assert (
+            "Z2 Duur" in week
+            and "<summary>Garmin-zones en historische verwerking</summary>" in week
+        )
+        assert "1 van 2 hardloopsessies · 50,0% dekking · Onvoldoende" in week
+        assert "70,0%</strong><small>11:40" in week
+        assert "10,0%</strong><small>1:40" in week
+        assert "20,0%</strong><small>3:20" in week
         assert "136–143 bpm" in week and "160 bpm" in week and "Garmin-hardloopprofiel" in week
         assert "Zone 5c" in request(server, "/runs/11")[2]
         assert '10 punten <span class="load-level load-low">Laag</span>' in week
         assert '130 punten <span class="load-level load-high">Hoog</span>' in week
-        assert '140 punten <span class="load-level load-high">Hoog</span>' in week
+        assert '140 punten <span class="load-level load-unrated">Te weinig historie</span>' in week
         detail = request(server, "/activities/10")[2]
         assert 'class="load-level load-high">Hoog' in detail
         assert "9 eerdere activiteiten in 90 dagen" in detail
         assert "Te weinig historie" in request(server, "/activities/1")[2]
 
         month = request(server, "/summary?period=month&date=2026-12-02")[2]
-        assert "In zone 2</dt><dd>11:40 · 70,0%" in month and "Zonetijd ophalen" in month
+        assert "70,0%</strong><small>11:40" in month and "Zonetijd ophalen" in month
         day = request(server, "/summary?period=day&date=2026-12-02")[2]
-        assert "Friel-zones voor hardlopen" not in day
+        assert "Z2 Duur" in day and "Onvoldoende gegevens voor advies" not in day
         assert not list(tmp_path.glob(".zone-request-*"))
         form = {"csrf": server.csrf, "period": "month", "date": "2026-12-01"}
         assert request(server, "/summary/zones", body=form)[0] == 303

@@ -113,9 +113,64 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .load-advice p + p { margin-top: .5rem; }
 .load-advice .advice-status { color: var(--level-color, var(--muted)); font-size: 1.2rem; font-weight: 650; }
 .load-advice ul { margin-block: .35rem .8rem; padding-inline-start: 1.35rem; }
-.friel-summary { margin-block: .75rem; padding-block-end: .75rem; border-bottom: 1px solid var(--border); }
-.friel-summary h3 { margin-block: .4rem; }
-.friel-metrics { margin-block: .75rem; }
+.shell { width: min(86rem, calc(100% - 3rem)); }
+.page-intro { margin-bottom: 1rem; }
+.page-intro p { margin-block: .25rem 0; }
+.top nav a[aria-current] { border-block-end: 2px solid currentColor; }
+.tabs { gap: .35rem; }
+.tabs a { padding: .35rem .65rem; border-radius: .4rem; }
+.tabs a[aria-current] { background: #203d39; }
+.athlete-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); grid-template-areas: "training recovery" "training latest"; gap: 1rem; margin-bottom: 1rem; }
+.athlete-grid .panel { min-width: 0; margin-bottom: 0; }
+.athlete-grid > .panel { align-self: stretch; }
+.athlete-training { grid-area: training; }
+.athlete-recovery { grid-area: recovery; }
+.athlete-latest { grid-area: latest; }
+.athlete-grid .heading { margin-bottom: .65rem; }
+.athlete-latest .kpi-strip { grid-template-columns: repeat(auto-fit, minmax(min(100%, 6rem), 1fr)); }
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 7.5rem), 1fr));
+  gap: .7rem;
+  margin-block: .8rem;
+}
+.kpi-strip > div { background: #13202a; border-radius: .45rem; padding: .6rem .65rem; min-width: 0; }
+.kpi-strip dd { margin: .15rem 0 0; font-size: clamp(1.05rem, 1.15vw, 1.5rem); font-weight: 690; font-variant-numeric: tabular-nums; }
+.kpi-strip small, .zone-row small { color: var(--muted); font-size: .78rem; }
+.insight { font-weight: 600; margin-block: .4rem .8rem; }
+.period-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .65rem; margin-block: 1rem; }
+.period-controls form:not(:has(option[value="custom"]:checked)) .custom-range { display: none; }
+.weekly-volume { margin-block: .7rem 1rem; }
+.volume-reference { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem; }
+.volume-reference strong { font-size: 1.15rem; }
+.volume-meter { width: 100%; }
+.volume-meter::-webkit-meter-bar { background: #2a3846; border: 0; }
+.volume-meter::-webkit-meter-optimum-value { background: var(--level-color); }
+.volume-meter::-moz-meter-bar { background: var(--level-color); }
+.zone-list { list-style: none; padding: 0; display: grid; gap: .35rem; margin: .6rem 0; }
+.zone-row { display: grid; grid-template-columns: minmax(7.5rem, 1fr) minmax(2rem, 1.65fr) 3.8rem 3.7rem; gap: .5rem; align-items: center; }
+.zone-row meter { width: 100%; }
+.zone-row strong, .zone-row small { text-align: right; font-variant-numeric: tabular-nums; }
+.zone-row meter::-webkit-meter-bar { background: #2a3846; border: 0; }
+.zone-row meter::-webkit-meter-optimum-value { background: var(--zone-color); }
+.zone-row meter::-moz-meter-bar { background: var(--zone-color); }
+.z1 { --zone-color: #8ab6fb; }
+.z2 { --zone-color: #71e6bc; }
+.z3 { --zone-color: #f2d077; }
+.z4 { --zone-color: #f3a373; }
+.z5 { --zone-color: #ffa2ad; }
+.zone-verdict .load-level { margin-inline-start: 0; }
+.zone-verdict { margin-block: .35rem; }
+.zone-distribution { margin-block: .65rem; }
+.health-groups { margin-block: .5rem 1rem; }
+.compare-zones { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 1.1rem; }
+@media (max-width: 54rem) {
+  .athlete-grid { grid-template-columns: minmax(0, 1fr); grid-template-areas: "recovery" "training" "latest"; }
+}
+@media (max-width: 29rem) {
+  .zone-row { grid-template-columns: minmax(6.6rem, 1fr) minmax(1.5rem, 1fr) 3.1rem 2.8rem; gap: .3rem; font-size: .84rem; }
+  .kpi-strip, .athlete-latest .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .load-comparison meter { width: 5rem; }
 .load-comparison meter::-webkit-meter-optimum-value { background: var(--level-color, var(--muted)); }
 .load-comparison meter::-moz-meter-bar { background: var(--level-color, var(--muted)); }

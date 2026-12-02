@@ -102,9 +102,30 @@ Open **Training** and select **Dag**, **Week** or **Maand**. Select a date to ch
 
 **Tijd per hartslagzone** sums measured duration per zone from saved activity analyses. The coverage count shows which share of activities contributed. Expand **Per Garmin-zoneprofiel** to see groups with the same sport profile and bpm thresholds. **Zonetijd ophalen** queues the activities with missing coverage. The worker reuses the saved Garmin zone settings, reads the FIT recordings and keeps any saved workout comparison. Refresh the page to follow the queue. Garmin backoff can delay the remaining imports.
 
-Week and month views also show measured running time below, in, and above **Friel-zone 2**. The worker uses Garmin's running-profile lactate threshold when available and falls back to the threshold returned by Garmin for the activity. The profile's maximum and resting heart rates are shown for context and used to check plausibility when available. They do not set the Friel bands. Each activity report shows all seven bands, its reference threshold, and the source. A zone 2 reading is at least 85% and below 90% of the reference threshold. The five percentage cutoffs start the next band at the first whole bpm reaching that threshold. Zone 5c starts above 106%.
+The dashboard, training periods, and running activities use Friel's original running heart rate method. Zone 2 starts at 85% and ends before 90% of the threshold. Each boundary starts at the first whole bpm that meets its percentage, with zone 5c starting above 106%. The website combines the three zone 5 subdivisions for readability. Expand the advanced details to see the original subdivisions, Garmin zone profiles, and threshold dates.
 
-The Garmin zone table remains visible. The Friel section uses running sessions only and reports how much of their time could be assessed. **Zonetijd ophalen** reanalyzes older runs from their FIT recordings when Friel time is missing. A threshold taken from the profile reflects the value available at analysis time. Friel zones based on a Garmin estimate are coaching ranges. [Joe Friel's running heart-rate zones](https://www.trainingpeaks.com/learn/articles/joe-friel-s-quick-guide-to-setting-zones/) · [Garmin heart rate zone profiles](https://support.garmin.com/en-US/?faq=w8qlOr7BQ16Z82HVrevpw9)
+New FIT imports calculate running zone time automatically and save the heartbeat-duration histogram locally for reuse. The worker first checks a dated manual override, then the value Garmin reports for the activity. An earlier recorded threshold up to 42 days old or a profile observed within 14 days of a run can provide an explicitly estimated reference. Existing measured results remain saved, and a later recorded activity value can improve an earlier estimate. The current profile does not fill undated years of missing history. Use **Training → Garmin-zones en historische verwerking → Zonetijd ophalen** for a historical period. Requests resume on restart and use the worker's existing Garmin backoff.
+
+The policy weighs each session by its valid FIT heart rate time. It displays the share of running covered, marks estimated references, and avoids a strong interpretation during an ongoing period, a race, a taper, or inadequate coverage. [Joe Friel's running heart-rate zones](https://www.trainingpeaks.com/learn/articles/joe-friel-s-quick-guide-to-setting-zones/)
+
+## Athlete settings
+
+The defaults work with existing installations. To use custom settings with an existing Compose file, copy the `x-athlete` mapping and the analyzer and dashboard environment merges from `docker-compose.yml.example`. Set the variables in `.env` or directly in the service environments. The analyzer needs the threshold override and effective date. The dashboard needs the coaching policy and targets.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `GRA_VOLUME_WEEKS` / `GRA_VOLUME_MIN_WEEKS` | `6` / `3` | Weeks to look back and minimum usable weeks for the personal distance range |
+| `GRA_WEEKLY_KM` | `0` | Optional fixed planning goal in km, shown in the range details when configured |
+| `GRA_WEEKLY_RUNS` | `5` | Weekly running frequency |
+| `GRA_EASY_MIN_PERCENT` / `GRA_EASY_MAX_PERCENT` | `75` / `85` | Guideline for combined Z1–Z2 time |
+| `GRA_TRAINING_PHASE` | `base` | `base`, `build`, `race`, `taper`, or `recovery` |
+| `GRA_ZONE_MIN_COVERAGE` | `70` | Minimum percentage of eligible running time with valid heart rate |
+| `GRA_ZONE_MIN_RUNS` | `2` | Minimum number of runs with usable zone time |
+| `GRA_LTHR_BPM` / `GRA_LTHR_FROM` | unset | Optional threshold in bpm and effective local date in YYYY-MM-DD |
+
+The Performance comparisons use eligible steady FIT efforts and separate outdoor, indoor, and trail running. They display the conditions used for matching and leave unavailable threshold pace, threshold power, and weather context blank. Recovery compares a dated observation with the previous 28 days, requiring at least seven prior measurements. The website reports coaching context from wearable data.
+
+The weekly running range updates at the start of each local Monday. It displays the 25th to 75th percentiles of usable weekly distances in the six preceding calendar weeks by default. Weeks without saved runs and weeks with missing distances do not enter the reference. The current week is compared with the historical range as distance accumulates. This is a local distance reference. Garmin Running Tolerance uses biomechanical impact as well as running history. [Garmin Running Tolerance](https://www.garmin.com/en-GB/garmin-technology/running-science/physiological-measurements/running-tolerance/)
 
 **Gezondheidsgegevens aanvullen** appears when the selected training period contains unchecked days. It requests those dates and reuses the saved data. **Alle gezondheidsmetingen** lists available values and measured-day counts. Steps, step distance, active calories and intensity minutes are totaled. Weight, body fat, muscle mass, VO₂max and Garmin HRV reference values show their latest available measurement within the period. Other numeric measurements show available-day averages. Open **Gezondheidsdetails** for individual readings.
 

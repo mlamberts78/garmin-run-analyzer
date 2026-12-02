@@ -4,6 +4,19 @@ x-settings: &settings
   TZ: Europe/Amsterdam
   POLL_SECONDS: "900"
 
+x-athlete: &athlete
+  GRA_WEEKLY_KM: ${GRA_WEEKLY_KM:-0}
+  GRA_VOLUME_WEEKS: ${GRA_VOLUME_WEEKS:-6}
+  GRA_VOLUME_MIN_WEEKS: ${GRA_VOLUME_MIN_WEEKS:-3}
+  GRA_WEEKLY_RUNS: ${GRA_WEEKLY_RUNS:-5}
+  GRA_EASY_MIN_PERCENT: ${GRA_EASY_MIN_PERCENT:-75}
+  GRA_EASY_MAX_PERCENT: ${GRA_EASY_MAX_PERCENT:-85}
+  GRA_TRAINING_PHASE: ${GRA_TRAINING_PHASE:-base}
+  GRA_ZONE_MIN_COVERAGE: ${GRA_ZONE_MIN_COVERAGE:-70}
+  GRA_ZONE_MIN_RUNS: ${GRA_ZONE_MIN_RUNS:-2}
+  GRA_LTHR_BPM: ${GRA_LTHR_BPM:-0}
+  GRA_LTHR_FROM: ${GRA_LTHR_FROM:-}
+
 x-service: &service
   image: garmin-run-analyzer:local
   pull_policy: never
@@ -27,7 +40,7 @@ services:
     build: .
     command: [watch, --bootstrap-if-needed]
     environment:
-      <<: *settings
+      <<: [*settings, *athlete]
       GARMIN_API_KEY: &garmin-api-key ""
       HISTORY_DAYS: "42"
     pids_limit: 64
@@ -47,7 +60,7 @@ services:
     depends_on: [analyzer]
     command: [dashboard, --container]
     environment:
-      <<: *settings
+      <<: [*settings, *athlete]
       DASHBOARD_PASSWORD: ""
       GARMIN_CALENDAR_URL: ${GARMIN_CALENDAR_URL:-}
     ports:

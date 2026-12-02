@@ -103,15 +103,19 @@ def load_windows(
     selected = LoadWindow(
         datetime.combine(start, time.min, zone), now if running_period else end_time
     )
-    previous = []
+    previous: list[LoadWindow] = []
     boundary = start
     elapsed_days = (now.date() - start).days
-    while first_saved is not None and boundary > first_saved:
+    while first_saved is not None and boundary > first_saved and len(previous) < 52:
         last_day = boundary - timedelta(days=1)
         if period == "month":
             first = last_day.replace(day=1)
         elif period == "week":
             first = last_day - timedelta(days=last_day.weekday())
+        elif period == "year":
+            first = last_day.replace(month=1, day=1)
+        elif period != "day":
+            first = date.fromordinal(max(1, boundary.toordinal() - (end - start).days))
         else:
             first = last_day
         stop = datetime.combine(boundary, time.min, zone)

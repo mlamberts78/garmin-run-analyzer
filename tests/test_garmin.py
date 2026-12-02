@@ -73,12 +73,35 @@ def test_garmin_training_reference_reads_documented_running_threshold(synthetic_
                 ),
             ),
             response(200, '{"activityId":7,"summaryDTO":{"lactateThresholdHeartRate":163.5}}'),
+            response(
+                200,
+                json.dumps(
+                    {
+                        "activityId": 7,
+                        "eventTypeDTO": {"typeKey": "race", "privateLabel": "discard"},
+                        "summaryDTO": {
+                            "lactateThresholdHeartRate": 163.5,
+                            "lactateThresholdSpeed": 4.1,
+                            "directFunctionalThresholdPower": 340,
+                            "privateMetric": 30,
+                        },
+                    }
+                ),
+            ),
         ],
     )
     profiles, reference = source.heart_rate_zones()
     assert profiles["RUNNING"] == [90, 110, 130, 145, 165]
     assert reference == {"lthr_bpm": 160, "max_bpm": 181, "resting_bpm": 52}
     assert source.activity_lactate_threshold(7) == 163.5
+    metrics, context = source.run_details(7)
+    assert not metrics
+    assert context == {
+        "activity_lthr": 163.5,
+        "race": True,
+        "threshold_speed_mps": 4.1,
+        "threshold_power_w": 340,
+    }
     assert urlsplit(calls[-1].url).path == "/activity-service/activity/7"
 
 

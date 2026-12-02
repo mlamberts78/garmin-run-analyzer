@@ -246,18 +246,39 @@ class Store:
     def activities_between(self, start: float, end: float) -> list[sqlite3.Row]:
         return self.db.execute(
             """SELECT sessions.*, json_extract(analysis.payload, '$.zones') AS zones,
-                      json_extract(analysis.payload, '$.friel') AS friel
+                      json_extract(analysis.payload, '$.friel') AS friel,
+                      json_extract(analysis.payload, '$.workouts') AS workouts,
+                      json_extract(analysis.payload, '$.interval_workout') AS interval_workout,
+                      json_extract(analysis.payload, '$.threshold_speed_mps') AS threshold_speed_mps,
+                      json_extract(analysis.payload, '$.threshold_power_w') AS threshold_power_w,
+                      json_extract(analysis.payload, '$.race') AS race
                FROM (
                  SELECT id, kind, started, metrics, 1 AS is_run,
+                        json_extract(payload, '$.trend') AS trend,
                         exported=1 AND payload IS NOT NULL AS report_ready FROM activities
                  WHERE kind!='pruned' AND started>=? AND started<?
                  UNION ALL
-                 SELECT id, kind, started, json_patch(metrics, COALESCE(json_extract(payload, '$.metrics'), '{}')), 0, 1
+                 SELECT id, kind, started, json_patch(metrics, COALESCE(json_extract(payload, '$.metrics'), '{}')), 0, NULL, 1
                  FROM other_activities WHERE started>=? AND started<?
                ) AS sessions LEFT JOIN training_analysis AS analysis ON analysis.activity_id=sessions.id
                ORDER BY sessions.started DESC, sessions.id DESC""",
             (start, end, start, end),
         ).fetchall()
+
+    def previous_threshold(self, started: float) -> dict[str, Any] | None:
+        row = self.db.execute(
+            """SELECT json_extract(t.payload, '$.friel') AS threshold, a.started
+               FROM activities AS a JOIN training_analysis AS t ON a.id=t.activity_id
+               WHERE a.started>=? AND a.started<? AND a.kind!='pruned'
+                 AND json_extract(t.payload, '$.friel.source')='garmin_activity'
+               ORDER BY a.started DESC LIMIT 1""",
+            (started - 42 * 86400, started),
+        ).fetchone()
+        if row is None:
+            return None
+        threshold = json.loads(row["threshold"])
+        threshold.setdefault("effective", datetime.fromtimestamp(row["started"], UTC).isoformat())
+        return threshold
 
     def training_analysis(self, activity_id: int) -> dict[str, Any] | None:
         row = self.db.execute(

@@ -25,12 +25,12 @@ function showTooltip(canvas, message, x = 0) {
 }
 
 for (const timeline of document.querySelectorAll("[data-timeline]")) {
-  const { interval, points, laps, start, timezone } = JSON.parse(timeline.dataset.timeline);
+  const { interval, points, laps, start, timezone, intervals = [] } = JSON.parse(timeline.dataset.timeline);
   const output = timeline.querySelector("output");
   const instructions = output.textContent;
   const tracks = Array.from(timeline.querySelectorAll("canvas"));
-  const colors = ["", "#74efbf", "#f4a8ab", "#ffda8f"];
-  const names = ["", "Tempo", "Hartslag", "Vermogen"];
+  const colors = ["", "#74efbf", "#f4a8ab", "#ffda8f", "#9ebdff"];
+  const names = ["", "Tempo", "Hartslag", "Vermogen", "Hoogte"];
   const timestamp = dateTimeFormat(timezone);
   const origin = Date.parse(start);
   const end = points.at(-1)[0] + interval;
@@ -40,7 +40,7 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
   function label(track, value) {
     if (value === null) return "niet beschikbaar";
     if (track === 1) return `${clockLabel(value)} /km`;
-    return `${Math.round(value)} ${track === 2 ? "bpm" : "W"}`;
+    return `${Math.round(value)} ${["", "", "bpm", "W", "m"][track]}`;
   }
 
   function draw(canvas) {
@@ -62,7 +62,7 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
     const lower = Math.min(...observed);
     const upper = Math.max(...observed);
     const padding = Math.max(track === 1 ? 5 : 2, (upper - lower) * 0.1);
-    const min = Math.max(0, lower - padding);
+    const min = track === 4 ? lower - padding : Math.max(0, lower - padding);
     const max = upper + padding;
     const x = (seconds) => startX + width * seconds / end;
     const y = (value) => {
@@ -77,6 +77,10 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
       context.stroke();
     }
 
+    for (const [begin, finish, work] of intervals) {
+      context.fillStyle = work ? "#233e38" : "#233142";
+      context.fillRect(x(begin), margin.top, Math.max(0, x(Math.min(end, finish)) - x(begin)), height);
+    }
     context.font = "11px system-ui, sans-serif";
     context.fillStyle = "#aebfcb";
     context.strokeStyle = "#34434f";
@@ -215,7 +219,7 @@ for (const group of linkedHealthCharts.values()) {
 for (const [chart, data] of healthCharts) {
   const {
     points, label, unit, start, end, timestamps, timezone,
-    links = [], overlays = [], overlayLabels = [], markers = [], stacks = [],
+    links = [], overlays = [], overlayLabels = [], markers = [], stacks = [], dates = [],
   } = data;
   const canvas = chart.querySelector("canvas");
   const context = canvas?.getContext("2d");
@@ -244,6 +248,7 @@ for (const [chart, data] of healthCharts) {
   }
 
   function readingLabel(value) {
+    if (unit === "min/km") return `${clockLabel(value)} /km`;
     if (unit === "h") {
       const minutes = Math.round(value * 60);
       return `${Math.floor(minutes / 60)} u ${String(minutes % 60).padStart(2, "0")} min`;
@@ -254,7 +259,7 @@ for (const [chart, data] of healthCharts) {
   function tooltipText(index) {
     const when = timestamp
       ? timestamp.format(Date.parse(timestamps[index]))
-      : date.format(startDay + index * 86400000);
+      : date.format(dates.length ? Date.parse(dates[index]) : startDay + index * 86400000);
     if (stacks.length) {
       return [when, ...stacks[index].map((value, phase) => `${phases[phase]}: ${readingLabel(value)}`)].join("\n");
     }
@@ -286,7 +291,7 @@ for (const [chart, data] of healthCharts) {
     context.strokeStyle = "#34434f";
     context.textAlign = "right";
     for (const tick of readings.length ? new Set([low, high]) : []) {
-      context.fillText(number.format(tick), left - 5, y(tick) + 4);
+      context.fillText(unit === "min/km" ? clockLabel(tick) : number.format(tick), left - 5, y(tick) + 4);
       context.beginPath();
       context.moveTo(left, y(tick));
       context.lineTo(right, y(tick));

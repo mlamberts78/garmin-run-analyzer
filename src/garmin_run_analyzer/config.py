@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import stat
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -27,6 +28,58 @@ def integer(name: str, default: int, minimum: int, maximum: int) -> int:
     return value
 
 
+TRAINING_PHASES = ("base", "build", "race", "taper", "recovery")
+
+
+@dataclass(frozen=True)
+class AthleteProfile:
+    weekly_km: int = 0
+    volume_weeks: int = 6
+    volume_min_weeks: int = 3
+    weekly_runs: int = 5
+    easy_min: int = 75
+    easy_max: int = 85
+    phase: str = "base"
+    min_coverage: int = 70
+    min_zone_runs: int = 2
+    threshold_bpm: int = 0
+    threshold_from: date | None = None
+
+    @classmethod
+    def load(cls) -> AthleteProfile:
+        phases = os.environ.get("GRA_TRAINING_PHASE", "base")
+        if phases not in TRAINING_PHASES:
+            raise AppError("invalid_GRA_TRAINING_PHASE")
+        easy_min = integer("GRA_EASY_MIN_PERCENT", 75, 1, 100)
+        easy_max = integer("GRA_EASY_MAX_PERCENT", 85, easy_min, 100)
+        volume_weeks = integer("GRA_VOLUME_WEEKS", 6, 3, 10)
+        threshold = integer("GRA_LTHR_BPM", 0, 0, 255)
+        threshold_from = os.environ.get("GRA_LTHR_FROM", "")
+        try:
+            effective = date.fromisoformat(threshold_from) if threshold_from else None
+        except ValueError:
+            raise AppError("invalid_GRA_LTHR_FROM") from None
+        if (
+            bool(effective) != bool(threshold)
+            or 0 < threshold < 60
+            or (effective is not None and threshold_from != effective.isoformat())
+        ):
+            raise AppError("invalid_lactate_threshold_override")
+        return cls(
+            weekly_km=integer("GRA_WEEKLY_KM", 0, 0, 500),
+            volume_weeks=volume_weeks,
+            volume_min_weeks=integer("GRA_VOLUME_MIN_WEEKS", 3, 3, volume_weeks),
+            weekly_runs=integer("GRA_WEEKLY_RUNS", 5, 1, 30),
+            easy_min=easy_min,
+            easy_max=easy_max,
+            phase=phases,
+            min_coverage=integer("GRA_ZONE_MIN_COVERAGE", 70, 1, 95),
+            min_zone_runs=integer("GRA_ZONE_MIN_RUNS", 2, 1, 20),
+            threshold_bpm=threshold,
+            threshold_from=effective,
+        )
+
+
 @dataclass(frozen=True)
 class Config:
     data: Path = Path("/data")
@@ -46,6 +99,7 @@ class Config:
     batch: int = 8
     bin_seconds: int = 60
     calendar_url: str = field(default="", repr=False)
+    athlete: AthleteProfile = field(default_factory=AthleteProfile)
 
     @classmethod
     def load(cls) -> Config:
@@ -68,6 +122,7 @@ class Config:
             batch=integer("BATCH_SIZE", 8, 1, 100),
             bin_seconds=integer("BIN_SECONDS", 60, 15, 3600),
             calendar_url=env.get("GARMIN_CALENDAR_URL", "").strip(),
+            athlete=AthleteProfile.load(),
         )
         if cfg.overlap > cfg.lookback:
             raise AppError("overlap_exceeds_lookback")

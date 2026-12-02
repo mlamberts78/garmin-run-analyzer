@@ -18,7 +18,7 @@ from time import monotonic
 from typing import Any
 
 from .config import AppError, Config
-from .normalize import Metrics, fit_metrics
+from .normalize import Metrics, fit_metrics, number
 
 MAX_MESSAGES = 100_000
 MAX_LAPS = 2000
@@ -34,6 +34,7 @@ class FitRun:
     events: list[tuple[float, bool]]
     interval_workout: bool
     lap_step_indexes: list[int | None] = field(default_factory=list)
+    elevations: list[tuple[float, float]] = field(default_factory=list)
 
 
 def unpack(data: bytes, limit: int) -> bytes:
@@ -167,6 +168,7 @@ def decode(data: bytes, *, running: bool = True) -> FitRun:
     laps: list[tuple[float, Metrics]] = []
     lap_step_indexes: list[int | None] = []
     records: list[tuple[float, Metrics]] = []
+    elevations: list[tuple[float, float]] = []
     events: list[tuple[float, bool]] = []
     workout = False
     count = 0
@@ -190,6 +192,16 @@ def decode(data: bytes, *, running: bool = True) -> FitRun:
             lap_step_indexes.append(index if type(index) is int and 0 <= index < 4096 else None)
         elif kind == 20 and (when := timestamp(message.get("timestamp"))) is not None:
             records.append((when, fit_metrics(message, summary=False, running=running)))
+            if (
+                running
+                and (
+                    height := number(
+                        message.get("enhanced_altitude", message.get("altitude")), -500, 9500
+                    )
+                )
+                is not None
+            ):
+                elevations.append((when, height))
         elif kind == 21:
             when = timestamp(message.get("timestamp"))
             event = message.get("event_type")
@@ -214,7 +226,7 @@ def decode(data: bytes, *, running: bool = True) -> FitRun:
     start, summary, _ = sessions[0]
     if not all(key in summary for key in ("elapsed_s", "timer_s")):
         raise AppError("fit_invalid")
-    return FitRun(start, summary, laps, records, events, workout, lap_step_indexes)
+    return FitRun(start, summary, laps, records, events, workout, lap_step_indexes, elevations)
 
 
 if __name__ == "__main__":

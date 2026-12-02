@@ -25,9 +25,9 @@ For on-demand coaching, ask ChatGPT Work for your latest run. The MCP tool check
 
 The same plugin can retrieve daily health, 90-day history, personal recovery baselines, and health measurements around a stored activity. After upgrading, refresh the existing plugin's tools in ChatGPT. [Health tools and availability](docs/mcp.md#daily-health-and-recovery)
 
-Use **Status → Geschiedenis importeren → 3 jaar importeren** once to fill the local archive with activity summaries and available daily health data. Under **Gezondheid**, choose **Dag**, **Week**, **Maand**, or **Archief** to browse the saved measurements. **Nu bijwerken** refreshes recent health. Select a training week to see activities and load by sport, or open a run to compare it with similar efforts. **Trainingsanalyse ophalen** looks up heart rate zones and Garmin workout steps for an activity. [Dashboard guide](docs/runbook.md#health-dashboard)
+Use **Systeem → Geschiedenis importeren → 3 jaar importeren** once to fill the local archive with activity summaries and available daily health data. Open **Gezondheid** for recovery, sleep, and body composition. **Nu bijwerken** refreshes recent health. Open **Prestaties** for steady-run comparisons, VO₂max, and recorded threshold history. [Dashboard guide](docs/runbook.md#private-dashboard)
 
-Open **Training** for day, week and month totals and time in each heart rate zone. **Gezondheid** shows daily measurements and trends, including weight, body fat percentage and muscle mass when Garmin reports them. **Status** shows the worker, MCP tunnel and Garmin import controls. [Dashboard guide](docs/runbook.md#private-dashboard)
+The **Dashboard** compares weekly distance with your personal range from recent running weeks and combines recovery, five Friel running zones, recent trends, the latest run, and the Garmin calendar. **Training** adds extended periods, historical comparisons, and Garmin load. **Activiteiten** contains the complete activity history. **Systeem** shows synchronization, imports, and tunnel diagnostics. [Athlete settings](docs/runbook.md#athlete-settings)
 
 An optional Garmin Connect calendar export adds upcoming workouts to **Training** and the **list_planned_workouts** MCP tool. [Set up the Garmin calendar](docs/runbook.md#upcoming-garmin-workouts)
 

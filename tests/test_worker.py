@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
 from time import monotonic, sleep
+from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import START, synthetic_fit
@@ -63,6 +64,18 @@ class Source:
         if activity_kind is None:
             details["cadence_spm"] = 173
         return details
+
+    def run_details(self, activity_id):
+        return self.details(activity_id), {
+            "activity_lthr": self.activity_lactate_threshold(activity_id),
+            "race": False,
+        }
+
+    def activity_lactate_threshold(self, activity_id):
+        return None
+
+    def heart_rate_zones(self):
+        return {}, {}
 
     def download(self, activity_id):
         self.downloads.append(activity_id)
@@ -191,7 +204,7 @@ def test_training_analysis_reuses_zones_and_matches_fit_laps_to_workout_steps(tm
     class TrainingSource(Source):
         zone_calls = 0
         workout_calls = 0
-        fallback_lthr = 165
+        fallback_lthr = None
 
         def heart_rate_zones(self):
             self.zone_calls += 1
@@ -260,6 +273,8 @@ def test_training_analysis_reuses_zones_and_matches_fit_laps_to_workout_steps(tm
         assert report["zones"]["seconds"] == [0, 0, 0, 60, 60, 0]
         assert report["friel"] == {
             "lthr_bpm": 160,
+            "effective": clock.now.astimezone(ZoneInfo("Europe/Amsterdam")).isoformat(),
+            "confidence": "estimated",
             "max_bpm": 181,
             "resting_bpm": 52,
             "source": "garmin_profile",
@@ -287,6 +302,7 @@ def test_training_analysis_reuses_zones_and_matches_fit_laps_to_workout_steps(tm
             rechecked["workouts"] == report["workouts"]
             and rechecked["matched_laps"] == report["matched_laps"]
         )
+        source.fallback_lthr = 165
         snapshot = json.loads(store.meta("heart_rate_zones_snapshot"))
         del snapshot["running_reference"]["lthr_bpm"]
         with store.db:
@@ -296,6 +312,34 @@ def test_training_analysis_reuses_zones_and_matches_fit_laps_to_workout_steps(tm
         fallback = store.training_analysis(7)["friel"]
         assert fallback["lthr_bpm"] == 165 and fallback["source"] == "garmin_activity"
         assert fallback["seconds"] == [60, 0, 60, 0, 0, 0, 0]
+
+
+def test_normal_import_saves_zone_time_without_another_fit_download(tmp_path):
+    class RunSource(Source):
+        def activity_lactate_threshold(self, activity_id):
+            return 160
+
+    source = RunSource()
+    clock = Clock(START)
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(Config(data=tmp_path), store, source, lambda _: None, clock)
+        assert worker.bootstrap(42) == 0
+        source.runs = [Run(7, "running", START + timedelta(minutes=1), {})]
+        clock.now += timedelta(hours=1)
+        assert worker.once()
+        report = store.training_analysis(7)
+        assert (
+            report["friel"]["effective"]
+            == source.runs[0].start.astimezone(ZoneInfo("Europe/Amsterdam")).isoformat()
+        )
+        assert sum(report["friel"]["seconds"]) > 0
+        assert source.downloads == [7]
+        marker = zone_request_path(tmp_path, 7)
+        marker.touch()
+        worker.process_training_request()
+        assert not marker.exists() and source.downloads == [7]
+        assert store.training_analysis(7)["friel"] == report["friel"]
+        assert "activity_lthr" not in json.loads(store.run_payload(7))
 
 
 def test_failed_listing_watermark_gap_and_bootstrap_gate(tmp_path, monkeypatch, capsys):
