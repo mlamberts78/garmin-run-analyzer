@@ -22,32 +22,38 @@ If **Systeem → Workoutbeheer** requests reauthentication, repeat the interacti
 | `GRA_WORKOUTS_ENABLED` | `0` | Enable the workout integration with `1` |
 | `GRA_WORKOUTS_TOKEN_DIR` | `/data/garmin-connect-tokens` | Private shared persistent directory |
 | `GRA_WORKOUTS_TZ` | Existing `TZ` | Local training calendar time zone |
-| `GRA_WORKOUTS_DASHBOARD_URL` | unset | Optional dashboard origin for clickable MCP approval links |
+| `GRA_WORKOUTS_DASHBOARD_URL` | unset | Optional local dashboard origin for planner links, such as `http://192.168.1.20:2000` |
 | `GRA_WORKOUTS_TIMEOUT` | `15` | Garmin workout API timeout in seconds. Interactive SDK sign-in uses SDK timeouts |
 | `GRA_WORKOUTS_COOLDOWN` | `300` | Minimum cooldown after rate limiting in seconds, extended by Garmin's Retry-After when available |
 | `GRA_WORKOUTS_BATCH` | `30` | Maximum number of workouts in one approved plan |
 
 Configuration and authentication errors are reported in the workout integration. They do not affect the official Garmin data worker. Account challenges must be resolved through Garmin.
 
-## Planner and approval
+## Planner and ChatGPT
 
 Open **Training → Trainingsplanner**. The week and month views show managed occurrences, local rest days, ready-to-publish plans, and matched activities. Use **Garmin-agenda ophalen** to read the live calendar. Other workouts appear read-only. You can build, edit, duplicate or schedule a reusable definition with the planner. A newly published definition is reused when its normalized content is identical. A distinct name or edited workout creates a distinct definition.
 
-Every write binds to a preview. Review the exact workout or plan and date in the authenticated dashboard. Approve the request there, then execute it from the dashboard or ask ChatGPT to continue. An approval lasts 30 minutes until execution begins. The approval identifier is single-use. A repeat call can read the prior result without another write. Calendar removal and workout deletion require typing the specified ID confirmation phrase.
+Ask ChatGPT to remember your usual training week. The routine is stored with the existing SQLite data and can be retrieved in new chats. Updating one weekday preserves the others. The routine provides planning preferences and makes no calendar changes by itself.
 
-Plans publish in groups of up to three workouts. Continue the same operation until it reports an outcome for every date. A retry preview uses only the failed or unfinished entries and again asks for approval. Rest days never create Garmin objects. If a workout is created but scheduling fails, a retry reuses the known workout ID. If Garmin might have accepted a timed-out upload, the server searches for its private ownership marker and checks the stored workout before reuse. An unresolved upload remains uncertain and blocks another upload of the same content. A calendar occurrence of uncertain ownership can be reported as present and stays protected from removal and moves.
+An explicit request to make your weekly schedule or put a workout in Garmin is sufficient from ChatGPT. A request to suggest something or show a preview is a proposal. You can still review and publish a draft from the website. Standalone requests to remove an occurrence or delete a reusable definition still use the dashboard confirmation phrase.
+
+To replace a planned run on one day, ask ChatGPT to replace that occurrence. The integration first verifies the replacement on the same calendar date and then removes the original occurrence. Both reusable definitions remain in the library. Existing Garmin Coach or externally managed events remain protected.
+
+Plans publish in groups of up to three workouts. ChatGPT continues the same operation until it reports an outcome for every date. A retry preview uses only the failed or unfinished entries. Rest days and cross-training such as rowing appear in the local planner. If a workout is created but scheduling fails, a retry reuses the known workout ID. If Garmin might have accepted a timed-out upload, the server searches for its private ownership marker and checks the stored workout before reuse. An unresolved upload remains uncertain and blocks another upload of the same content. A calendar occurrence of uncertain ownership can be reported as present and stays protected from removal and moves.
 
 Garmin Compose session status and planner progress are local. Successful remote reads verify Garmin Connect state at the recorded time. The server reports watch synchronization as unknown. Garmin Coach and Daily Suggested Workout visibility depends on what the Garmin calendar returns.
 
 ## MCP tools
 
 - `get_workout_management_status` reports local session, dependency, and operation status. It is also available when the feature is disabled.
-- `preview_running_workout` and `preview_training_plan` validate the intended action and return a dashboard approval URL.
+- `get_weekly_training_routine` and `save_weekly_training_routine` read and update the athlete's saved weekday preferences.
+- `preview_running_workout` and `preview_training_plan` validate a proposal without publishing it.
 - `create_running_workout` publishes an undated reusable workout. `create_and_schedule_running_workout` publishes and schedules a dated workout.
 - `get_workouts`, `get_workout_details`, and `get_scheduled_workouts` read Garmin Connect workout details.
 - `compare_planned_training` reads local planned-versus-completed comparisons and identifies inferred matches.
 - `preview_workout_change` prepares an exact action. `schedule_workout`, `reschedule_workout`, `update_workout`, `unschedule_workout`, and `delete_workout` execute the corresponding approved action.
-- `publish_training_plan` starts the approved plan. `continue_training_plan` advances the next group. `get_workout_operation` checks progress. `preview_training_plan_retry` prepares a retry of the remaining entries.
+- `replace_scheduled_running_workout` changes one managed calendar occurrence on its original date and keeps the original reusable workout.
+- `publish_training_plan` starts the requested plan. `continue_training_plan` advances the next group. `get_workout_operation` checks progress. `preview_training_plan_retry` prepares a retry of the remaining entries.
 
 Use times in seconds, distances in metres, heart rate in beats per minute, power in watts, and cadence in steps per minute. Pace supports seconds per kilometre or `m:ss`. For example:
 
@@ -71,7 +77,10 @@ This example has 49 minutes of programmed time with two recoveries. Set `skip_la
 
 Examples to use in ChatGPT:
 
-- “Suggest a workout for today based on my recovery and recent running.”
+- “Remember my usual week. Sunday is my long run and Monday is rowing or an easy run.”
+- “Make my training schedule for next week.”
+- “If today is free, put an easy run in Garmin.”
+- “Replace today's planned run with an easy endurance run.”
 - “Preview 3 × 8 minutes around 4:40/km. Show the planned duration and give me the approval link.”
 - “Publish and schedule the workout I just approved.”
 - “Show my planned workouts next week and preview moving Wednesday's managed workout to Thursday.”

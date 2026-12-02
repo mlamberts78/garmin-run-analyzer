@@ -360,7 +360,9 @@ def test_workout_completion_requires_recorded_name_and_step_evidence():
     assert not completed_candidate(workout, [recorded | {"steps": []}])
 
 
-def test_mcp_workout_tools_are_additive_and_approval_stays_in_dashboard(tmp_path, monkeypatch):
+def test_mcp_workout_preview_and_explicit_publication_share_the_same_definition(
+    tmp_path, monkeypatch
+):
     import asyncio
     import socket
     import sys
@@ -385,16 +387,26 @@ def test_mcp_workout_tools_are_additive_and_approval_stays_in_dashboard(tmp_path
         tools = {item.name: item for item in await server.list_tools()}
         assert tools["delete_workout"].annotations.destructiveHint
         assert tools["preview_running_workout"].annotations.readOnlyHint
-        _, blocked = await server.call_tool(
-            "create_and_schedule_running_workout", {"preview_id": identifier}
-        )
-        assert blocked["error"] == "workout_approval_required"
         assert not fake.calls
-        approved(service, preview)
         _, outcome = await server.call_tool(
             "create_and_schedule_running_workout", {"preview_id": identifier}
         )
         assert outcome["status"] == "succeeded"
+        _, saved = await server.call_tool(
+            "save_weekly_training_routine",
+            {
+                "routine": {"sunday": "Lange duurloop"},
+            },
+        )
+        assert saved["routine"]["sunday"] == "Lange duurloop"
+        _, today = await server.call_tool(
+            "create_and_schedule_running_workout",
+            {
+                "workout": threshold().model_dump(),
+            },
+        )
+        assert today["date"] == "2026-12-02" and today["status"] == "succeeded"
+        assert fake.calls.count("create") == 1
 
     runner = asyncio.Runner()
     if sys.platform == "win32":
@@ -403,3 +415,93 @@ def test_mcp_workout_tools_are_additive_and_approval_stays_in_dashboard(tmp_path
             runner.get_loop()
     with runner:
         runner.run(verify())
+
+
+def test_routine_persists_and_only_updates_explicit_weekdays(tmp_path):
+    from garmin_run_analyzer.workout_model import WeeklyTrainingRoutine
+
+    manager, fake = setup(tmp_path, authenticate=False)
+    assert manager.weekly_routine()["routine"] == {}
+    manager.save_weekly_routine(
+        WeeklyTrainingRoutine(monday="Rowing or an easy run", sunday="Long run")
+    )
+    reloaded = WorkoutManager(manager.cfg, lambda: NOW)
+    updated = reloaded.save_weekly_routine(WeeklyTrainingRoutine(tuesday="Rest", monday=None))
+    assert updated["routine"] == {"sunday": "Long run", "tuesday": "Rest"}
+    assert not fake.calls and fake.reloads == 0
+
+
+def test_direct_plan_publishes_running_and_keeps_cross_training_local(tmp_path):
+    manager, fake = setup(tmp_path)
+    plan = TrainingPlan.model_validate(
+        {
+            "name": "First week",
+            "start_date": "2026-11-30",
+            "end_date": "2026-12-06",
+            "workouts": [threshold(DAY).model_dump()],
+            "rest_days": ["2026-12-01"],
+            "other_sessions": [{"date": "2026-11-30", "activity": "Rowing"}],
+        }
+    )
+    result = manager.submit_plan(plan)
+    assert result["status"] == "succeeded"
+    assert fake.calls == ["create", "schedule"]
+    scheduled = manager.scheduled(plan.start_date, plan.end_date)
+    assert [entry["activity"] for entry in scheduled["local_sessions"]] == ["Rowing", "rest"]
+    assert [entry["date"] for entry in scheduled["workouts"]] == [DAY]
+
+
+def test_replacement_verifies_new_occurrence_before_removing_the_old_one(tmp_path):
+    manager, fake = setup(tmp_path)
+    original = manager.submit_workout("create_schedule", threshold(DAY))
+    old_id = original["occurrence_id"]
+    alternative = threshold(DAY).model_copy(update={"name": "Alternative workout"})
+    fake.schedule_error = AppError("workout_garmin_http_400", status=400)
+    failed = manager.submit_replacement(old_id, alternative)
+    assert failed["status"] == "partial" and old_id in fake.calendar
+    assert "unschedule" not in fake.calls
+    fake.schedule_error = None
+    result = manager.submit_replacement(old_id, alternative)
+    assert result["replacement"] == "replaced"
+    assert old_id not in fake.calendar and len(fake.calendar) == 1
+    assert set(fake.library) == {original["workout_id"], result["workout_id"]}
+    replay = manager.submit_replacement(old_id, alternative)
+    assert replay["replacement"] == "already_replaced" and fake.calls.count("unschedule") == 1
+
+
+def test_replacement_refuses_external_occurrences_and_ambiguous_dates(tmp_path):
+    manager, fake = setup(tmp_path)
+    original = manager.submit_workout("create_schedule", threshold(DAY))
+    fake.calendar[999] = {
+        "workoutScheduleId": 999,
+        "calendarDate": DAY,
+        "workout": {"workoutId": 900},
+    }
+    with pytest.raises(AppError, match="workout_occurrence_not_managed"):
+        manager.submit_replacement(999, threshold(DAY))
+    result = manager.submit_replacement(
+        original["occurrence_id"], threshold(DAY).model_copy(update={"name": "Another"})
+    )
+    assert result["error"] == "workout_calendar_conflict"
+    assert fake.calls == ["create", "schedule"]
+
+
+def test_replacement_retry_reuses_the_new_occurrence_if_removal_was_unconfirmed(
+    tmp_path, monkeypatch
+):
+    manager, fake = setup(tmp_path)
+    original = manager.submit_workout("create_schedule", threshold(DAY))
+    alternative = threshold(DAY).model_copy(update={"name": "Easy instead"})
+
+    def reject_removal(ident):
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake, "unschedule_workout", reject_removal)
+        first = manager.submit_replacement(original["occurrence_id"], alternative)
+    assert first["status"] == "partial" and first["calendar_verified"]
+    assert len(fake.calendar) == 2
+    retry = manager.submit_replacement(original["occurrence_id"], alternative)
+    assert retry["status"] == "succeeded" and retry["occurrence_id"] == first["occurrence_id"]
+    assert list(fake.calendar) == [retry["occurrence_id"]]
+    assert fake.calls.count("schedule") == 2

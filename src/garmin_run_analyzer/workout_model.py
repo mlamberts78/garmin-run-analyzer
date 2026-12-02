@@ -125,6 +125,33 @@ class RunningWorkout(Model):
         return self.model_dump(exclude={"scheduled_date"}, mode="json")
 
 
+DayPreference = Annotated[str, Field(min_length=1, max_length=300)] | None
+
+
+class WeeklyTrainingRoutine(Model):
+    monday: DayPreference = None
+    tuesday: DayPreference = None
+    wednesday: DayPreference = None
+    thursday: DayPreference = None
+    friday: DayPreference = None
+    saturday: DayPreference = None
+    sunday: DayPreference = None
+    notes: Annotated[str, Field(min_length=1, max_length=500)] | None = None
+
+    @field_validator("*")
+    @classmethod
+    def safe_preference(cls, value: str | None) -> str | None:
+        if value is not None and any(not char.isprintable() for char in value):
+            raise ValueError("Use plain text")
+        return value
+
+
+class LocalTrainingSession(Model):
+    date: Day
+    activity: Annotated[str, Field(min_length=1, max_length=80)]
+    notes: Annotated[str, Field(max_length=250)] = ""
+
+
 class TrainingPlan(Model):
     name: Annotated[str, Field(min_length=1, max_length=80)]
     start_date: Day
@@ -132,6 +159,9 @@ class TrainingPlan(Model):
     race_objective: Annotated[str, Field(max_length=200)] = ""
     phase: Literal["base", "build", "race", "taper", "recovery"] | None = None
     rest_days: Annotated[list[Day], Field(max_length=90)] = Field(default_factory=list)
+    other_sessions: Annotated[list[LocalTrainingSession], Field(max_length=90)] = Field(
+        default_factory=list
+    )
     workouts: Annotated[list[RunningWorkout], Field(min_length=1, max_length=30)]
 
     @model_validator(mode="after")
@@ -142,7 +172,11 @@ class TrainingPlan(Model):
         dated = [item.scheduled_date for item in self.workouts]
         if any(day is None for day in dated):
             raise ValueError("Every workout in a plan needs a date")
-        all_days = [day for day in dated if day is not None] + self.rest_days
+        all_days = (
+            [day for day in dated if day is not None]
+            + self.rest_days
+            + [session.date for session in self.other_sessions]
+        )
         if len(set(all_days)) != len(all_days) or any(
             not start <= local_day(day) <= end for day in all_days
         ):

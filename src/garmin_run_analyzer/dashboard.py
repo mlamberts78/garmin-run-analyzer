@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import hmac
 import json
 import logging
@@ -14,6 +13,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from statistics import mean, median
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -122,6 +122,19 @@ TUNNEL_STATES = {
     "unknown": ("Nog niet gecontroleerd", ""),
 }
 FORM_BYTES = 1024
+LAN_NETWORKS = tuple(
+    ip_network(value)
+    for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10")
+)
+PROXY_HEADERS = (
+    "Forwarded",
+    "X-Forwarded-For",
+    "X-Forwarded-Host",
+    "X-Forwarded-Proto",
+    "X-Real-IP",
+    "CF-Connecting-IP",
+    "True-Client-IP",
+)
 RUN_PATH = re.compile(r"/runs/([1-9][0-9]{0,18})(\.json)?")
 ACTIVITY_PATH = re.compile(r"/activities/([1-9][0-9]{0,18})")
 RETRY_PATH = re.compile(r"/(runs|activities)/([1-9][0-9]{0,18})/retry")
@@ -434,6 +447,28 @@ def same_dashboard_origin(host: str, origins: list[str]) -> bool:
         if origin in {f"{scheme}://{host}", f"{scheme}://{host.removesuffix(default_port)}"}:
             return True
     return False
+
+
+def local_address(address: IPv4Address | IPv6Address) -> bool:
+    if isinstance(address, IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return address.is_loopback or any(address in network for network in LAN_NETWORKS)
+
+
+def local_dashboard(host: str, peer: str) -> bool:
+    try:
+        if not local_address(ip_address(peer)):
+            return False
+    except ValueError:
+        return False
+    name = host[1:].partition("]")[0] if host.startswith("[") else host.partition(":")[0]
+    try:
+        return local_address(ip_address(name))
+    except ValueError:
+        name = name.casefold().rstrip(".")
+        return bool(
+            re.fullmatch(r"[a-z0-9-]+", name) or name.endswith((".local", ".lan", ".home.arpa"))
+        )
 
 
 def retry_time(timestamp: float, zone: ZoneInfo) -> str:
@@ -3801,8 +3836,6 @@ class Dashboard(ThreadingHTTPServer):
         self.status = status
         self.calendar = CalendarFeed(config, utcnow)
         self.workouts = WorkoutManager(config, lambda: utcnow())
-        password = config.secret("dashboard_password")
-        self.auth = b"Basic " + base64.b64encode(f"analyzer:{password}".encode())
         self.csrf = secrets.token_hex(32)
         self.css = files(__package__).joinpath("dashboard.css").read_bytes()
         self.script = files(__package__).joinpath("dashboard.js").read_bytes()
@@ -3846,16 +3879,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def permitted(self) -> bool:
-        if not HOST.fullmatch(self.headers.get("Host", "")):
+        host = self.headers.get("Host", "")
+        if not HOST.fullmatch(host):
             self.reply("Ongeldige dashboardhost.", status=HTTPStatus.BAD_REQUEST)
             return False
-        if not hmac.compare_digest(
-            self.headers.get("Authorization", "").encode("utf-8"), self.server.auth
+        if any(header in self.headers for header in PROXY_HEADERS) or not local_dashboard(
+            host, self.client_address[0]
         ):
             self.reply(
-                "Meld je aan als analyzer met het dashboardwachtwoord.",
-                status=HTTPStatus.UNAUTHORIZED,
-                headers={"WWW-Authenticate": 'Basic realm="Garmin Run Analyzer", charset="UTF-8"'},
+                "Dit dashboard is alleen rechtstreeks via het lokale netwerk bereikbaar.",
+                status=HTTPStatus.FORBIDDEN,
             )
             return False
         return True

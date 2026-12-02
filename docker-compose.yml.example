@@ -70,7 +70,6 @@ services:
     command: [dashboard, --container]
     environment:
       <<: [*settings, *athlete, *workouts]
-      DASHBOARD_PASSWORD: ""
       GARMIN_CALENDAR_URL: ${GARMIN_CALENDAR_URL:-}
     ports:
       - "2000:2000"

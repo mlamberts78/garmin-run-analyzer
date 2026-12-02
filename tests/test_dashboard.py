@@ -51,11 +51,19 @@ class Request:
         self.output.extend(data)
 
 
-def request(server, path, *, password=True, host="127.0.0.1:2000", body=None, origin=None):
+def request(
+    server,
+    path,
+    *,
+    host="127.0.0.1:2000",
+    body=None,
+    origin=None,
+    peer="127.0.0.1",
+    request_headers=(),
+):
     method = "POST" if body is not None else "GET"
     lines = [f"{method} {path} HTTP/1.0", f"Host: {host}"]
-    if password:
-        lines.append(f"Authorization: {server.auth.decode()}")
+    lines.extend(f"{key}: {value}" for key, value in request_headers)
     if body is not None:
         body = urlencode(body)
         lines.extend(
@@ -66,7 +74,7 @@ def request(server, path, *, password=True, host="127.0.0.1:2000", body=None, or
             ]
         )
     sock = Request(("\r\n".join(lines) + "\r\n\r\n" + (body or "")).encode())
-    Handler(sock, ("127.0.0.1", 12345), server)
+    Handler(sock, (peer, 12345), server)
     headers, content = sock.output.decode().split("\r\n\r\n", 1)
     return int(headers.split()[1]), headers, content
 
@@ -74,9 +82,6 @@ def request(server, path, *, password=True, host="127.0.0.1:2000", body=None, or
 def configure(tmp_path, monkeypatch, *, calendar_url="", workouts=False):
     monkeypatch.setattr(Dashboard, "server_bind", lambda _: None)
     monkeypatch.setattr(Dashboard, "server_activate", lambda _: None)
-    secret = tmp_path / "dashboard_password"
-    secret.write_text("synthetic-dashboard-password")
-    secret.chmod(0o600)
     config = Config(
         data=tmp_path,
         secrets=tmp_path,
@@ -86,15 +91,29 @@ def configure(tmp_path, monkeypatch, *, calendar_url="", workouts=False):
     return Dashboard(("127.0.0.1", 0), config, lambda: {**read_status(config), "worker": "healthy"})
 
 
-def test_training_planner_requires_dashboard_authorization_and_exact_approval(
-    tmp_path, monkeypatch
-):
+def test_login_free_dashboard_accepts_only_direct_local_access(tmp_path, monkeypatch):
+    with configure(tmp_path, monkeypatch) as server:
+        assert not (tmp_path / "dashboard_password").exists()
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.set_meta("initialized", str(START.timestamp()))
+        assert request(server, "/", host="192.168.2.3:2000", peer="192.168.2.40")[0] == 200
+        assert request(server, "/", host="rocky.lan:2000", peer="::ffff:192.168.2.40")[0] == 200
+        assert request(server, "/", host="garmin.example.com")[0] == 403
+        assert request(server, "/", peer="8.8.8.8")[0] == 403
+        assert request(server, "/", request_headers=[("CF-Connecting-IP", "8.8.8.8")])[0] == 403
+        authless = {"id": "test", "csrf": server.csrf}
+        assert request(server, "/sync", origin="https://outside.invalid", body=authless)[0] == 403
+        assert request(server, "/sync", body={"csrf": "bad"})[0] == 403
+        assert request(server, "/sync", body={"csrf": server.csrf})[0] == 303
+
+
+def test_training_planner_requires_local_access_and_exact_website_approval(tmp_path, monkeypatch):
     from test_workouts import DAY, setup, threshold
 
     manager, fake = setup(tmp_path)
     with configure(tmp_path, monkeypatch, workouts=True) as server:
         server.workouts = manager
-        assert request(server, "/planner", password=False)[0] == 401
+        assert request(server, "/planner", peer="8.8.8.8")[0] == 403
         assert request(server, "/planner?period=month")[0] == 200
         assert "data-workout-builder" in request(server, "/planner/builder")[2]
         assert "/planner" in request(server, "/summary")[2]
@@ -134,7 +153,7 @@ def test_training_planner_requires_dashboard_authorization_and_exact_approval(
         assert fake.calls == ["create", "schedule"]
 
 
-def test_training_shows_upcoming_calendar_entries_to_authenticated_users(tmp_path, monkeypatch):
+def test_training_shows_upcoming_calendar_entries_on_the_local_network(tmp_path, monkeypatch):
     now = datetime(2026, 12, 1, 13, tzinfo=UTC)
     monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
     calls = []
@@ -149,7 +168,7 @@ def test_training_shows_upcoming_calendar_entries_to_authenticated_users(tmp_pat
     monkeypatch.setattr("garmin_run_analyzer.calendar_feed.fetch_calendar", fetch)
     url = "https://connect.garmin.com/modern/calendar/export/synthetic-calendar-token"
     with configure(tmp_path, monkeypatch, calendar_url=url) as server:
-        assert request(server, "/summary", password=False)[0] == 401
+        assert request(server, "/summary", peer="8.8.8.8")[0] == 403
         assert "Geplande Garmin-trainingen" not in request(server, "/summary?date=2026-11-20")[2]
         assert calls == []
         code, _, page = request(server, "/summary")
@@ -170,7 +189,7 @@ def test_athlete_sections_and_extended_periods_remain_useful_without_data(tmp_pa
         assert request(server, "/?period=previous-month")[0] == 200
         assert request(server, "/?period=rolling28")[0] == 200
         for path in ("/activities", "/performance", "/health?view=sleep&days=365", "/status"):
-            assert request(server, path, password=False)[0] == 401
+            assert request(server, path, peer="8.8.8.8")[0] == 403
             assert request(server, path)[0] == 200
         assert "Te weinig vergelijkbare constante lopen" in request(server, "/performance")[2]
         assert request(server, "/performance?days=1096&surface=indoor")[0] == 200
@@ -220,9 +239,9 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
     sample = json.loads(Path("docs/examples/run.json").read_text())
     run = Run(sample["activity_id"], sample["activity_type"], START, {})
     with configure(tmp_path, monkeypatch) as server:
-        assert request(server, "/", password=False)[0] == 401
+        assert request(server, "/", peer="8.8.8.8")[0] == 403
         assert request(server, "/", host="invalid/host")[0] == 400
-        assert request(server, "/", host="marc-rocky:2000", password=False)[0] == 401
+        assert request(server, "/", host="marc-rocky:2000", peer="8.8.8.8")[0] == 403
         assert request(server, "/", host="192.168.1.20:2000")[0] == 200
         assert "Eerste import vereist" in request(server, "/status")[2]
         with open_store(tmp_path, write=True) as store:
@@ -245,7 +264,7 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
             and "&quot;timezone&quot;:&quot;Europe/Amsterdam&quot;" in detail
         )
         assert request(server, "/dashboard.js")[0] == 200
-        assert request(server, "/dashboard.js", password=False)[0] == 401
+        assert request(server, "/dashboard.js", peer="8.8.8.8")[0] == 403
         status, headers, data = request(server, f"/runs/{run.id}.json")
         assert status == 200 and "attachment" in headers and json.loads(data) == sample
         assert request(server, "/runs/9999999999999999999")[0] == 404
@@ -277,7 +296,7 @@ def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypat
         assert "Alleen samenvatting" in page
         assert "Loopdetails ophalen (1)" in request(server, "/status")[2]
         form = {"csrf": server.csrf}
-        assert request(server, "/enrich", password=False, body=form)[0] == 401
+        assert request(server, "/enrich", peer="8.8.8.8", body=form)[0] == 403
         assert request(server, "/enrich", body=form, origin="null")[0] == 403
         assert request(server, "/enrich", body=form, origin="http://outside.invalid")[0] == 403
         assert request(server, "/enrich", body={"csrf": "incorrect"})[0] == 403
@@ -344,7 +363,7 @@ def test_dashboard_history_and_filters_with_tunnel_status(tmp_path, monkeypatch)
         assert request(server, "/?quality=invalid")[0] == 404
         form = {"csrf": server.csrf, "days": "365"}
         marker = history_request_path(tmp_path, 365)
-        assert request(server, "/history", body=form, password=False)[0] == 401
+        assert request(server, "/history", body=form, peer="8.8.8.8")[0] == 403
         assert request(server, "/history", body=form, origin="http://outside.invalid")[0] == 403
         assert request(server, "/history", body={**form, "days": "366"})[0] == 400
         assert not marker.exists()
@@ -403,7 +422,7 @@ def test_dashboard_labels_run_types_and_shows_other_activities(tmp_path, monkeyp
         assert '/activities/5">Wandelen</a>' in page
         detail = request(server, "/activities/4")[2]
         assert "27 spm" in detail and "Activiteitsdetails ophalen" in detail
-        assert request(server, "/activities/4", password=False)[0] == 401
+        assert request(server, "/activities/4", peer="8.8.8.8")[0] == 403
         code, headers, _ = request(server, "/activities/4/retry", body={"csrf": server.csrf})
         assert code == 303 and "Location: /activities/4" in headers
         assert run_retry_path(tmp_path, 4).is_file()
@@ -451,7 +470,7 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
 
     source = SyntheticGarmin()
     with configure(tmp_path, monkeypatch) as server:
-        assert request(server, "/health", password=False)[0] == 401
+        assert request(server, "/health", peer="8.8.8.8")[0] == 403
         assert "eerste Garmin-import" in request(server, "/health")[2]
         with open_store(tmp_path, write=True) as store, store.db:
             store.set_meta("initialized", str(now.timestamp()))
@@ -486,7 +505,7 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
         assert request(server, "/health/sync", body=form, origin="http://outside.invalid")[0] == 403
         assert request(server, "/health/sync", body={**form, "csrf": "bad"})[0] == 403
         assert request(server, "/health/sync", body={**form, "days": "91"})[0] == 400
-        host = "garmin.example.test"
+        host = "garmin.lan"
         assert (
             request(server, "/health/sync", body=form, host=host, origin="https://outside.invalid")[
                 0
@@ -887,7 +906,7 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
         day = request(server, "/summary?period=day&date=2026-12-01")[2]
         assert "/activities/103" in day and "/activities/102" not in day and "70 ms" in day
         assert "Aeroob trainingseffect</td><td>—</td><td>—</td><td>0 van 1" in day
-        assert request(server, month_url, password=False)[0] == 401
+        assert request(server, month_url, peer="8.8.8.8")[0] == 403
         assert request(server, "/summary?period=year")[0] == 200
         form = {"csrf": server.csrf, "period": "week", "date": "2026-11-30"}
         assert (
@@ -993,7 +1012,7 @@ def test_period_comparison_uses_local_boundaries_and_reports_coverage(tmp_path, 
         assert "Lopende periode" not in past and 'date=2026-12-01">Volgende' in past
         assert 'href="/compare?period=week&amp;date=2026-12-02"' in request(server, "/summary")[2]
         assert 'href="/compare?period=week&amp;date=2026-12-02"' in request(server, "/health")[2]
-        assert request(server, "/compare", password=False)[0] == 401
+        assert request(server, "/compare", peer="8.8.8.8")[0] == 403
         assert request(server, "/compare?period=day")[0] == 400
         assert request(server, "/compare?date=2026-12-03")[0] == 400
         assert not list(tmp_path.glob(".health-request-*"))
@@ -1008,7 +1027,7 @@ def test_archive_request_and_recent_health_update_are_separate_from_view(tmp_pat
         form = {"csrf": server.csrf}
         status = request(server, "/status")[2]
         assert 'action="/archive"' in status and "3 jaar importeren" in status
-        assert request(server, "/archive", body=form, password=False)[0] == 401
+        assert request(server, "/archive", body=form, peer="8.8.8.8")[0] == 403
         assert request(server, "/archive", body=form, origin="http://outside.invalid")[0] == 403
         code, headers, _ = request(server, "/archive", body=form)
         assert code == 303 and "Location: /status#archive" in headers

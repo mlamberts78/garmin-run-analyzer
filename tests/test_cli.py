@@ -63,9 +63,7 @@ def test_compose_credentials_and_file_fallback(synthetic_key, monkeypatch, capsy
     config = Config.load()
     assert config.secret("garmin_api_key") == "synthetic-key"
     monkeypatch.setenv("GARMIN_API_KEY", "inline-garmin-key")
-    monkeypatch.setenv("DASHBOARD_PASSWORD", "inline-dashboard-password")
     assert config.secret("garmin_api_key") == "inline-garmin-key"
-    assert config.secret("dashboard_password") == "inline-dashboard-password"
     assert cli.main(["doctor"]) == 0
     assert "inline-" not in capsys.readouterr().out
     monkeypatch.setenv("GARMIN_API_KEY", "invalid\ncredential")

@@ -10,14 +10,14 @@ Clone the repository and work from that directory. Create your local Compose fil
 install -m 600 docker-compose.yml.example docker-compose.yml
 ```
 
-Fill in `GARMIN_API_KEY` and `DASHBOARD_PASSWORD` in `docker-compose.yml`. Configure the tunnel credentials in `.env`, then start the analyzer, dashboard, MCP server, and tunnel together. [Tunnel setup](docs/mcp.md#start-on-rocky)
+Fill in `GARMIN_API_KEY` in `docker-compose.yml`. Configure the tunnel credentials in `.env`, then start the analyzer, dashboard, MCP server, and tunnel together. [Tunnel setup](docs/mcp.md#start-on-rocky)
 
 ```sh
 docker compose up -d --build
 docker compose logs -f analyzer
 ```
 
-On the first start, the analyzer loads 42 days of summaries. Docker keeps the database and exports in the `data` volume. Git ignores your local Compose file. Open `http://<server-ip>:2000` from your network and sign in as `analyzer`. On the Docker host, use [127.0.0.1:2000](http://127.0.0.1:2000). [Private dashboard](docs/runbook.md#private-dashboard)
+On the first start, the analyzer loads 42 days of summaries. Docker keeps the database and exports in the `data` volume. Git ignores your local Compose file. Open `http://<server-private-ip>:2000` directly from your local network. On the Docker host, use [127.0.0.1:2000](http://127.0.0.1:2000). [Private dashboard](docs/runbook.md#private-dashboard)
 
 ## What happens after a run
 
@@ -29,7 +29,7 @@ Use **Systeem → Geschiedenis importeren → 3 jaar importeren** once to fill t
 
 The **Dashboard** compares weekly distance with your personal range from recent running weeks and combines recovery, five Friel running zones, recent trends, the latest run, and the Garmin calendar. **Training** adds extended periods, historical comparisons, and Garmin load. **Activiteiten** contains the complete activity history. **Systeem** shows synchronization, imports, and tunnel diagnostics. [Athlete settings](docs/runbook.md#athlete-settings)
 
-The optional **Trainingsplanner** supports reusable running workouts and dated training plans. Coach proposals can be previewed in ChatGPT, approved in the private dashboard, and then published to Garmin Connect. [Workout setup and Fenix 8 acceptance test](docs/workouts.md)
+The optional **Trainingsplanner** supports reusable running workouts, a saved weekly routine, and dated training plans. ChatGPT can preview a proposal or publish it directly when asked. [Workout setup and Fenix 8 acceptance test](docs/workouts.md)
 
 An optional Garmin Connect calendar export adds upcoming workouts to **Training** and the **list_planned_workouts** MCP tool. [Set up the Garmin calendar](docs/runbook.md#upcoming-garmin-workouts)
 
@@ -51,7 +51,7 @@ For commands against an active service, use `docker compose exec analyzer garmin
 | `watch` | Repeats the cycle on the configured interval. The Compose file uses `watch --bootstrap-if-needed` to initialize an empty database. |
 | `status` | Shows the poll watermark, worker condition, dashboard requests, recent operational errors, and tunnel readiness. |
 | `health` | Checks worker liveness, listing freshness, and upstream degradation locally. |
-| `dashboard` | Serves the dashboard at port 2000 using the configured dashboard password. |
+| `dashboard` | Serves the dashboard at port 2000 for direct local network access. |
 | `mcp` | Serves authenticated, read-only run tools for the private OpenAI tunnel. |
 
 Exit codes are 0 for success, 1 for operational failure, 2 for invalid CLI usage, 3 when a requested run is absent, and 130 on interrupted one-shot commands. Operational errors go to stderr. `once` can return 1 after committing independent successful work.

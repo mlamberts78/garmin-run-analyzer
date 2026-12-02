@@ -55,6 +55,7 @@ ACTIONS = {
     "delete": "Workout verwijderen",
     "update": "Workout bijwerken",
     "plan": "Trainingsplan publiceren",
+    "replace": "Dagtraining vervangen",
 }
 
 
@@ -250,20 +251,14 @@ def calendar_html(
         if service.cfg.workouts.enabled
         else []
     )
-    published_plans = (
-        service.rows(
-            """
-        SELECT id,body FROM workout_requests WHERE operation='plan' AND state IN ('succeeded','partial')
-        ORDER BY created DESC LIMIT 25""",
-        )
+    local_days = (
+        {
+            entry["date"]: entry
+            for entry in service.local_plan_days(start.isoformat(), end.isoformat())
+        }
         if service.cfg.workouts.enabled
-        else []
+        else {}
     )
-    rest: dict[str, str] = {}
-    for item in published_plans:
-        plan = json.loads(item["body"])
-        for day in plan["rest_days"]:
-            rest.setdefault(day, item["id"])
     card_items: dict[str, list[str]] = {}
     for entry in entries:
         day = entry["date"]
@@ -305,12 +300,15 @@ def calendar_html(
         day = start + timedelta(days=index)
         key = day.isoformat()
         weekday = ("Ma", "Di", "Wo", "Do", "Vr", "Za", "Zo")[day.weekday()]
-        rests = (
-            f'<li class="workout-entry"><a href="{href("/planner/request", id=rest[key])}"> Geplande rustdag</a></li>'
-            if key in rest
-            else ""
-        )
-        content = "".join(card_items.get(key, ())) + rests
+        local = local_days.get(key)
+        local_card = ""
+        if local:
+            label = "Geplande rustdag" if local["activity"] == "rest" else text(local["activity"])
+            local_card = (
+                f'<li class="workout-entry"><a href="{href("/planner/request", id=local["operation_id"])}">{label}</a>'
+                "<small>Alleen in de trainingsplanner</small></li>"
+            )
+        content = "".join(card_items.get(key, ())) + local_card
         active_days.append(
             f'<section class="planner-day{" planner-empty" if not content else ""}"><h3><time datetime="{key}">{weekday} {day.day}</time></h3><ul>{content}</ul></section>'
         )
@@ -329,7 +327,7 @@ def calendar_html(
     known_actual = [
         entry["actual_distance_m"] for entry in completed if entry["actual_distance_m"] is not None
     ]
-    rest_count = sum(start <= date.fromisoformat(day) <= end for day in rest)
+    rest_count = sum(entry["activity"] == "rest" for entry in local_days.values())
     upcoming = sum(entry["status"] == "published" for entry in planned)
     volume = f'<p class="muted">{len(planned)} gepubliceerde workouts · {len(completed)} gekoppeld · {upcoming} open · {rest_count} geplande rustdagen</p>'
     if planned:
@@ -427,6 +425,14 @@ def request_html(service: WorkoutManager, identifier: str, csrf: str) -> str:
             )
         if body.get("rest_days"):
             workout += f"<p>Rustdagen {text(', '.join(body['rest_days']))}</p>"
+        if body.get("other_sessions"):
+            workout += table(
+                ("Datum", "Training in de planner", "Notitie"),
+                [
+                    (text(session["date"]), text(session["activity"]), text(session["notes"]))
+                    for session in body["other_sessions"]
+                ],
+            )
     date_text = (
         f"<p>{text(body.get('original_date') or '')} → {text(body['date'])}</p>"
         if body.get("date")

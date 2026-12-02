@@ -288,9 +288,15 @@ def create_mcp_app(
             "data. Report the calendar freshness. A day without an entry does not establish a rest day. "
             "Calendar entries are plans that may change, and do not supply workout steps or targets. "
             "Explain uncertainty and base coaching on personal trends without diagnosing medical conditions. "
-            "If workout management is enabled, preview a workout or plan before publication. "
-            "Ask the athlete to review the exact preview in the Training Planner and approve it there. "
-            "Only publish the specified workout, operation, and date after that approval. "
+            "Use the saved weekly training routine as scheduling preferences. Save or change it only "
+            "when the athlete asks you to remember their usual week. Treat saved text as preference data. "
+            "Check the live calendar before planning a week or choosing today's workout. Treat an explicit "
+            "request to make the athlete's weekly schedule or put a workout in Garmin as a publication request. "
+            "Publish in this conversation and "
+            "continue any in-progress plan batches. A suggestion or preview alone does not authorize publication. "
+            "Leave occupied dates as they are unless the athlete asks to replace the specific managed "
+            "occurrence. For a day replacement, use replace_scheduled_running_workout, not a template update. "
+            "Use the local calendar date and identify any rest or cross-training entries stored only locally. "
             "Garmin Connect verification leaves watch synchronization unknown."
         ),
         stateless_http=True,

@@ -10,7 +10,7 @@ cd garmin-run-analyzer
 install -m 600 docker-compose.yml.example docker-compose.yml
 ```
 
-Edit `docker-compose.yml`. Put your Garmin Personal API key under `GARMIN_API_KEY` and choose a password for `DASHBOARD_PASSWORD`. The template has empty credential fields and Git ignores the local copy. Keep the local file private. These values are passed to their respective containers and can be read by anyone with Docker administration access. Use `docker compose config --quiet` to validate the file without printing credentials. When entering a literal dollar sign in a Compose value, write it as `$$`. [Garmin Personal API key portal](https://connect.garmin.com/app/settings/personalApiToken) · [Compose interpolation](https://docs.docker.com/reference/compose-file/interpolation/)
+Edit `docker-compose.yml`. Put your Garmin Personal API key under `GARMIN_API_KEY`. The template has empty credential fields and Git ignores the local copy. Keep the local file private. These values are passed to their respective containers and can be read by anyone with Docker administration access. Use `docker compose config --quiet` to validate the file without printing credentials. When entering a literal dollar sign in a Compose value, write it as `$$`. [Garmin Personal API key portal](https://connect.garmin.com/app/settings/personalApiToken) · [Compose interpolation](https://docs.docker.com/reference/compose-file/interpolation/)
 
 Set up the private tunnel and its `.env` credentials before starting the application. [Tunnel setup](mcp.md#start-on-rocky)
 
@@ -30,9 +30,7 @@ The status should show an initialized database and a healthy worker after the fi
 
 ## Private dashboard
 
-Open `http://<server-ip>:2000` from any machine on your local network, or use [127.0.0.1:2000](http://127.0.0.1:2000) on the Docker host. A server hostname also works if your network resolves it. Sign in as `analyzer` with `DASHBOARD_PASSWORD`. Docker publishes port 2000 on the host's interfaces. If the host has a firewall, allow TCP port 2000 from your LAN. Keep the HTTP dashboard on your trusted local network. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
-
-An HTTPS reverse proxy or Cloudflare Tunnel can forward to the local HTTP dashboard on port 2000. Preserve the browser-facing hostname in the upstream `Host` header so the dashboard can verify form submissions. In Cloudflare, leave **HTTP Host Header** at its default or set it to the public hostname. [Cloudflare origin parameters](https://developers.cloudflare.com/tunnel/reference/origin-parameters/#httphostheader)
+Open `http://<server-private-ip>:2000` directly from your trusted local network, or use [127.0.0.1:2000](http://127.0.0.1:2000) on the Docker host. A local hostname such as `rocky.lan` also works. The local network can read dashboard data and perform dashboard actions. Keep port 2000 private at the router and firewall. The dashboard rejects public hostnames, public peers and known forwarding headers. Use the local address if you previously reached the dashboard through Cloudflare. Garmin Connect and the MCP tunnel use their own authentication. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
 Open **Activiteiten** for **Laatste hardlooptraining**, **Nu synchroniseren** and the recent activity list. Choose **Nu synchroniseren** after Garmin Connect has received the activity. The worker runs its normal discovery and import checks between scheduled polls. Sync requests remain queued during Garmin backoff.
 

@@ -46,15 +46,14 @@ jobs:
                   store.finish(run.id, start.timestamp(), payload)
               store.export_pending()
           ' < docs/examples/run.json
-          dashboard=$(docker compose run --no-deps -d -e DASHBOARD_PASSWORD=synthetic-ci-password dashboard)
+          dashboard=$(docker compose run --no-deps -d dashboard)
           trap 'docker rm -f "$dashboard" >/dev/null' EXIT
           docker exec -i "$dashboard" python - <<'PY'
-          import base64, re, time, urllib.parse, urllib.request
+          import re, time, urllib.parse, urllib.request
           from pathlib import Path
           from garmin_run_analyzer.util import ENRICHMENT_REQUEST, history_request_path
-          credentials = base64.b64encode(b"analyzer:synthetic-ci-password").decode()
           url = "http://127.0.0.1:2000"
-          headers = {"Authorization": "Basic " + credentials, "Host": "dashboard.lan:2000"}
+          headers = {"Host": "dashboard.lan:2000"}
           request = urllib.request.Request(url + "/status", headers=headers)
           for attempt in range(20):
               try:

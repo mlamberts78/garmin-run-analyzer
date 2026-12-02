@@ -102,10 +102,7 @@ def offline(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr("socket.socket.connect", blocked)
     monkeypatch.setattr("socket.create_connection", blocked)
     monkeypatch.setenv("TZ", "Europe/Amsterdam")
-    for key in (
-        "GARMIN_API_KEY",
-        "DASHBOARD_PASSWORD",
-    ):
+    for key in ("GARMIN_API_KEY",):
         monkeypatch.delenv(key, raising=False)
     yield
 
