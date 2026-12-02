@@ -101,7 +101,7 @@ def test_training_shows_upcoming_calendar_entries_to_authenticated_users(tmp_pat
         assert calls == []
         code, _, page = request(server, "/summary")
         assert code == 200 and "Geplande Garmin-trainingen" in page
-        assert "2 december 2026</td><td>&lt;em&gt;Threshold&lt;/em&gt;" in page
+        assert "woensdag 2 december 2026</td><td>&lt;em&gt;Threshold&lt;/em&gt;" in page
         assert url not in page and "Private notes" not in page
         assert request(server, "/summary")[0] == 200 and calls == [url]
 

@@ -320,6 +320,7 @@ MONTHS = (
     "november",
     "december",
 )
+WEEKDAYS = ("maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag")
 LOAD_LABELS = {
     "Low": ("Laag", "low"),
     "Typical": ("Gemiddeld", "typical"),
@@ -2093,10 +2094,11 @@ def planned_workouts(report: dict[str, Any]) -> str:
     if report["fetched_at"] and status in {"available", "stale"}:
         checked = clock_time(report["fetched_at"], ZoneInfo(report["timezone"]))
         notes.append(f"Agenda gecontroleerd op {checked}.")
-    rows = [
-        (display_date(date.fromisoformat(entry["date"])), text(entry["title"]))
-        for entry in report["entries"]
-    ]
+    rows = []
+    for entry in report["entries"]:
+        day = date.fromisoformat(entry["date"])
+        label = f"{WEEKDAYS[day.weekday()]} {display_date(day)}"
+        rows.append((label, text(entry["title"])))
     if not rows and status in {"available", "stale"}:
         notes.append("Garmin heeft voor deze periode niets gepubliceerd.")
     note = f'<p class="muted">{text(" ".join(notes))}</p>' if notes else ""
