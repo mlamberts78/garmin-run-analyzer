@@ -15,7 +15,7 @@ from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
-from statistics import mean
+from statistics import mean, median
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
@@ -36,6 +36,16 @@ from .health_data import (
 from .normalize import pace
 from .store import Store, open_store
 from .training import zone_sport
+from .training_load import (
+    MIN_RUN_SCORES,
+    RUN_LOAD_DAYS,
+    LoadTotal,
+    LoadWindow,
+    RunScore,
+    compare_run_load,
+    load_total,
+    load_windows,
+)
 from .util import (
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
@@ -955,12 +965,133 @@ def activity_link(row: sqlite3.Row, label: str) -> str:
 def training_totals(group: list[dict[str, Any]]) -> tuple[str, str, str]:
     distances = [row["distance_m"] for row in group if "distance_m" in row]
     timers = [row["timer_s"] for row in group if "timer_s" in row]
-    loads = [row["activity_training_load"] for row in group if "activity_training_load" in row]
+    load = load_total(row.get("activity_training_load") for row in group)
     return (
         distance(sum(distances) if distances else None),
         duration(sum(timers) if timers else None),
-        f"{sum(loads):,.1f} ({len(loads)}/{len(group)})" if loads else "—",
+        f"{load.points:,.1f} pts · {load.scored} of {load.activities} scored"
+        if load.points is not None
+        else "—",
     )
+
+
+def run_scores(rows: list[sqlite3.Row]) -> list[RunScore]:
+    return [
+        (row["started"], row["activity_training_load"])
+        for row in rows
+        if row["is_run"] and row["activity_training_load"] is not None
+    ]
+
+
+def load_difference(points: float, reference: float) -> str:
+    if points == reference:
+        return "matches your typical load"
+    direction = "above" if points > reference else "below"
+    difference = abs(points - reference)
+    if reference == 0:
+        return f"{difference:,.1f} points {direction} your typical load"
+    percentage = 100 * difference / reference
+    return f"{percentage:.1f}% {direction} your typical load"
+
+
+def run_load_reading(
+    value: float | None, started: float, history: list[RunScore], *, detail: bool = False
+) -> str:
+    if value is None:
+        return "—"
+    load = health_value(value, "points")
+    comparison = compare_run_load(value, started, history)
+    if comparison.typical is None:
+        note = f"{comparison.count} prior scored runs in 90 days. At least {MIN_RUN_SCORES} are needed for a rating."
+    else:
+        load += f' <span class="load-level">{text(comparison.level)}</span>'
+        note = (
+            f"{load_difference(value, comparison.typical).capitalize()} of "
+            f"{comparison.typical:,.1f} points across {comparison.count} prior scored runs in 90 days."
+        )
+    return f'{load}<span class="muted summary-note">{text(note)}</span>' if detail else load
+
+
+def training_load_panel(
+    period: str,
+    selected: LoadWindow,
+    previous: list[LoadWindow],
+    rows: list[sqlite3.Row],
+    history_start: float | None,
+    ongoing: bool,
+) -> str:
+    def total(window: LoadWindow) -> LoadTotal:
+        start, end = window.start.timestamp(), window.end.timestamp()
+        return load_total(
+            row["activity_training_load"] for row in rows if start <= row["started"] < end
+        )
+
+    def eligible(window: LoadWindow, load: LoadTotal) -> bool:
+        return (
+            window.matches_elapsed
+            and history_start is not None
+            and window.start.date()
+            >= datetime.fromtimestamp(history_start, window.start.tzinfo).date()
+            and load.complete
+        )
+
+    current = total(selected)
+    past = [(window, total(window)) for window in previous]
+    reference = [
+        load.points for window, load in past if eligible(window, load) and load.points is not None
+    ]
+    heading = "Training load comparison"
+    if current.points is None:
+        summary = "No load scores are saved for the selected period."
+    elif not current.complete:
+        summary = (
+            "Some activities have no score. The total below includes the scores Garmin supplied."
+        )
+    elif len(reference) < 2:
+        summary = "At least two comparable periods with full scores are needed for a typical load."
+    else:
+        typical = median(reference)
+        summary = f"{load_difference(current.points, typical).capitalize()} of {typical:,.1f} points across {len(reference)} prior periods."
+    time_note = (
+        f"Earlier periods use the same elapsed calendar days and local cutoff time ({selected.end:%H:%M})."
+        if ongoing
+        else "Completed periods use their full calendar totals."
+    )
+    maximum = max((load.points or 0 for _, load in [(selected, current), *past]), default=0) or 1
+    history = []
+    for window, load in [(selected, current), *past]:
+        day = window.start.date()
+        name = day.strftime("%B %Y") if period == "month" else day.isoformat()
+        current_row = window is selected
+        label = (
+            f"<strong>{text(name)} · Selected</strong>"
+            if current_row
+            else (f'<a href="{text(summary_url(period, day))}">{text(name)}</a>')
+        )
+        coverage = (
+            f"{load.scored} of {load.activities} scored"
+            if load.activities
+            else "No stored activities"
+        )
+        result = "—"
+        if load.points is not None:
+            amount = f"{load.points:,.1f} points"
+            title = text(f"{name} · {amount} · {coverage}")
+            result = f'<meter min="0" max="{maximum}" value="{load.points}" title="{title}" aria-label="{title}"></meter> {amount}'
+        basis = (
+            "Selected period"
+            if current_row
+            else "Comparable"
+            if eligible(window, load)
+            else "Limited coverage"
+        )
+        if not window.matches_elapsed:
+            basis = "Shorter period"
+        history.append((label, result, text(coverage), text(basis)))
+    content = table(("Period", "Recorded load", "Coverage", "Comparison"), history)
+    return f"""<section class="panel load-comparison"><h2>{heading}</h2><p>{text(summary)}</p>
+<p class="muted chart-note">Load is the sum of available Garmin activity scores. {text(time_note)}</p>
+{content}</section>"""
 
 
 def activity_zones(row: sqlite3.Row) -> dict[str, Any] | None:
@@ -1025,7 +1156,7 @@ def weekly_overview(store: Store, zone: ZoneInfo) -> str:
             )
         )
     return f"""<section class="panel"><h2>Weekly training</h2>
-{table(("Week of", "Runs", "Run distance", "Run timer", "Training load (coverage)", "Zone time (coverage)"), rows)}
+{table(("Week of", "Runs", "Run distance", "Run timer", "Training load", "Zone time (coverage)"), rows)}
 <p class="muted">Select a week to see the time in each heart rate zone.</p></section>"""
 
 
@@ -1233,6 +1364,8 @@ def period_detail(
     sync_result: dict[str, Any] | None,
     weeks: str,
     planned: str,
+    load_history: list[RunScore],
+    load_view: str,
 ) -> str:
     groups: dict[str, list[dict[str, Any]]] = {}
     sessions = []
@@ -1248,22 +1381,23 @@ def period_detail(
             running_metrics.append(metrics)
         when = datetime.fromtimestamp(row["started"], zone)
         by_day.setdefault(when.date(), []).append(metrics)
+        load = metrics.get("activity_training_load")
         sessions.append(
             (
                 activity_link(row, name),
                 text(clock_time(when.isoformat(), zone)),
                 distance(metrics.get("distance_m")),
                 duration(metrics.get("timer_s")),
-                health_value(metrics.get("activity_training_load"), "points"),
+                run_load_reading(load, row["started"], load_history)
+                if row["is_run"]
+                else health_value(load, "points"),
             )
         )
     sports = [
         (text(sport), str(len(group)), *training_totals(group))
         for sport, group in sorted(groups.items())
     ]
-    summary = table(
-        ("Sport", "Activities", "Distance", "Timer", "Training load (coverage)"), sports
-    )
+    summary = table(("Sport", "Activities", "Distance", "Timer", "Training load"), sports)
     details = table(("Activity", "Started", "Distance", "Timer", "Training load"), sessions)
     all_metrics = [metrics for group in groups.values() for metrics in group]
     _, total_time, load = training_totals(all_metrics)
@@ -1276,17 +1410,17 @@ def period_detail(
         ("Run distance", running_distance),
         ("Training time", total_time),
         ("Elevation gain", measure(sum(elevation) if elevation else None, "m")),
-        ("Training load (coverage)", load),
+        ("Training load", load),
     )
     totals = "".join(
         f"<div><dt>{text(label)}</dt><dd>{text(value)}</dd></div>" for label, value in headline
     )
     activity_totals = (
         f'<section class="panel"><h2>Training totals</h2><dl class="metrics">{totals}</dl></section>'
-        f'<section class="panel"><h2>By sport</h2>{summary}</section>'
         if sessions
         else '<p class="panel empty">No stored activities for this period.</p>'
     )
+    by_sport = f'<section class="panel"><h2>By sport</h2>{summary}</section>' if sessions else ""
     activity_details = (
         f'<section class="panel"><h2>Activities</h2>{details}</section>' if sessions else ""
     )
@@ -1302,7 +1436,7 @@ def period_detail(
                     *training_totals(metrics),
                 )
             )
-        by_date = f'<details class="panel"><summary>Daily training totals</summary>{table(("Date", "Activities", "Distance", "Timer", "Training load (coverage)"), daily)}</details>'
+        by_date = f'<details class="panel"><summary>Daily training totals</summary>{table(("Date", "Activities", "Distance", "Timer", "Training load"), daily)}</details>'
     period_label = {
         "day": f"Day of {start.isoformat()}",
         "week": f"Week of {start.isoformat()}",
@@ -1321,7 +1455,7 @@ def period_detail(
 <nav class="pagination" aria-label="Summary periods"><a href="{text(summary_url(period, previous_date(start, 1)))}">Previous</a>{next_link}</nav></section>'''
     return layout(
         "Training summary",
-        f'<h1 class="heading">{text(period_label)}</h1>{controls}{activity_totals}{planned}'
+        f'<h1 class="heading">{text(period_label)}</h1>{controls}{activity_totals}{load_view}{by_sport}{planned}'
         f"{zone_summary(activities, pending, csrf, period, start, backoff, initialized)}"
         f"{summary_health(cache, period, start, latest, csrf, initialized, health_pending, backoff, sync_result)}"
         f"{by_date}{activity_details}{weeks}",
@@ -1699,6 +1833,7 @@ def run_detail(
     import_status: str,
     comparisons: str = "",
     training: str = "",
+    load: str = "",
 ) -> str:
     run_id = payload["activity_id"]
     title = RUN_NAMES.get(payload["activity_type"], "Run")
@@ -1720,7 +1855,6 @@ def run_detail(
         ("Vertical ratio", "vertical_ratio_pct", lambda n: measure(n, "%", 1)),
         ("Aerobic training effect", "aerobic_training_effect", lambda n: measure(n, "", 1)),
         ("Anaerobic training effect", "anaerobic_training_effect", lambda n: measure(n, "", 1)),
-        ("Training load", "activity_training_load", lambda n: health_value(n, "points")),
     )
     summary = f"<div><dt>Average pace</dt><dd>{per_km(speed)}</dd></div>"
     summary += "".join(
@@ -1728,6 +1862,8 @@ def run_detail(
         for label, key, formatter in specifications
         if key in metrics
     )
+    if load:
+        summary += f"<div><dt>Training load</dt><dd>{load}</dd></div>"
     notes = []
     if "bootstrap_summary" in payload["warnings"]:
         notes.append(
@@ -1956,6 +2092,20 @@ class Handler(BaseHTTPRequestHandler):
                 if run is not None and not download
                 else []
             )
+            load = (
+                json.loads(run["metrics"] or "{}").get("activity_training_load")
+                if run is not None and not download
+                else None
+            )
+            scores = (
+                run_scores(
+                    store.training_activities(
+                        run["started"] - RUN_LOAD_DAYS * 86400, run["started"]
+                    )
+                )
+                if run is not None and not download and load is not None
+                else []
+            )
         if run is None or (download and not run["exported"]):
             self.not_found()
             return
@@ -1991,18 +2141,31 @@ class Handler(BaseHTTPRequestHandler):
             if payload is not None:
                 self.reply(
                     run_detail(
-                        payload, zone, status, similar_runs(payload, previous, zone), training
+                        payload,
+                        zone,
+                        status,
+                        similar_runs(payload, previous, zone),
+                        training,
+                        run_load_reading(load, run["started"], scores, detail=True)
+                        if load is not None
+                        else "",
                     )
                 )
             else:
                 title = RUN_NAMES.get(run["kind"], "Run")
                 started = datetime.fromtimestamp(run["started"], UTC).isoformat()
+                load_view = (
+                    '<section class="panel"><h2>Training load</h2>'
+                    f"<p>{run_load_reading(load, run['started'], scores, detail=True)}</p></section>"
+                    if load is not None
+                    else ""
+                )
                 self.reply(
                     layout(
                         title,
                         f"""<a class="back" href="/">All activities</a><div class="heading">
 <div><h1>{text(title)}</h1><p class="muted">{text(clock_time(started, zone))} · Activity {activity_id}</p></div>
-<a class="button secondary" href="/runs/{activity_id}">Refresh</a></div>{status}{training}""",
+<a class="button secondary" href="/runs/{activity_id}">Refresh</a></div>{status}{load_view}{training}""",
                     )
                 )
 
@@ -2021,31 +2184,40 @@ class Handler(BaseHTTPRequestHandler):
         return utcnow().astimezone(ZoneInfo(self.server.config.timezone)).date()
 
     def show_summary(self, period: str, selected: str) -> None:
-        today = self.summary_today()
+        config = self.server.config
+        zone = ZoneInfo(config.timezone)
+        now = utcnow().astimezone(zone)
+        today = now.date()
         try:
             start, end = summary_window(period, selected, today)
         except ValueError:
             self.reply("Choose a valid date and period.", status=HTTPStatus.BAD_REQUEST)
             return
-        config = self.server.config
-        zone = ZoneInfo(config.timezone)
         rows = []
         cache: Cache = {}
         backoff = ""
         sync_result = None
         initialized = False
         weeks = ""
+        loads: list[sqlite3.Row] = []
+        history_start = None
+        current_window, previous_windows = load_windows(period, start, end, now)
         last_day = min(today, end - timedelta(days=1))
         if (config.data / "analyzer.sqlite3").is_file():
             with open_store(config.data) as store:
                 rows = store.activities_between(
-                    datetime.combine(start, time.min, zone).timestamp(),
-                    datetime.combine(end, time.min, zone).timestamp(),
+                    current_window.start.timestamp(),
+                    current_window.end.timestamp(),
                 )
                 cache = read_health_cache(store, config.timezone, start, last_day)
                 backoff = retry_time(store.garmin_retry_at(), zone)
                 sync_result = json.loads(store.meta("health_sync_result") or "null")
                 initialized = store.meta("initialized") is not None
+                first = current_window.start.timestamp() - RUN_LOAD_DAYS * 86400
+                if previous_windows:
+                    first = min(first, previous_windows[-1].start.timestamp())
+                loads = store.training_activities(first, current_window.end.timestamp())
+                history_start = store.training_history_start()
                 if initialized and period == "week":
                     weeks = weekly_overview(store, zone)
         pending = sum(
@@ -2079,6 +2251,15 @@ class Handler(BaseHTTPRequestHandler):
                 sync_result,
                 weeks,
                 planned,
+                run_scores(loads),
+                training_load_panel(
+                    period,
+                    current_window,
+                    previous_windows,
+                    loads,
+                    history_start,
+                    start <= today < end,
+                ),
             )
         )
 

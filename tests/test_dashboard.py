@@ -485,7 +485,7 @@ def test_health_metric_week_and_similar_run_links_use_local_activity_types(tmp_p
         assert "Weekly training" not in request(server, "/")[2]
         week = request(server, "/weeks/2026-11-30")[2]
         assert "By sport" in week and "/activities/103" in week and "/runs/100" in week
-        assert "80.0 (1/1)" in week and "37.0 (1/1)" in week
+        assert "80.0 pts · 1 of 1 scored" in week and "37.0 pts · 1 of 1 scored" in week
         run = request(server, "/runs/100")[2]
         assert "Similar runs" in run and "/runs/101" in run and "/runs/102" not in run
         assert "80 points" in run
@@ -641,6 +641,63 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
         assert health.is_file() and (health, health.stat().st_mtime_ns) in dashboard_requests(
             tmp_path
         )
+
+
+def test_training_load_shows_personal_run_rating_and_comparable_periods(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 2, 11, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.set_meta("initialized", str(now.timestamp()))
+            for activity_id, (day, score) in enumerate(
+                [
+                    ("2026-09-28T07:00:00+00:00", 30),
+                    ("2026-10-01T07:00:00+00:00", 50),
+                    ("2026-11-02T07:00:00+00:00", 70),
+                    ("2026-11-09T07:00:00+00:00", 60),
+                    ("2026-11-10T07:00:00+00:00", 65),
+                    ("2026-11-11T19:00:00+00:00", 100),
+                    ("2026-11-16T07:00:00+00:00", 55),
+                    ("2026-11-17T07:00:00+00:00", 85),
+                    ("2026-12-02T07:00:00+00:00", 225.3),
+                ],
+                start=1,
+            ):
+                store.discover(
+                    Run(
+                        activity_id,
+                        "running",
+                        datetime.fromisoformat(day),
+                        {"activity_training_load": score},
+                    ),
+                    now.timestamp(),
+                )
+            # A walk without a load score makes this earlier week ineligible for a baseline.
+            store.discover_activity(
+                Activity(20, "walking", datetime(2026, 11, 23, 8, tzinfo=UTC), {}),
+                now.timestamp(),
+            )
+            store.discover_activity(
+                Activity(21, "walking", datetime(2026, 11, 3, 8, tzinfo=UTC), {}),
+                now.timestamp(),
+            )
+        week = request(server, "/summary")[2]
+        assert "225.3 pts · 1 of 1 scored" in week
+        assert "Training load comparison" in week and "same elapsed calendar days" in week
+        assert "132.5 points across 2 prior periods" in week
+        assert '<span class="load-level">Very high</span>' in week
+        assert "/summary?period=week&amp;date=2026-11-16" in week
+        month = request(server, "/summary?period=month&date=2026-12-02")[2]
+        assert (
+            "60.0 points across 2 prior periods" in month
+            and "November 2026" in month
+            and "October 2026" in month
+        )
+        detail = request(server, "/runs/9")[2]
+        assert "Very high" in detail and "8 prior scored runs in 90 days" in detail
+        day = request(server, "/summary?period=day&date=2026-11-23")[2]
+        assert "No load scores are saved for the selected period." in day
+        assert "0 of 1 scored" in day and "Limited coverage" in day
 
 
 def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):

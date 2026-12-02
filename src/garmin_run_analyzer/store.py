@@ -492,16 +492,27 @@ class Store:
         return self.db.execute(
             """SELECT json_extract(metrics, '$.timer_s') AS timer_s,
                       json_extract(metrics, '$.distance_m') AS running_distance_m, 1 AS is_run,
-                      json_extract(metrics, '$.activity_training_load') AS activity_training_load
+                      json_extract(metrics, '$.activity_training_load') AS activity_training_load,
+                      started
                FROM activities
                WHERE kind!='pruned' AND started>=? AND started<?
                UNION ALL
                SELECT COALESCE(json_extract(payload, '$.metrics.timer_s'), json_extract(metrics, '$.timer_s')),
                       NULL, 0, COALESCE(json_extract(payload, '$.metrics.activity_training_load'),
-                                       json_extract(metrics, '$.activity_training_load'))
+                                       json_extract(metrics, '$.activity_training_load')), started
                FROM other_activities WHERE started>=? AND started<?""",
             (start, end, start, end),
         ).fetchall()
+
+    def training_history_start(self) -> float | None:
+        started = self.db.execute(
+            """SELECT MIN(started) FROM (
+                   SELECT MIN(started) AS started FROM activities WHERE kind!='pruned'
+                   UNION ALL
+                   SELECT MIN(started) FROM other_activities
+               )"""
+        ).fetchone()[0]
+        return float(started) if started is not None else None
 
     def prune(self, before: float) -> None:
         with self.db:
