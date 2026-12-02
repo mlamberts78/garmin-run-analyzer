@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from errno import EACCES
+from html import unescape
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -125,6 +127,10 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
         detail = request(server, f"/runs/{run.id}")[2]
         assert "Measurements" in detail and "Time series" in detail and "Distance" in detail
         assert "Run timeline" in detail and 'data-track="1"' in detail
+        assert (
+            "chart-tooltip" in detail
+            and "&quot;timezone&quot;:&quot;Europe/Amsterdam&quot;" in detail
+        )
         assert request(server, "/dashboard.js")[0] == 200
         assert request(server, "/dashboard.js", password=False)[0] == 401
         status, headers, data = request(server, f"/runs/{run.id}.json")
@@ -486,6 +492,10 @@ def test_health_metric_week_and_similar_run_links_use_local_activity_types(tmp_p
         health = request(server, "/health?metric=body_battery_latest")[2]
         assert "Latest Body Battery history" in health and "&quot;markers&quot;" in health
         assert "/activities/103" in health and "72 / 100" in health
+        intraday = json.loads(unescape(re.findall(r'data-health-chart="([^"]+)"', health)[-1]))
+        index = intraday["points"].index(72)
+        assert intraday["timestamps"][index] == (now - timedelta(hours=4)).isoformat()
+        assert intraday["timezone"] == "Europe/Amsterdam"
         form = {"csrf": server.csrf}
         assert (
             request(server, "/runs/100/analysis", body=form, origin="http://outside.invalid")[0]
@@ -497,6 +507,34 @@ def test_health_metric_week_and_similar_run_links_use_local_activity_types(tmp_p
             tmp_path
         )
         assert "Analysis queued" in request(server, "/runs/100")[2]
+
+
+def test_sparse_health_chart_keeps_missing_dates_and_links(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.save_health(
+                [
+                    (
+                        "Europe/Amsterdam",
+                        day,
+                        "vo2_max",
+                        now.timestamp(),
+                        json.dumps(
+                            {"values": {"vo2_max_generic": value}, "timestamps": {}, "series": {}}
+                        ),
+                    )
+                    for day, value in (("2026-12-01", 49.6), ("2026-12-03", 49.7))
+                ]
+            )
+        page = request(server, "/health?date=2026-12-03&days=7&metric=vo2_max_generic")[2]
+        data = json.loads(unescape(re.search(r'data-health-chart="([^"]+)"', page)[1]))
+        assert data["points"][-3:] == [49.6, None, 49.7]
+        assert data["links"][-1] == "/health?date=2026-12-03&days=7&metric=vo2_max_generic"
+        assert data["unit"] == "mL/kg/min"
+        assert "Dashes between points span dates without a reading." in page
+        assert 'tabindex="0"' in page and 'aria-live="polite"' in page
 
 
 def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp_path, monkeypatch):

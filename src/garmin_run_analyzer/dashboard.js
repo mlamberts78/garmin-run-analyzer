@@ -6,11 +6,33 @@ function clockLabel(seconds) {
   return `${minutes}:${String(whole % 60).padStart(2, "0")}`;
 }
 
+function dateTimeFormat(timeZone) {
+  return new Intl.DateTimeFormat("en-GB", {
+    day: "numeric", month: "short", year: "numeric",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", timeZoneName: "short", timeZone,
+  });
+}
+
+function showTooltip(canvas, message, x = 0) {
+  const tooltip = canvas.nextElementSibling;
+  tooltip.hidden = message === null;
+  if (message === null) return;
+  if (tooltip.textContent !== message) tooltip.textContent = message;
+  const width = canvas.clientWidth;
+  const tooltipWidth = tooltip.offsetWidth;
+  const side = x > width / 2 ? x - tooltipWidth - 8 : x + 8;
+  tooltip.style.left = `${Math.max(0, Math.min(side, width - tooltipWidth))}px`;
+}
+
 for (const timeline of document.querySelectorAll("[data-timeline]")) {
-  const { interval, points, laps } = JSON.parse(timeline.dataset.timeline);
+  const { interval, points, laps, start, timezone } = JSON.parse(timeline.dataset.timeline);
   const output = timeline.querySelector("output");
+  const instructions = output.textContent;
   const tracks = Array.from(timeline.querySelectorAll("canvas"));
   const colors = ["", "#74efbf", "#f4a8ab", "#ffda8f"];
+  const names = ["", "Pace", "Heart rate", "Power"];
+  const timestamp = dateTimeFormat(timezone);
+  const origin = Date.parse(start);
   const end = points.at(-1)[0] + interval;
   const margin = { left: 50, right: 12, top: 10, bottom: 23 };
   let selected = null;
@@ -102,34 +124,70 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
     }
   }
 
-  function select(seconds) {
-    selected = Math.max(0, Math.min(end, seconds));
-    const sample = points.findLast((point) => point[0] <= selected);
-    if (!sample || selected >= sample[0] + interval) {
-      output.textContent = `${clockLabel(selected)} · No samples recorded`;
-    } else {
-      const values = tracks.map((canvas) => {
-        const track = Number(canvas.dataset.track);
-        const name = ["", "Pace", "Heart rate", "Power"][track];
-        return `${name} ${label(track, sample[track])}`;
-      });
-      output.textContent = `${clockLabel(sample[0])} · ${values.join(" · ")}`;
+  function select(canvas, seconds) {
+    const position = Math.max(0, Math.min(end, Math.round(seconds)));
+    const sample = points.findLast((point) => point[0] <= position);
+    const recorded = sample && position < sample[0] + interval;
+    const offset = recorded ? sample[0] : position;
+    const when = `${timestamp.format(origin + offset * 1000)} · ${clockLabel(offset)} elapsed`;
+    const track = Number(canvas.dataset.track);
+    const detail = recorded ? `${names[track]}: ${label(track, sample[track])}` : "No samples recorded";
+    if (selected !== offset) {
+      selected = offset;
+      tracks.forEach(draw);
+      output.textContent = recorded
+        ? `${when} · ${tracks.map((view) => {
+          const index = Number(view.dataset.track);
+          return `${names[index]} ${label(index, sample[index])}`;
+        }).join(" · ")}`
+        : `${when} · ${detail}`;
     }
+    const x = margin.left + (canvas.clientWidth - margin.left - margin.right) * offset / end;
+    for (const view of tracks) {
+      if (view !== canvas) showTooltip(view, null);
+    }
+    showTooltip(canvas, `${when}\n${detail}`, x);
+  }
+
+  function clear(canvas) {
+    showTooltip(canvas, null);
+    if (selected === null) return;
+    selected = null;
+    output.textContent = instructions;
     tracks.forEach(draw);
   }
 
   for (const canvas of tracks) {
-    canvas.addEventListener("pointermove", (event) => {
+    function inspect(event) {
       const bounds = canvas.getBoundingClientRect();
       const fraction = (event.clientX - bounds.left - margin.left)
         / (bounds.width - margin.left - margin.right);
-      select(end * fraction);
+      select(canvas, end * fraction);
+    }
+    canvas.addEventListener("pointermove", (event) => {
+      if (event.pointerType !== "touch") inspect(event);
     });
+    canvas.addEventListener("pointerup", (event) => {
+      if (event.pointerType === "touch") inspect(event);
+    });
+    canvas.addEventListener("pointerleave", (event) => {
+      if (event.pointerType !== "touch") clear(canvas);
+    });
+    canvas.addEventListener("focus", () => select(canvas, selected ?? points[0][0]));
+    canvas.addEventListener("blur", () => clear(canvas));
     canvas.addEventListener("keydown", (event) => {
-      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      if (event.key === "Escape") {
+        clear(canvas);
+        return;
+      }
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();
-      const direction = event.key === "ArrowRight" ? 1 : -1;
-      select(selected === null ? points[0][0] : selected + direction * interval);
+      if (event.key === "Home" || event.key === "End") {
+        select(canvas, event.key === "Home" ? points[0][0] : points.at(-1)[0]);
+      } else {
+        const direction = event.key === "ArrowRight" ? 1 : -1;
+        select(canvas, selected === null ? points[0][0] : selected + direction * interval);
+      }
     });
   }
   timeline.hidden = false;
@@ -137,32 +195,74 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
 }
 
 for (const chart of document.querySelectorAll("[data-health-chart]")) {
-  const { points, start, end, links = [], overlays = [], markers = [], stacks = [] } = JSON.parse(chart.dataset.healthChart);
+  const {
+    points, label, unit, start, end, timestamps, timezone,
+    links = [], overlays = [], overlayLabels = [], markers = [], stacks = [],
+  } = JSON.parse(chart.dataset.healthChart);
   const canvas = chart.querySelector("canvas");
   const context = canvas?.getContext("2d");
   if (!context) continue;
   const readings = [points, ...overlays].flat().filter((point) => point !== null);
+  const indices = points.flatMap((value, index) =>
+    value !== null || overlays.some((series) => series[index] !== null) ? [index] : []);
+  if (!indices.length) continue;
   const low = stacks.length ? 0 : Math.min(...readings);
   const high = Math.max(...readings);
   const padding = Math.max(0.1, (high - low) * 0.1);
+  const left = 44;
+  const rightMargin = 10;
+  const steps = Math.max(1, points.length - 1);
+  const date = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" });
+  const timestamp = timestamps ? dateTimeFormat(timezone) : null;
+  const startDay = timestamps ? null : Date.parse(`${start}T00:00:00Z`);
+  const number = new Intl.NumberFormat("en-GB", { maximumFractionDigits: 2, useGrouping: false });
+  const phases = ["Deep", "Light", "REM", "Awake"];
+  let selected = null;
+  let touchSelection = null;
+
+  function plotX(index, width) {
+    return left + (width - left - rightMargin) * index / steps;
+  }
+
+  function readingLabel(value) {
+    if (unit === "h") {
+      const minutes = Math.round(value * 60);
+      return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+    }
+    return unit ? `${number.format(value)} ${unit}` : number.format(value);
+  }
+
+  function tooltipText(index) {
+    const when = timestamp
+      ? timestamp.format(Date.parse(timestamps[index]))
+      : date.format(startDay + index * 86400000);
+    if (stacks.length) {
+      return [when, ...stacks[index].map((value, phase) => `${phases[phase]}: ${readingLabel(value)}`)].join("\n");
+    }
+    const values = points[index] === null ? [] : [`${label}: ${readingLabel(points[index])}`];
+    overlays.forEach((series, overlay) => {
+      if (series[index] !== null) values.push(`${overlayLabels[overlay]}: ${readingLabel(series[index])}`);
+    });
+    return [when, ...values].join("\n");
+  }
 
   function draw() {
     const { width, height } = canvas.getBoundingClientRect();
+    if (width <= left + rightMargin) return;
     const scale = window.devicePixelRatio || 1;
     canvas.width = Math.round(width * scale);
     canvas.height = Math.round(height * scale);
     context.scale(scale, scale);
-    const left = 34;
     const bottom = height - 24;
-    const right = width - 10;
-    const x = (index) => left + (right - left) * index / Math.max(1, points.length - 1);
+    const right = width - rightMargin;
+    const x = (index) => plotX(index, width);
     const y = (value) => bottom - (bottom - 10) * (value - low + padding) / (high - low + 2 * padding);
     context.font = "11px system-ui, sans-serif";
     context.fillStyle = "#aebfcb";
     context.strokeStyle = "#34434f";
     context.textAlign = "right";
     for (const tick of new Set([low, high])) {
-      context.fillText(String(tick), left - 5, y(tick) + 4);
+      context.fillText(number.format(tick), left - 5, y(tick) + 4);
       context.beginPath();
       context.moveTo(left, y(tick));
       context.lineTo(right, y(tick));
@@ -181,19 +281,22 @@ for (const chart of document.querySelectorAll("[data-health-chart]")) {
       context.lineTo(x(index), bottom);
       context.stroke();
     }
-    function plot(values, color, dashed, showPoints) {
+    function plot(values, color, baseline, showPoints) {
       context.strokeStyle = color;
       context.fillStyle = color;
-      context.setLineDash(dashed ? [3, 4] : []);
+      let previous = null;
       values.forEach((value, index) => {
         if (value === null) return;
-        if (index > 0 && values[index - 1] !== null) {
+        if (previous !== null && (!timestamps || index - previous === 1)) {
+          const gap = index - previous > 1;
+          context.setLineDash(gap ? [2, 4] : baseline ? [5, 3] : []);
           context.beginPath();
-          context.moveTo(x(index - 1), y(values[index - 1]));
+          context.moveTo(x(previous), y(values[previous]));
           context.lineTo(x(index), y(value));
           context.stroke();
         }
         if (showPoints) context.fillRect(x(index) - 1.5, y(value) - 1.5, 3, 3);
+        previous = index;
       });
     }
     overlays.forEach((values, index) => plot(values, index === 0 ? "#ffda8f" : "#7994a6", index !== 0, false));
@@ -212,22 +315,88 @@ for (const chart of document.querySelectorAll("[data-health-chart]")) {
     } else {
       plot(points, "#74efbf", false, true);
     }
+    if (selected !== null) {
+      const cursor = x(selected);
+      context.setLineDash([]);
+      context.strokeStyle = "#eef4f7";
+      context.beginPath();
+      context.moveTo(cursor, 9);
+      context.lineTo(cursor, bottom);
+      context.stroke();
+      if (points[selected] !== null && !stacks.length) {
+        context.fillStyle = "#eef4f7";
+        context.beginPath();
+        context.arc(cursor, y(points[selected]), 3, 0, Math.PI * 2);
+        context.fill();
+      }
+      showTooltip(canvas, tooltipText(selected), cursor);
+    }
   }
 
-  if (links.length || markers.length) {
-    canvas.classList.add("clickable-chart");
-    canvas.addEventListener("click", (event) => {
-      const bounds = canvas.getBoundingClientRect();
-      const index = (event.clientX - bounds.left - 34) * (points.length - 1) / (bounds.width - 44);
-      if (markers.length) {
-        const marker = markers.find(([position]) => Math.abs(position - index) < 8 * points.length / (bounds.width - 44));
-        if (marker) window.location.assign(marker[1]);
-      } else {
-        const selected = Math.round(index);
-        if (links[selected] && points[selected] !== null) window.location.assign(links[selected]);
-      }
-    });
+  function inspect(index) {
+    if (selected === index) return;
+    selected = index;
+    if (index === null) showTooltip(canvas, null);
+    draw();
   }
+
+  function hit(event) {
+    const bounds = canvas.getBoundingClientRect();
+    const offset = event.clientX - bounds.left;
+    let index = null;
+    let distance = 13;
+    for (const point of indices) {
+      const separation = Math.abs(plotX(point, bounds.width) - offset);
+      if (separation < distance) {
+        index = point;
+        distance = separation;
+      }
+    }
+    const marker = markers.find(([position]) => Math.abs(plotX(position, bounds.width) - offset) < 8);
+    return { index, link: marker?.[1] ?? links[index] };
+  }
+
+  if (links.length || markers.length) canvas.classList.add("clickable-chart");
+  canvas.addEventListener("pointermove", (event) => {
+    if (event.pointerType === "touch") return;
+    touchSelection = null;
+    inspect(hit(event).index);
+  });
+  canvas.addEventListener("pointerleave", (event) => {
+    if (event.pointerType !== "touch") inspect(null);
+  });
+  canvas.addEventListener("pointerup", (event) => {
+    if (event.button !== 0) return;
+    const { index, link } = hit(event);
+    if (event.pointerType === "touch" && index !== null && touchSelection !== index) {
+      touchSelection = index;
+      inspect(index);
+      return;
+    }
+    if (link) window.location.assign(link);
+  });
+  canvas.addEventListener("focus", () => inspect(selected ?? indices[0]));
+  canvas.addEventListener("blur", () => {
+    touchSelection = null;
+    inspect(null);
+  });
+  canvas.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      touchSelection = null;
+      inspect(null);
+    } else if (event.key === "Enter" && selected !== null && links[selected]) {
+      window.location.assign(links[selected]);
+    } else if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+      event.preventDefault();
+      if (event.key === "Home" || event.key === "End") {
+        inspect(indices.at(event.key === "Home" ? 0 : -1));
+      } else {
+        const direction = event.key === "ArrowRight" ? 1 : -1;
+        const current = indices.indexOf(selected);
+        inspect(indices[Math.max(0, Math.min(indices.length - 1, current + direction))]);
+      }
+    }
+  });
 
   chart.hidden = false;
   draw();

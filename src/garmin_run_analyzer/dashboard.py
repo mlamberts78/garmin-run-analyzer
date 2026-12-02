@@ -417,7 +417,21 @@ def health_url(day: date, days: int, metric: str = "") -> str:
 
 def health_chart(label: str, unit: str, data: dict[str, Any], link: str = "") -> str:
     title = f'<a href="{text(link)}">{text(label)}</a>' if link else text(label)
-    return f'<div class="chart" data-health-chart="{text(compact(data))}" hidden><h3>{title} <span class="muted">{text(unit)}</span></h3><canvas aria-hidden="true"></canvas></div>'
+    chart = text(compact({"label": label, "unit": unit, **data}))
+    instruction = "Use arrow keys to inspect readings."
+    if data.get("links"):
+        instruction += " Press Enter to open the selected date."
+    return f'''<div class="chart" data-health-chart="{chart}" hidden><h3>{title} <span class="muted">{text(unit)}</span></h3>
+<div class="chart-frame"><canvas tabindex="0" aria-label="{text(label)}. {instruction}"></canvas>
+<output class="chart-tooltip" aria-live="polite" hidden></output></div></div>'''
+
+
+def reading_gap(points: list[float | None]) -> bool:
+    observed = [index for index, value in enumerate(points) if value is not None]
+    return bool(observed and observed[-1] - observed[0] + 1 > len(observed))
+
+
+GAP_NOTE = '<p class="muted chart-note">Dashes between points span dates without a reading.</p>'
 
 
 def daily_timeline(
@@ -432,10 +446,12 @@ def daily_timeline(
         (datetime.combine(day + timedelta(days=1), time.min, zone).timestamp() - start) // 300
     )
     points: list[float | None] = [None] * bins
+    timestamps: list[str | None] = [None] * bins
     for when, value in readings["points"]:
         index = int((parse_time(when).timestamp() - start) // 300)
         if 0 <= index < bins:
             points[index] = value
+            timestamps[index] = when
     if not any(point is not None for point in points):
         return '<p class="muted">No timestamped readings are saved for this date.</p>'
     markers = [
@@ -452,6 +468,8 @@ def daily_timeline(
             "points": points,
             "start": "00:00",
             "end": "24:00",
+            "timestamps": timestamps,
+            "timezone": zone.key,
             "markers": markers,
         },
     )
@@ -476,7 +494,7 @@ def health_metric_detail(
         for row in history.values()
     ]
     chart = ""
-    note = ""
+    note = GAP_NOTE if reading_gap(points) else ""
     if any(point is not None for point in points):
         data: dict[str, Any] = {
             "points": points,
@@ -493,7 +511,8 @@ def health_metric_detail(
                     "hrv_baseline_balanced_high",
                 )
             ]
-            note = '<p class="muted">Gold shows the 7-day HRV average. Dashed lines show Garmin’s personal baseline.</p>'
+            data["overlayLabels"] = ["7-day HRV average", "Baseline low", "Baseline high"]
+            note += '<p class="muted chart-note">Gold shows the 7-day HRV average. Blue-gray lines show Garmin’s personal baseline.</p>'
         chart = health_chart(label, unit, data)
     keys = [metric]
     if metric == "resting_heart_rate":
@@ -501,6 +520,8 @@ def health_metric_detail(
         keys.append(summary_key)
         summary_points = [row.get(summary_key) for row in history.values()]
         if any(value is not None for value in summary_points):
+            if not note and reading_gap(summary_points):
+                note = GAP_NOTE
             chart += health_chart(
                 HEALTH_LABELS[summary_key],
                 "bpm",
@@ -765,9 +786,11 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
         panels = f'<div class="panel empty"><p>{message}</p></div>'
 
     charts = ""
+    has_gaps = False
     for key, label, unit, divisor in HEALTH_TRENDS:
         points = [round(row[key] / divisor, 2) if key in row else None for row in history.values()]
         if any(value is not None for value in points):
+            has_gaps |= reading_gap(points)
             charts += health_chart(
                 label,
                 unit,
@@ -813,6 +836,7 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
             rows,
         )
         trends = f"""<section class="panel"><h2>Trends</h2><div class="health-charts">{charts}</div>
+{GAP_NOTE if has_gaps else ""}
 <details{" open" if not charts else ""}><summary>Daily readings</summary>{readings}</details></section>
 """
 
@@ -1005,6 +1029,12 @@ def weekly_overview(store: Store, zone: ZoneInfo) -> str:
 <p class="muted">Select a week to see the time in each heart rate zone.</p></section>"""
 
 
+def zone_meter(label: str, seconds: float, total: float) -> str:
+    share = 100 * seconds / total
+    description = text(f"{label} · {duration(seconds)} · {share:.1f}% of recorded time")
+    return f'<meter min="0" max="100" value="{share:.2f}" aria-label="{description}" title="{description}"></meter> {share:.0f}%'
+
+
 def zone_summary(
     activities: list[sqlite3.Row],
     pending: int,
@@ -1041,7 +1071,7 @@ def zone_summary(
             (
                 label,
                 duration(seconds),
-                f'<meter min="0" max="100" value="{100 * seconds / sum(total):.2f}"></meter> {100 * seconds / sum(total):.0f}%',
+                zone_meter(label, seconds, sum(total)),
             )
             for label, seconds in zip(ZONE_LABELS, total)
         ]
@@ -1402,7 +1432,9 @@ def training_panel(
                 "Below zone 1" if index == 0 else f"Zone {index}",
                 text(label),
                 duration(seconds[index]),
-                f'<meter min="0" max="100" value="{100 * seconds[index] / total:.2f}"></meter> {100 * seconds[index] / total:.0f}%',
+                zone_meter(
+                    "Below zone 1" if index == 0 else f"Zone {index}", seconds[index], total
+                ),
             )
             for index, label in enumerate(labels)
         ]
@@ -1517,7 +1549,7 @@ def activity_detail(
     recordings = ""
     if report:
         recordings = (
-            timeline(report, running=False)
+            timeline(report, start, zone, running=False)
             + lap_panel(report)
             + recording_table(report, running=False)
         )
@@ -1536,7 +1568,7 @@ def activity_detail(
     )
 
 
-def timeline(payload: dict[str, Any], *, running: bool = True) -> str:
+def timeline(payload: dict[str, Any], start: str, zone: ZoneInfo, *, running: bool = True) -> str:
     series = payload["time_series"]
     points = []
     for row in series["bins"]:
@@ -1551,8 +1583,9 @@ def timeline(payload: dict[str, Any], *, running: bool = True) -> str:
         )
     tracks = ((1, "Pace", "min/km"), (2, "Heart rate", "bpm"), (3, "Power", "W"))
     plots = "".join(
-        f'<div class="chart"><h3>{label} <span class="muted">{unit}</span></h3>'
-        f'<canvas data-track="{index}" tabindex="0" aria-label="{label} over time, use arrow keys to explore"></canvas></div>'
+        f'<div class="chart"><h3>{label} <span class="muted">{unit}</span></h3><div class="chart-frame">'
+        f'<canvas data-track="{index}" tabindex="0" aria-label="{label} over time, use arrow keys to explore"></canvas>'
+        '<output class="chart-tooltip" aria-hidden="true" hidden></output></div></div>'
         for index, label, unit in tracks
         if any(point[index] is not None for point in points)
     )
@@ -1562,6 +1595,8 @@ def timeline(payload: dict[str, Any], *, running: bool = True) -> str:
         compact(
             {
                 "interval": series["bin_s"],
+                "start": start,
+                "timezone": zone.key,
                 "points": points,
                 "laps": [lap["offset_s"] for lap in payload["laps"]],
             }
@@ -1571,7 +1606,7 @@ def timeline(payload: dict[str, Any], *, running: bool = True) -> str:
     title = "Run timeline" if running else "Activity timeline"
     return f'''<section class="panel timeline" data-timeline="{data}" hidden>
 <h2>{title}</h2><p class="muted">{series["bin_s"]}-second recording bins.{lap_note}</p>
-<output class="timeline-value" aria-live="polite">Point at a chart or use the arrow keys to inspect a sample.</output>
+<output class="timeline-value" aria-live="polite">Point at a chart, tap it or use the arrow keys to inspect a sample.</output>
 {plots}</section><script src="/dashboard.js" defer></script>'''
 
 
@@ -1742,7 +1777,7 @@ def run_detail(
 <a class="button secondary" href="/health?date={parse_time(payload["start_time"]).astimezone(zone).date().isoformat()}">Health on this day</a>
 <a class="button secondary" href="/runs/{run_id}.json">Download JSON</a></div></div>{warnings}{import_status}
 <section class="panel"><h2>Measurements</h2><dl class="metrics">{summary}</dl></section>
-{timeline(payload)}{trend_view}<section class="panel"><h2>Previous training volume</h2>{table(("Days", "Runs", "Distance", "Timer"), history)}{comparison_view}</section>
+{timeline(payload, payload["start_time"], zone)}{trend_view}<section class="panel"><h2>Previous training volume</h2>{table(("Days", "Runs", "Distance", "Timer"), history)}{comparison_view}</section>
 {comparisons}{training}{lap_panel(payload)}{recording_table(payload)}""",
     )
 

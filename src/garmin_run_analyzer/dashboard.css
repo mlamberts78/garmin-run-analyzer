@@ -50,7 +50,27 @@ h2 { margin-bottom: 0.9rem; }
 .timeline h2 { margin-bottom: 0.4rem; }
 .timeline-value { display: block; min-height: 1.6rem; margin-top: 0.55rem; color: var(--accent); }
 .chart h3 { font-size: 0.95rem; margin-block: 0.8rem 0.25rem; }
-.chart canvas { display: block; height: 8rem; width: 100%; }
+.chart-note { margin-block: 0.2rem 0.7rem; font-size: 0.875rem; }
+.chart-frame { position: relative; }
+.chart canvas { display: block; height: 8rem; width: 100%; touch-action: pan-y; }
+.chart-tooltip {
+  position: absolute;
+  top: 0;
+  z-index: 1;
+  width: max-content;
+  max-width: 100%;
+  padding: 0.35rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  background: #101b24;
+  color: #eef4f7;
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  white-space: pre-line;
+  pointer-events: none;
+}
+.chart-tooltip[hidden] { display: none; }
 .clickable-chart { cursor: pointer; }
 .activity h2 { margin-bottom: 0.5rem; }
 .import-tools { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.25rem; }
