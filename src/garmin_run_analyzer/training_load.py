@@ -7,7 +7,9 @@ from statistics import median
 
 RUN_LOAD_DAYS = 90
 MIN_RUN_SCORES = 8
-LOAD_HISTORY_PERIODS = {"day": 14, "week": 6, "month": 6}
+VISIBLE_LOAD_PERIODS = {"day": 14, "week": 6, "month": 6}
+RECOVERY_BASELINE_DAYS = 28
+MIN_RECOVERY_BASELINE = 7
 type RunScore = tuple[float, float]
 
 
@@ -35,6 +37,44 @@ class RunLoadComparison:
     count: int
 
 
+def load_change_percent(points: float, reference: float) -> float | None:
+    return round(100 * (points - reference) / reference, 1) if reference else None
+
+
+def load_level(points: float, reference: float) -> str | None:
+    change = load_change_percent(points, reference)
+    if change is None:
+        return "Typical" if points == 0 else None
+    if change < -25:
+        return "Low"
+    if change < 25:
+        return "Typical"
+    return "High" if change < 60 else "Very high"
+
+
+@dataclass(frozen=True)
+class RecoveryComparison:
+    value: float
+    typical: float
+    samples: int
+
+
+def compare_recovery(current: float | None, prior: list[float]) -> RecoveryComparison | None:
+    if current is None or len(prior) < MIN_RECOVERY_BASELINE:
+        return None
+    return RecoveryComparison(current, median(prior), len(prior))
+
+
+def load_advice(level: str | None, flags: int, checked: int) -> str:
+    if (level in {"High", "Very high"} and flags >= 2) or (level == "Very high" and flags):
+        return "prioritize"
+    if level in {"High", "Very high"} or flags:
+        return "monitor"
+    if level is None or checked < 2:
+        return "unknown"
+    return "steady" if level == "Typical" else "light"
+
+
 def compare_run_load(
     points: float, started: float, history: Iterable[RunScore]
 ) -> RunLoadComparison:
@@ -43,19 +83,8 @@ def compare_run_load(
     count = len(baseline)
     if count < MIN_RUN_SCORES:
         return RunLoadComparison(None, None, count)
-    rank = (
-        sum(score < points for score in baseline) + 0.5 * sum(score == points for score in baseline)
-    ) / count
-    level = (
-        "Low"
-        if rank < 0.25
-        else "Typical"
-        if rank < 0.75
-        else "High"
-        if rank < 0.9
-        else "Very high"
-    )
-    return RunLoadComparison(level, median(baseline), count)
+    typical = median(baseline)
+    return RunLoadComparison(load_level(points, typical), typical, count)
 
 
 @dataclass(frozen=True)
@@ -66,7 +95,7 @@ class LoadWindow:
 
 
 def load_windows(
-    period: str, start: date, end: date, now: datetime
+    period: str, start: date, end: date, now: datetime, first_saved: date | None = None
 ) -> tuple[LoadWindow, list[LoadWindow]]:
     zone = now.tzinfo
     end_time = datetime.combine(end, time.min, zone)
@@ -77,9 +106,7 @@ def load_windows(
     previous = []
     boundary = start
     elapsed_days = (now.date() - start).days
-    for _ in range(LOAD_HISTORY_PERIODS[period]):
-        if boundary == date.min:
-            break
+    while first_saved is not None and boundary > first_saved:
         last_day = boundary - timedelta(days=1)
         if period == "month":
             first = last_day.replace(day=1)

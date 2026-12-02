@@ -96,11 +96,11 @@ def test_training_shows_upcoming_calendar_entries_to_authenticated_users(tmp_pat
     url = "https://connect.garmin.com/modern/calendar/export/synthetic-calendar-token"
     with configure(tmp_path, monkeypatch, calendar_url=url) as server:
         assert request(server, "/summary", password=False)[0] == 401
-        assert "Upcoming Garmin workouts" not in request(server, "/summary?date=2026-11-20")[2]
+        assert "Geplande Garmin-trainingen" not in request(server, "/summary?date=2026-11-20")[2]
         assert calls == []
         code, _, page = request(server, "/summary")
-        assert code == 200 and "Upcoming Garmin workouts" in page
-        assert "2026-12-02</td><td>&lt;em&gt;Threshold&lt;/em&gt;" in page
+        assert code == 200 and "Geplande Garmin-trainingen" in page
+        assert "2 december 2026</td><td>&lt;em&gt;Threshold&lt;/em&gt;" in page
         assert url not in page and "Private notes" not in page
         assert request(server, "/summary")[0] == 200 and calls == [url]
 
@@ -113,7 +113,7 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
         assert request(server, "/", host="invalid/host")[0] == 400
         assert request(server, "/", host="marc-rocky:2000", password=False)[0] == 401
         assert request(server, "/", host="192.168.1.20:2000")[0] == 200
-        assert "Bootstrap required" in request(server, "/status")[2]
+        assert "Eerste import vereist" in request(server, "/status")[2]
         with open_store(tmp_path, write=True) as store:
             with store.db:
                 store.set_meta("initialized", str(START.timestamp()))
@@ -122,11 +122,12 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
             store.export_pending()
         status, headers, overview = request(server, "/")
         assert status == 200 and "Cache-Control: no-store" in headers
-        assert f"/runs/{run.id}" in overview and "Import history or fetch details" in overview
-        assert "Healthy" in request(server, "/status")[2]
+        assert '<html lang="nl">' in overview and "Gegevens van Garmin." in overview
+        assert f"/runs/{run.id}" in overview and "Geschiedenis importeren of details" in overview
+        assert "Werkt normaal" in request(server, "/status")[2]
         detail = request(server, f"/runs/{run.id}")[2]
-        assert "Measurements" in detail and "Time series" in detail and "Distance" in detail
-        assert "Run timeline" in detail and 'data-track="1"' in detail
+        assert "Metingen" in detail and "Meetreeks" in detail and "Afstand" in detail
+        assert "Tijdlijn hardlooptraining" in detail and 'data-track="1"' in detail
         assert (
             "chart-tooltip" in detail
             and "&quot;timezone&quot;:&quot;Europe/Amsterdam&quot;" in detail
@@ -161,8 +162,8 @@ def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypat
             store.export_pending()
         _, headers, page = request(server, "/")
         assert "Referrer-Policy: same-origin" in headers
-        assert "Summary only" in page
-        assert "Fetch run details (1)" in request(server, "/status")[2]
+        assert "Alleen samenvatting" in page
+        assert "Loopdetails ophalen (1)" in request(server, "/status")[2]
         form = {"csrf": server.csrf}
         assert request(server, "/enrich", password=False, body=form)[0] == 401
         assert request(server, "/enrich", body=form, origin="null")[0] == 403
@@ -171,8 +172,8 @@ def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypat
         with process_lock(tmp_path / ".worker.lock"):
             code, headers, _ = request(server, "/enrich", body=form)
         assert code == 303 and "Location: /status?details=queued" in headers
-        assert "Details queued" in request(server, "/status?details=queued")[2]
-        assert "Historical details requested" in request(server, "/status")[2]
+        assert "Details in wachtrij" in request(server, "/status?details=queued")[2]
+        assert "Details van oudere activiteiten aangevraagd" in request(server, "/status")[2]
         assert json.loads(request(server, f"/runs/{run.id}.json")[2]) == sample
         assert "Location: /status?details=queued" in request(server, "/enrich", body=form)[1]
         assert (tmp_path / ENRICHMENT_REQUEST).is_file()
@@ -185,9 +186,11 @@ def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypat
                 store.set_meta("listing_error", "garmin_http_429")
                 retry = utcnow() + timedelta(hours=1)
                 store.db.execute("UPDATE activities SET next_attempt=?", (retry.timestamp(),))
-        assert "Historical runs awaiting details: 1" in request(server, "/status")[2]
+        assert (
+            "Oudere hardloopactiviteiten die wachten op details: 1" in request(server, "/status")[2]
+        )
         page = request(server, f"/runs/{run.id}")[2]
-        assert "Historical details queued" in page and "Next attempt after" in page
+        assert "Oudere details staan in de wachtrij" in page and "Volgende poging na" in page
         assert "garmin_http_429" in page
 
 
@@ -220,12 +223,12 @@ def test_dashboard_history_and_filters_with_tunnel_status(tmp_path, monkeypatch)
                 store.finish(run.id, START.timestamp(), sample)
             store.export_pending()
         _, _, page = request(server, "/?quality=full&size=60")
-        assert "MCP tunnel" not in page
+        assert "MCP-tunnel" not in page
         status = request(server, "/status")[2]
-        assert "MCP tunnel" in status and "Ready" in status and "Import history" in status
+        assert "MCP-tunnel" in status and "Gereed" in status and "Geschiedenis importeren" in status
         assert 'name="size"' in page and 'value="60" selected' in page
         assert f"/runs/{run.id}" in page
-        assert "No activities on this page" in request(server, "/?quality=summary")[2]
+        assert "Geen activiteiten op deze pagina" in request(server, "/?quality=summary")[2]
         assert request(server, "/?quality=invalid")[0] == 404
         form = {"csrf": server.csrf, "days": "365"}
         marker = history_request_path(tmp_path, 365)
@@ -235,7 +238,10 @@ def test_dashboard_history_and_filters_with_tunnel_status(tmp_path, monkeypatch)
         assert not marker.exists()
         code, headers, _ = request(server, "/history", body=form)
         assert code == 303 and "Location: /status?history=queued" in headers
-        assert marker.is_file() and "Waiting to import 365 days" in request(server, "/status")[2]
+        assert (
+            marker.is_file()
+            and "Een import van 365 dagen staat in de wachtrij" in request(server, "/status")[2]
+        )
         assert request(server, f"/runs/{run.id}/coach", body={"csrf": server.csrf})[0] == 404
         with open_store(tmp_path, write=True) as store, store.db:
             store.set_meta(
@@ -243,13 +249,13 @@ def test_dashboard_history_and_filters_with_tunnel_status(tmp_path, monkeypatch)
                 json.dumps({"at": START.isoformat(), "days": 365, "added": 1, "error": None}),
             )
         marker.unlink()
-        assert "1 activity added from 365 days" in request(server, "/status")[2]
+        assert "1 activiteit toegevoegd uit 365 dagen" in request(server, "/status")[2]
         (tmp_path / STATUS_FILE).write_text(
             json.dumps(
                 {"state": "ready", "checked_at": (utcnow() - timedelta(minutes=2)).isoformat()}
             )
         )
-        assert "Status expired" in request(server, "/status")[2]
+        assert "Status verlopen" in request(server, "/status")[2]
 
 
 def test_dashboard_labels_run_types_and_shows_other_activities(tmp_path, monkeypatch):
@@ -276,21 +282,21 @@ def test_dashboard_labels_run_types_and_shows_other_activities(tmp_path, monkeyp
                 store.discover_activity(Activity(5, "walking", start, {}), start.timestamp())
             store.export_pending()
         _, _, page = request(server, "/")
-        assert '/runs/1">Run</a>' in page
-        assert '/runs/2">Treadmill run</a>' in page
-        assert '/runs/3">Virtual run</a>' in page
-        assert "<h1>Virtual run</h1>" in request(server, "/runs/3")[2]
-        assert "Recent activities" in page
-        assert '/activities/4">Indoor rowing</a>' in page
-        assert '/activities/5">Walking</a>' in page
+        assert '/runs/1">Hardlopen</a>' in page
+        assert '/runs/2">Hardlopen op de loopband</a>' in page
+        assert '/runs/3">Virtueel hardlopen</a>' in page
+        assert "<h1>Virtueel hardlopen</h1>" in request(server, "/runs/3")[2]
+        assert "Recente activiteiten" in page
+        assert '/activities/4">Binnen roeien</a>' in page
+        assert '/activities/5">Wandelen</a>' in page
         detail = request(server, "/activities/4")[2]
-        assert "27 spm" in detail and "Fetch activity details" in detail
+        assert "27 spm" in detail and "Activiteitsdetails ophalen" in detail
         assert request(server, "/activities/4", password=False)[0] == 401
         code, headers, _ = request(server, "/activities/4/retry", body={"csrf": server.csrf})
         assert code == 303 and "Location: /activities/4" in headers
         assert run_retry_path(tmp_path, 4).is_file()
-        assert "Retry requested" in request(server, "/activities/4")[2]
-        assert "No measurements available" in request(server, "/activities/5")[2]
+        assert "Nieuwe poging aangevraagd" in request(server, "/activities/4")[2]
+        assert "Geen metingen beschikbaar" in request(server, "/activities/5")[2]
         assert "/runs/4" not in page
         assert "/activities/4" not in request(server, "/?quality=full")[2]
         with open_store(tmp_path, write=True) as store, store.db:
@@ -299,7 +305,9 @@ def test_dashboard_labels_run_types_and_shows_other_activities(tmp_path, monkeyp
             store.finish_activity(4, report, (None, None))
         run_retry_path(tmp_path, 4).unlink()
         detail = request(server, "/activities/4")[2]
-        assert "Full report" in detail and "Activity timeline" in detail and "27 spm" in detail
+        assert (
+            "Volledig rapport" in detail and "Tijdlijn activiteit" in detail and "27 spm" in detail
+        )
         assert "/activities/4" in request(server, "/?quality=full")[2]
 
 
@@ -332,7 +340,7 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
     source = SyntheticGarmin()
     with configure(tmp_path, monkeypatch) as server:
         assert request(server, "/health", password=False)[0] == 401
-        assert "initial Garmin import" in request(server, "/health")[2]
+        assert "eerste Garmin-import" in request(server, "/health")[2]
         with open_store(tmp_path, write=True) as store, store.db:
             store.set_meta("initialized", str(now.timestamp()))
             store.save_health(
@@ -349,13 +357,18 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
             )
         code, _, empty = request(server, "/health")
         assert code == 200 and 'value="2026-12-01"' in empty
-        assert "No Garmin measurements" in empty
-        assert "Latest saved weigh-in" in empty and "74.2 kg" in empty and "2026-11-18" in empty
+        assert "geen Garmin-metingen opgeslagen" in empty
+        assert "Laatst opgeslagen weging" in empty and "74,2 kg" in empty and "2026-11-18" in empty
         weight_detail = request(server, "/health?date=2026-11-18&days=7&metric=weight_kg")[2]
-        assert "Weight history" in weight_detail and "All health measurements" in weight_detail
-        assert "Daily readings" not in weight_detail
-        assert "No weigh-in is saved for the selected date." in empty
-        assert "No weigh-in is saved on or before" in request(server, "/health?date=2026-11-17")[2]
+        assert (
+            "Gewicht door de tijd" in weight_detail and "Alle gezondheidsmetingen" in weight_detail
+        )
+        assert "Dagelijkse metingen" not in weight_detail
+        assert "Voor deze datum is geen weging opgeslagen." in empty
+        assert (
+            "Tot en met de gekozen datum is geen weging opgeslagen"
+            in request(server, "/health?date=2026-11-17")[2]
+        )
         assert request(server, "/health?date=2026-12-02")[0] == 400
         form = {"csrf": server.csrf, "date": "2026-12-01", "days": "14"}
         assert request(server, "/health/sync", body=form, origin="http://outside.invalid")[0] == 403
@@ -391,8 +404,11 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
             tmp_path
         )
         queued = request(server, "/health")[2]
-        assert "Health sync queued" in queued and "Health sync status" in queued
-        assert "<td>Body fat</td><td>14</td><td>0</td><td>0</td><td>14</td>" in queued
+        assert (
+            "Gezondheidssynchronisatie staat in de wachtrij" in queued
+            and "Status gezondheidssynchronisatie" in queued
+        )
+        assert "<td>Vetpercentage</td><td>14</td><td>0</td><td>0</td><td>14</td>" in queued
         assert source.calls == []
         with open_store(tmp_path, write=True) as store, process_lock(tmp_path / ".worker.lock"):
             worker = Worker(
@@ -406,22 +422,22 @@ def test_health_dashboard_queues_private_sync_and_reads_shared_health_cache(tmp_
             worker.process_dashboard_requests()
         assert not marker.exists() and len(source.calls) == len(DATASETS)
         coverage = request(server, "/health?date=2026-12-01&days=14")[2]
-        assert "Health sync finished with warnings" in coverage
+        assert "Gezondheidssynchronisatie afgerond met waarschuwingen" in coverage
         assert (
-            "<td>Muscle mass</td><td>14</td><td>1</td><td>12</td><td>0</td><td>0</td><td>1</td>"
+            "<td>Spiermassa</td><td>14</td><td>1</td><td>12</td><td>0</td><td>0</td><td>1</td>"
             in coverage
         )
         _, headers, page = request(server, "/health")
-        assert "Cache-Control: no-store" in headers and "Last check" in page
-        assert "46 ms" in page and "0 steps" in page and "7h 35m" in page
-        assert "73.4 kg" in page and "Weight" in page
-        assert "18.5 %" in page and "32.6 kg" in page
-        assert "Body composition" in page
-        for key, label in (("body_fat_pct", "Body fat"), ("muscle_mass_kg", "Muscle mass")):
+        assert "Cache-Control: no-store" in headers and "Laatste controle" in page
+        assert "46 ms" in page and "0 stappen" in page and "7 u 35 min" in page
+        assert "73,4 kg" in page and "Gewicht" in page
+        assert "18,5 %" in page and "32,6 kg" in page
+        assert "Lichaamssamenstelling" in page
+        for key, label in (("body_fat_pct", "Vetpercentage"), ("muscle_mass_kg", "Spiermassa")):
             assert f"metric={key}" in page
             metric_page = request(server, f"/health?metric={key}")[2]
-            assert f"{label} history" in metric_page and "data-health-chart" in metric_page
-        assert "data-health-chart" in page and "Daily readings" in page
+            assert f"{label} door de tijd" in metric_page and "data-health-chart" in metric_page
+        assert "data-health-chart" in page and "Dagelijkse metingen" in page
         assert len(source.calls) == len(
             DATASETS
         )  # Rendering reads SQLite and makes no Garmin calls.
@@ -482,15 +498,21 @@ def test_health_metric_week_and_similar_run_links_use_local_activity_types(tmp_p
                 )
             store.export_pending()
         assert "/weeks/2026-11-30" in request(server, "/summary")[2]
-        assert "Weekly training" not in request(server, "/")[2]
+        assert "Weekoverzicht" not in request(server, "/")[2]
         week = request(server, "/weeks/2026-11-30")[2]
-        assert "By sport" in week and "/activities/103" in week and "/runs/100" in week
-        assert "80.0 pts · 1 of 1 scored" in week and "37.0 pts · 1 of 1 scored" in week
+        assert "Per sport" in week and "/activities/103" in week and "/runs/100" in week
+        assert (
+            "80,0 punten · 1 van 1 met score" in week and "37,0 punten · 1 van 1 met score" in week
+        )
         run = request(server, "/runs/100")[2]
-        assert "Similar runs" in run and "/runs/101" in run and "/runs/102" not in run
-        assert "80 points" in run
+        assert (
+            "Vergelijkbare hardlooptrainingen" in run
+            and "/runs/101" in run
+            and "/runs/102" not in run
+        )
+        assert "80 punten" in run
         health = request(server, "/health?metric=body_battery_latest")[2]
-        assert "Latest Body Battery history" in health and "&quot;markers&quot;" in health
+        assert "Laatste Body Battery door de tijd" in health and "&quot;markers&quot;" in health
         assert "/activities/103" in health and "72 / 100" in health
         intraday = json.loads(unescape(re.findall(r'data-health-chart="([^"]+)"', health)[-1]))
         index = intraday["points"].index(72)
@@ -506,7 +528,7 @@ def test_health_metric_week_and_similar_run_links_use_local_activity_types(tmp_p
         assert marker.is_file() and (marker, marker.stat().st_mtime_ns) in dashboard_requests(
             tmp_path
         )
-        assert "Analysis queued" in request(server, "/runs/100")[2]
+        assert "Analyse staat in de wachtrij" in request(server, "/runs/100")[2]
 
 
 def test_sparse_health_chart_keeps_missing_dates_and_links(tmp_path, monkeypatch):
@@ -533,7 +555,7 @@ def test_sparse_health_chart_keeps_missing_dates_and_links(tmp_path, monkeypatch
         assert data["points"][-3:] == [49.6, None, 49.7]
         assert data["links"][-1] == "/health?date=2026-12-03&days=7&metric=vo2_max_generic"
         assert data["unit"] == "mL/kg/min"
-        assert "Dashes between points span dates without a reading." in page
+        assert "Stippellijnen verbinden meetpunten over dagen zonder meting." in page
         assert 'tabindex="0"' in page and 'aria-live="polite"' in page
 
 
@@ -605,22 +627,22 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
         month_url = "/summary?period=month&date=2026-11-30"
         week_url = "/weeks/2026-11-30"
         month = request(server, month_url)[2]
-        assert "November 2026" in month and "2 of 2 activities" in month
+        assert "November 2026" in month and "2 van 2 activiteiten" in month
         assert "Zone 2</td><td>3:00" in month and "90 / 110 / 125 / 150 / 170" in month
         assert (
             "/activities/101" in month
             and "/activities/102" in month
             and "/activities/103" not in month
         )
-        assert "45 ms" in month and "1,000 steps" in month and "All health measurements" in month
+        assert "45 ms" in month and "1.000 stappen" in month and "Alle gezondheidsmetingen" in month
         week = request(server, week_url)[2]
         assert (
-            "Week of 2026-11-30" in week
-            and "1 of 2 activities" in week
+            "Week van 30 november 2026" in week
+            and "1 van 2 activiteiten" in week
             and "Zone 2</td><td>1:00" in week
         )
         assert "/activities/103" in week and "/activities/101" not in week
-        assert "60 ms" in week and "Daily training totals" in week
+        assert "60 ms" in week and "Dagelijkse trainingstotalen" in week
         day = request(server, "/summary?period=day&date=2026-12-01")[2]
         assert "/activities/103" in day and "/activities/102" not in day and "70 ms" in day
         assert request(server, month_url, password=False)[0] == 401
@@ -682,22 +704,50 @@ def test_training_load_shows_personal_run_rating_and_comparable_periods(tmp_path
                 now.timestamp(),
             )
         week = request(server, "/summary")[2]
-        assert "225.3 pts · 1 of 1 scored" in week
-        assert "Training load comparison" in week and "same elapsed calendar days" in week
-        assert "132.5 points across 2 prior periods" in week
-        assert '<span class="load-level">Very high</span>' in week
+        assert "225,3 punten · 1 van 1 met score" in week
+        assert "Vergelijking trainingsbelasting" in week and "dag 3 om 12:00" in week
+        assert "125,0 punten, gebaseerd op 3 eerdere periodes" in week
+        assert '<span class="load-level load-very-high">Zeer hoog</span>' in week
+        assert '<span class="load-level load-low">Laag</span>' in week and "Meer periodes" in week
+        assert "advice-monitor" in week and "3 van de 3 herstelsignalen" in week
+        assert "93,8–156,2 punten" in week
+        assert "/summary?period=week&amp;date=2026-09-28" in week
         assert "/summary?period=week&amp;date=2026-11-16" in week
         month = request(server, "/summary?period=month&date=2026-12-02")[2]
         assert (
-            "60.0 points across 2 prior periods" in month
+            "60,0 punten, gebaseerd op 2 eerdere periodes" in month
             and "November 2026" in month
-            and "October 2026" in month
+            and "Oktober 2026" in month
         )
         detail = request(server, "/runs/9")[2]
-        assert "Very high" in detail and "8 prior scored runs in 90 days" in detail
+        assert "Zeer hoog" in detail and "8 eerdere hardlooptrainingen in 90 dagen" in detail
+        assert 'href="/summary?period=week&amp;date=2026-12-02#hersteladvies"' in detail
         day = request(server, "/summary?period=day&date=2026-11-23")[2]
-        assert "No load scores are saved for the selected period." in day
-        assert "0 of 1 scored" in day and "Limited coverage" in day
+        assert "Er zijn geen belastingsscores voor deze periode." in day
+        assert "0 van 1 met score" in day and "Scores ontbreken" in day
+        assert "Belasting en herstel" not in day
+
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.save_health(
+                [
+                    (
+                        "Europe/Amsterdam",
+                        (now.date() - timedelta(days=days_ago)).isoformat(),
+                        dataset,
+                        now.timestamp(),
+                        json.dumps({"values": {metric: value}}),
+                    )
+                    for days_ago, dataset, metric, value in [
+                        (0, "hrv", "hrv_status", "LOW"),
+                        (0, "sleep", "sleep_duration", 6 * 3600),
+                        *[(offset, "sleep", "sleep_duration", 7 * 3600) for offset in range(1, 8)],
+                    ]
+                ]
+            )
+        week = request(server, "/summary")[2]
+        assert "advice-prioritize" in week and "Geef herstel voorrang" in week
+        assert "6 u 00 min tegenover 7 u 00 min gebruikelijk (7 metingen) · Wijkt af" in week
+        assert "1 van de 3 herstelsignalen" in week
 
 
 def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):
@@ -723,26 +773,35 @@ def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):
                 )
             store.export_pending()
         home = request(server, "/")[2]
-        assert "Latest run" in home and "/runs/22" in home and "Import queued" in home
+        assert (
+            "Laatste hardlooptraining" in home
+            and "/runs/22" in home
+            and "Import in wachtrij" in home
+        )
         status = request(server, "/status")[2]
-        assert "Last successful MCP report" in status and "26 Oct 2026" in status
+        assert "Laatste succesvolle MCP-rapport" in status and "26 oktober 2026" in status
         training = request(server, "/summary")[2]
-        assert "26 Oct 2026 · This week</a></td><td>1</td><td>6.00 km" in training
-        assert "19 Oct 2026</a></td><td>1</td><td>4.00 km" in training
+        assert "26 oktober 2026 · Deze week</a></td><td>1</td><td>6,00 km" in training
+        assert "19 oktober 2026</a></td><td>1</td><td>4,00 km" in training
         form = {"csrf": server.csrf}
         assert request(server, "/sync", body=form, origin="http://outside.invalid")[0] == 403
         assert request(server, "/sync", body=form)[0] == 303
-        assert (tmp_path / SYNC_REQUEST).exists() and "Garmin sync pending" in request(server, "/")[
-            2
-        ]
+        assert (
+            tmp_path / SYNC_REQUEST
+        ).exists() and "Garmin-synchronisatie staat in de wachtrij" in request(server, "/")[2]
         detail = request(server, "/runs/22")[2]
         assert all(
-            x in detail for x in ("FIT error fit_timeout", "Next attempt after", "Retry run import")
+            x in detail
+            for x in (
+                "Fout bij FIT: fit_timeout",
+                "Volgende poging na",
+                "Loopimport opnieuw proberen",
+            )
         )
         assert request(server, "/runs/22.json")[0] == 404
         assert request(server, "/runs/22/retry", body={"csrf": "invalid"})[0] == 403
         assert request(server, "/runs/22/retry", body=form)[0] == 303
         assert (
             run_retry_path(tmp_path, 22).exists()
-            and "Retry requested" in request(server, "/runs/22")[2]
+            and "Nieuwe poging aangevraagd" in request(server, "/runs/22")[2]
         )

@@ -61,7 +61,7 @@ jobs:
                   with urllib.request.urlopen(request, timeout=2) as response:
                       assert response.headers["Referrer-Policy"] == "same-origin"
                       page = response.read()
-                      assert b"Fetch run details (1)" in page
+                      assert b"Loopdetails ophalen (1)" in page
                   break
               except urllib.error.URLError:
                   if attempt == 19:
@@ -72,12 +72,12 @@ jobs:
           post_headers = {**headers, "Origin": "http://dashboard.lan:2000"}
           request = urllib.request.Request(url + "/enrich", data=form, headers=post_headers)
           with urllib.request.urlopen(request, timeout=2) as response:
-              assert b"Details queued" in response.read()
+              assert b"Details in wachtrij" in response.read()
           assert Path("/data", ENRICHMENT_REQUEST).is_file()
           history = urllib.parse.urlencode({"csrf": token, "days": "90"}).encode()
           request = urllib.request.Request(url + "/history", data=history, headers=post_headers)
           with urllib.request.urlopen(request, timeout=2) as response:
-              assert b"History import requested" in response.read()
+              assert b"Import van geschiedenis aangevraagd" in response.read()
           assert history_request_path(Path("/data"), 90).is_file()
           PY
       - name: Smoke-test the private MCP container offline

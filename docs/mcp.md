@@ -35,7 +35,7 @@ Both MCP containers use a separate Docker network and publish no ports. The tunn
 
 After updating the containers with `git pull --ff-only` and `docker compose up -d --build`, open **Plugins** in ChatGPT on the web. Open the details of your existing Garmin Run Analyzer connection and select **Refresh**. Confirm that `list_planned_workouts` appears and is enabled alongside the activity and health tools. For an app published by your workspace, ask the workspace admin or owner to apply the update. [OpenAI instructions for refreshing plugin metadata](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata) · [Workspace app updates](https://help.openai.com/en/articles/12584461-developer-mode-and-full-mcp-connectors-in-chatgpt-beta)
 
-Start a new Work conversation, select the Garmin plugin with `@`, and ask it to use `list_recent_activities` to list your recent training across sports. If the tool is available but returns only runs, use **Sync now** on the dashboard for recent activities or **Garmin imports → Import history → Import activities** for older history. Check that the activities appear under **Recent activities** on the dashboard and ask again.
+Start a new Work conversation, select the Garmin plugin with `@`, and ask it to use `list_recent_activities` to list your recent training across sports. If the tool is available but returns only runs, use **Nu synchroniseren** on the dashboard for recent activities or **Garmin-imports → Geschiedenis importeren → Activiteiten importeren** for older history. Check that the activities appear under **Recente activiteiten** on the dashboard and ask again.
 
 ## Tools
 
@@ -44,7 +44,7 @@ Start a new Work conversation, select the Garmin plugin with `@`, and ask it to 
 | `get_latest_run` | Checks Garmin for the last seven days and returns the newest run by start time. Missing details or FIT data produce a partial report and a reason. If the live check fails, a cached result shows the last stored run with a warning. Requests within 30 seconds can reuse the latest check. |
 | `list_recent_runs` | Lists up to 20 stored runs with activity ID, local start time, distance, timer time, pace and data quality. The default is five. |
 | `get_run` | Retrieves a report by activity ID, including a recent live snapshot while it is waiting for the normal import. |
-| `list_recent_activities` | Returns up to 20 stored activities across sports with available timer time, distance, average heart rate, power and rowing stroke rate. Filter by an exact Garmin activity type such as `walking` or `indoor_rowing`. Use **Sync now** to check for new summaries before the next poll. |
+| `list_recent_activities` | Returns up to 20 stored activities across sports with available timer time, distance, average heart rate, power and rowing stroke rate. Filter by an exact Garmin activity type such as `walking` or `indoor_rowing`. Use **Nu synchroniseren** to check for new summaries before the next poll. |
 | `get_daily_health` | Reads Garmin health for `date` in `YYYY-MM-DD` format. The default is today in the configured timezone. Includes timestamped heart rate and Body Battery when available. |
 | `get_health_history` | Reads an inclusive range from `start_date` to `end_date`, up to 90 days. Returns summaries and local statistics with sample counts. |
 | `get_recovery_status` | Reads health for `date` (default today), with personal comparisons over `baseline_days` previous calendar days (default 28, up to 90). Includes the latest available sleep, Body Battery and stress values and the preceding seven calendar days of recorded training volume. |
@@ -53,7 +53,7 @@ Start a new Work conversation, select the Garmin plugin with `@`, and ask it to 
 
 With the calendar configured, ask “What has Garmin planned for the next seven days? How do those workouts fit my recovery?” The tool returns the published schedule, including any other published events. Plans can change as Garmin updates its calendar. An empty date can mean Garmin has not published an entry.
 
-Ask your question in ChatGPT with the plugin enabled. The server includes guidance on run identity, cached results, data gaps and follow-up questions. The dashboard's **MCP tunnel** card shows when the MCP service last returned a run report, including a cached report. The readiness check and report timestamp measure separate events. [Optional Dutch coaching example](coaching-prompt-nl.txt)
+Ask your question in ChatGPT with the plugin enabled. The server includes guidance on run identity, cached results, data gaps and follow-up questions. The dashboard's **MCP-tunnel** card shows when the MCP service last returned a run report, including a cached report. The readiness check and report timestamp measure separate events. [Optional Dutch coaching example](coaching-prompt-nl.txt)
 
 ## Daily health and recovery
 

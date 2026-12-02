@@ -25,14 +25,14 @@ For on-demand coaching, ask ChatGPT Work for your latest run. The MCP tool check
 
 The same plugin can retrieve daily health, 90-day history, personal recovery baselines, and health measurements around a stored activity. After upgrading, refresh the existing plugin's tools in ChatGPT. [Health tools and availability](docs/mcp.md#daily-health-and-recovery)
 
-Open **Health** on the dashboard and select a measurement to view its history. **Sync health** loads the selected date and history period into the shared MCP cache. Select a week to see its activities and training load by sport, or open a run to compare it with similar efforts. **Fetch training analysis** looks up heart rate zones and Garmin workout steps for an activity. [Dashboard guide](docs/runbook.md#health-dashboard)
+Open **Gezondheid** on the dashboard and select a measurement to view its history. **Gezondheid synchroniseren** loads the selected date and history period into the shared MCP cache. Select a week to see its activities and training load by sport, or open a run to compare it with similar efforts. **Trainingsanalyse ophalen** looks up heart rate zones and Garmin workout steps for an activity. [Dashboard guide](docs/runbook.md#health-dashboard)
 
-Open **Training** for day, week and month totals and time in each heart rate zone. **Health** shows daily measurements and trends, including weight, body fat percentage and muscle mass when Garmin reports them. **Status** shows the worker, MCP tunnel and Garmin import controls. [Dashboard guide](docs/runbook.md#private-dashboard)
+Open **Training** for day, week and month totals and time in each heart rate zone. **Gezondheid** shows daily measurements and trends, including weight, body fat percentage and muscle mass when Garmin reports them. **Status** shows the worker, MCP tunnel and Garmin import controls. [Dashboard guide](docs/runbook.md#private-dashboard)
 
 An optional Garmin Connect calendar export adds upcoming workouts to **Training** and the **list_planned_workouts** MCP tool. [Set up the Garmin calendar](docs/runbook.md#upcoming-garmin-workouts)
 
 1. **Garmin Connect** receives the activity when your watch syncs. The analyzer checks Garmin every 15 minutes by default. It imports each new run and calculates the available measurements, trends, and training comparisons locally. Garmin can take longer to make the FIT file available. The analyzer retries delayed data and can publish a partial report if data is still missing.
-2. **Activities** shows the newest discovered run and lets you choose **Sync now** after your watch syncs. **Recent activities** shows runs, walks, rowing sessions and other Garmin activities. Open an activity for its import status and available measurements, laps, and recording charts. Runs also offer pace analysis and JSON download. Virtual runs and treadmill runs are labeled by their Garmin activity type. Open **Status → Garmin imports** to fetch details in bulk or import more history.
+2. **Activiteiten** shows the newest discovered run and lets you choose **Nu synchroniseren** after your watch syncs. **Recente activiteiten** shows runs, walks, rowing sessions and other Garmin activities. Open an activity for its import status and available measurements, laps, and recording charts. Runs also offer pace analysis and JSON download. Virtual runs and treadmill runs are labeled by their Garmin activity type. Open **Status → Garmin-imports** to fetch details in bulk or import more history.
 
 ## Commands
 

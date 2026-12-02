@@ -7,7 +7,7 @@ function clockLabel(seconds) {
 }
 
 function dateTimeFormat(timeZone) {
-  return new Intl.DateTimeFormat("en-GB", {
+  return new Intl.DateTimeFormat("nl-NL", {
     day: "numeric", month: "short", year: "numeric",
     hour: "2-digit", minute: "2-digit", second: "2-digit", timeZoneName: "short", timeZone,
   });
@@ -30,7 +30,7 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
   const instructions = output.textContent;
   const tracks = Array.from(timeline.querySelectorAll("canvas"));
   const colors = ["", "#74efbf", "#f4a8ab", "#ffda8f"];
-  const names = ["", "Pace", "Heart rate", "Power"];
+  const names = ["", "Tempo", "Hartslag", "Vermogen"];
   const timestamp = dateTimeFormat(timezone);
   const origin = Date.parse(start);
   const end = points.at(-1)[0] + interval;
@@ -38,7 +38,7 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
   let selected = null;
 
   function label(track, value) {
-    if (value === null) return "unavailable";
+    if (value === null) return "niet beschikbaar";
     if (track === 1) return `${clockLabel(value)} /km`;
     return `${Math.round(value)} ${track === 2 ? "bpm" : "W"}`;
   }
@@ -129,9 +129,9 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
     const sample = points.findLast((point) => point[0] <= position);
     const recorded = sample && position < sample[0] + interval;
     const offset = recorded ? sample[0] : position;
-    const when = `${timestamp.format(origin + offset * 1000)} · ${clockLabel(offset)} elapsed`;
+    const when = `${timestamp.format(origin + offset * 1000)} · ${clockLabel(offset)} verstreken`;
     const track = Number(canvas.dataset.track);
-    const detail = recorded ? `${names[track]}: ${label(track, sample[track])}` : "No samples recorded";
+    const detail = recorded ? `${names[track]}: ${label(track, sample[track])}` : "Geen meetpunten";
     if (selected !== offset) {
       selected = offset;
       tracks.forEach(draw);
@@ -212,11 +212,11 @@ for (const chart of document.querySelectorAll("[data-health-chart]")) {
   const left = 44;
   const rightMargin = 10;
   const steps = Math.max(1, points.length - 1);
-  const date = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" });
+  const date = new Intl.DateTimeFormat("nl-NL", { dateStyle: "medium", timeZone: "UTC" });
   const timestamp = timestamps ? dateTimeFormat(timezone) : null;
   const startDay = timestamps ? null : Date.parse(`${start}T00:00:00Z`);
-  const number = new Intl.NumberFormat("en-GB", { maximumFractionDigits: 2, useGrouping: false });
-  const phases = ["Deep", "Light", "REM", "Awake"];
+  const number = new Intl.NumberFormat("nl-NL", { maximumFractionDigits: 2, useGrouping: false });
+  const phases = ["Diepe slaap", "Lichte slaap", "REM-slaap", "Wakker"];
   let selected = null;
   let touchSelection = null;
 
@@ -227,7 +227,7 @@ for (const chart of document.querySelectorAll("[data-health-chart]")) {
   function readingLabel(value) {
     if (unit === "h") {
       const minutes = Math.round(value * 60);
-      return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+      return `${Math.floor(minutes / 60)} u ${String(minutes % 60).padStart(2, "0")} min`;
     }
     return unit ? `${number.format(value)} ${unit}` : number.format(value);
   }
@@ -269,9 +269,9 @@ for (const chart of document.querySelectorAll("[data-health-chart]")) {
       context.stroke();
     }
     context.textAlign = "left";
-    context.fillText(start.length === 10 ? start.slice(5) : start, left, height - 6);
+    context.fillText(start.length === 10 ? `${start.slice(8)}-${start.slice(5, 7)}` : start, left, height - 6);
     context.textAlign = "right";
-    context.fillText(end.length === 10 ? end.slice(5) : end, right, height - 6);
+    context.fillText(end.length === 10 ? `${end.slice(8)}-${end.slice(5, 7)}` : end, right, height - 6);
 
     context.strokeStyle = "#7994a6";
     context.setLineDash([3, 4]);
