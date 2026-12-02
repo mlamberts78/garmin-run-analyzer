@@ -4,6 +4,8 @@ import math
 from typing import Any
 
 type Metrics = dict[str, float]
+TRAINING_EFFECTS = ("aerobic_training_effect", "anaerobic_training_effect")
+TRAINING_METRICS = ("activity_training_load", *TRAINING_EFFECTS)
 
 # Canonical units encoded in the public field names and enforced by the payload schema.
 LIMITS: dict[str, tuple[float, float]] = {
@@ -134,7 +136,7 @@ def activity_metrics(values: dict[str, Any], *, rowing: bool, details: bool = Fa
         "timer_s",
         "heart_rate_bpm",
         "power_w",
-        "activity_training_load",
+        *TRAINING_METRICS,
     )
     if details:
         keys += (
@@ -173,6 +175,7 @@ def fit_metrics(values: dict[str, Any], *, summary: bool, running: bool = True) 
                 "max_heart_rate_bpm",
                 "power_w",
                 "max_power_w",
+                *TRAINING_EFFECTS,
             )
             if summary
             else ("speed_mps", "heart_rate_bpm", "power_w")

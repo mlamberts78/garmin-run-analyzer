@@ -25,7 +25,7 @@ For on-demand coaching, ask ChatGPT Work for your latest run. The MCP tool check
 
 The same plugin can retrieve daily health, 90-day history, personal recovery baselines, and health measurements around a stored activity. After upgrading, refresh the existing plugin's tools in ChatGPT. [Health tools and availability](docs/mcp.md#daily-health-and-recovery)
 
-Open **Gezondheid** on the dashboard and select a measurement to view its history. **Gezondheid synchroniseren** loads the selected date and history period into the shared MCP cache. Select a week to see its activities and training load by sport, or open a run to compare it with similar efforts. **Trainingsanalyse ophalen** looks up heart rate zones and Garmin workout steps for an activity. [Dashboard guide](docs/runbook.md#health-dashboard)
+Use **Status → Geschiedenis importeren → 3 jaar importeren** once to fill the local archive with activity summaries and available daily health data. Under **Gezondheid**, the date and history controls browse local data, and **Nu bijwerken** refreshes recent health. Select a week to see its activities and training load by sport, or open a run to compare it with similar efforts. **Trainingsanalyse ophalen** looks up heart rate zones and Garmin workout steps for an activity. [Dashboard guide](docs/runbook.md#health-dashboard)
 
 Open **Training** for day, week and month totals and time in each heart rate zone. **Gezondheid** shows daily measurements and trends, including weight, body fat percentage and muscle mass when Garmin reports them. **Status** shows the worker, MCP tunnel and Garmin import controls. [Dashboard guide](docs/runbook.md#private-dashboard)
 

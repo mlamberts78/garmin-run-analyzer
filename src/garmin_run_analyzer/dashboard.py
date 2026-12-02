@@ -27,6 +27,7 @@ from .config import AppError, Config
 from .health import Cache, calendar_days, needs_health_check, previous_date, read_health_cache
 from .health_data import (
     DATASETS,
+    DETAIL_DATASETS,
     HISTORY_DATASETS,
     UNSUPPORTED_METRICS,
     WEIGH_IN_METRICS,
@@ -55,10 +56,12 @@ from .training_load import (
     load_windows,
 )
 from .util import (
+    ARCHIVE_REQUEST,
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
     HEALTH_WINDOWS,
     HISTORY_WINDOWS,
+    RECENT_HEALTH_DAYS,
     SYNC_CLAIM,
     SYNC_REQUEST,
     atomic_write,
@@ -304,6 +307,10 @@ LOAD_LABELS = {
     "Typical": ("Gemiddeld", "typical"),
     "High": ("Hoog", "high"),
     "Very high": ("Zeer hoog", "very-high"),
+}
+EFFECT_LABELS = {
+    "aerobic_training_effect": "Aeroob trainingseffect",
+    "anaerobic_training_effect": "Anaeroob trainingseffect",
 }
 ADVICE_LABELS = {
     "prioritize": (
@@ -811,11 +818,13 @@ def health_sync_panel(
             message += f" Volgende poging na {retry}."
         message += " Vernieuw de pagina om de voortgang te zien."
     elif state == "partial" or summary.get("warnings"):
-        message = "Gezondheidssynchronisatie afgerond met waarschuwingen. Kies Gezondheid synchroniseren om het opnieuw te proberen."
+        message = (
+            "Gezondheidssynchronisatie afgerond met waarschuwingen. Bekijk de melding voor details."
+        )
     elif summary:
         message = "Gezondheidssynchronisatie voltooid."
     else:
-        message = "Kies Gezondheid synchroniseren om deze periode te controleren."
+        message = "Hier zie je welke gegevens voor de gekozen periode lokaal beschikbaar zijn."
     if summary.get("at"):
         message += f" Laatste controle {clock_time(summary['at'], zone)}."
     elif last_fetch := max((entry[0] for entry in cache.values()), default=0):
@@ -917,19 +926,35 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
             history[day].update(recorded["values"])
     values = history[end]
     definitions = metric_definitions(tuple(DATASETS))
+    has_day_details = (
+        ready and end < today and bool(metric) and definitions[metric]["dataset"] in DETAIL_DATASETS
+    )
+    detail_pending = has_day_details and health_request_path(config.data, end, 1).is_file()
+    status_days = (
+        1
+        if has_day_details
+        and (
+            detail_pending or (summary.get("days") == 1 and summary.get("date") == end.isoformat())
+        )
+        else days
+    )
     try:
-        request_id = health_request_path(config.data, end, days).stat().st_mtime_ns
+        request_id = health_request_path(config.data, end, status_days).stat().st_mtime_ns
     except FileNotFoundError:
         request_id = None
     pending = request_id is not None
     if (
         summary.get("date") != end.isoformat()
-        or summary.get("days") != days
+        or summary.get("days") != status_days
         or (pending and summary.get("request_id") != request_id)
     ):
         summary = {}
     status = (
-        health_sync_panel(cache, start, end, now, zone, pending, summary, backoff) if ready else ""
+        health_sync_panel(
+            cache, previous_date(end, status_days - 1), end, now, zone, pending, summary, backoff
+        )
+        if ready
+        else ""
     )
 
     weight = ""
@@ -1029,12 +1054,27 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
 """
 
     options = select_options(((period, f"{period} dagen") for period in HEALTH_WINDOWS), days)
+    recent_pending = health_request_path(config.data, today, RECENT_HEALTH_DAYS).is_file()
+    recent_link = text(health_url(today, RECENT_HEALTH_DAYS))
     sync = (
-        f'''<form method="post" action="/health/sync"><input type="hidden" name="csrf" value="{text(csrf)}">
-<input type="hidden" name="date" value="{end.isoformat()}"><input type="hidden" name="days" value="{days}">
-{'<input type="hidden" name="metric" value="' + text(metric) + '">' if metric else ""}
-<button type="submit"{" disabled" if pending else ""}>Gezondheid synchroniseren</button></form>'''
+        f'''<form method="post" action="/health/update"><input type="hidden" name="csrf" value="{text(csrf)}">
+<button type="submit"{" disabled" if recent_pending else ""}>Nu bijwerken</button></form>'''
         if ready
+        else ""
+    )
+    sync_note = (
+        f'<p class="muted chart-note">Nu bijwerken controleert de afgelopen {RECENT_HEALTH_DAYS} dagen. '
+        f'<a href="{recent_link}#health-sync">Recente synchronisatie</a> · '
+        '<a href="/status#archive">Geschiedenis importeren</a></p>'
+        if ready
+        else ""
+    )
+    day_detail = (
+        f'''<form class="form-actions" method="post" action="/health/sync"><input type="hidden" name="csrf" value="{text(csrf)}">
+<input type="hidden" name="date" value="{end.isoformat()}"><input type="hidden" name="days" value="1">
+<input type="hidden" name="metric" value="{text(metric)}">
+<button class="secondary" type="submit"{" disabled" if detail_pending else ""}>Dagdetails ophalen</button></form>'''
+        if has_day_details
         else ""
     )
     unsupported = ", ".join(UNSUPPORTED_LABELS[name] for name in UNSUPPORTED_METRICS)
@@ -1058,9 +1098,68 @@ def health_overview(config: Config, end: date, days: int, csrf: str, metric: str
 <section class="panel"><div class="heading health-controls"><form class="controls" action="/health">
 {hidden_metric}
 <label>Datum <input type="date" name="date" value="{end.isoformat()}" max="{today.isoformat()}" required></label>
-<label>Periode <select name="days">{options}</select></label><button class="secondary" type="submit">Tonen</button></form>{sync}</div></section>
+<label>Tonen over <select name="days">{options}</select></label><button class="secondary" type="submit">Tonen</button></form>{sync}</div>{sync_note}{day_detail}</section>
 {status}{content}<p class="muted">De Garmin Personal API levert geen gegevens voor {text(unsupported)}.</p><script src="/dashboard.js" defer></script>''',
     )
+
+
+def archive_panel(status: dict[str, Any], csrf: str, zone: ZoneInfo) -> str:
+    report = status.get("archive_result") or {}
+    queued = status.get("archive_queued", False)
+    state = str(report.get("state", ""))
+    activity_and_health = ""
+    message = "Importeer eenmalig activiteitssamenvattingen en dagelijkse gezondheidsmetingen van de afgelopen drie jaar."
+    button = "3 jaar importeren"
+    if report:
+        start, end = (date.fromisoformat(report[key]) for key in ("start", "end"))
+        count = (end - start).days + 1
+        checked = count - (date.fromisoformat(report["activities_until"]) - start).days
+        rows = [
+            (
+                text(HEALTH_SYNC_DATASETS[dataset]),
+                format_number(values["saved"]),
+                format_number(values["empty"]),
+                format_number(values["unchecked"]),
+            )
+            for dataset, values in report["health"].items()
+        ]
+        activity_and_health = (
+            f"<p>{display_date(start)} t/m {display_date(end)}</p>"
+            f"<p>Activiteiten · {format_number(checked)} van {format_number(count)} kalenderdagen gecontroleerd. "
+            f"{format_number(report['activities_added'])} samenvattingen toegevoegd.</p>"
+            + table(("Gegevenssoort", "Opgeslagen", "Geen meting", "Te controleren"), rows)
+        )
+        errors = [
+            f"{HEALTH_SYNC_DATASETS[dataset]} · {code}"
+            for dataset, code in report.get("health_errors", {}).items()
+            if report["health"][dataset]["unchecked"]
+        ]
+        if errors:
+            activity_and_health += f'<p class="muted">{text(", ".join(errors))}</p>'
+        if error := report.get("activities_error"):
+            activity_and_health += f'<p class="muted">Activiteiten · {text(error)}</p>'
+        if warnings := ", ".join(report["warnings"]):
+            activity_and_health += f'<p class="muted">Garmin-melding · {text(warnings)}</p>'
+        message = {
+            "running": "De geschiedenis wordt opgehaald. Vernieuw de pagina voor de voortgang.",
+            "waiting": "De import is gepauzeerd en gaat automatisch verder.",
+            "partial": "De import is afgerond met openstaande gegevens. Je kunt deze opnieuw laten controleren.",
+            "complete": "De import is voltooid. Opgeslagen gegevens zijn direct beschikbaar.",
+        }.get(state, message)
+        if state == "waiting" and (retry := retry_time(report["retry_at"], zone)):
+            message += f" Volgende poging na {retry}."
+        if state == "partial":
+            button = "Ontbrekende gegevens opnieuw proberen"
+    if queued and state in {"", "partial"}:
+        message = "De geschiedenisimport staat in de wachtrij."
+    form = (
+        f'<form class="form-actions" method="post" action="/archive">'
+        f'<input type="hidden" name="csrf" value="{text(csrf)}"><button type="submit">{button}</button></form>'
+        if not queued and state != "complete"
+        else ""
+    )
+    return f"""<div id="archive"><h3>Geschiedenis importeren</h3><p role="status">{text(message)}</p>
+{activity_and_health}{form}<p class="muted">Dagdetails zoals hartslag haal je per datum op.</p></div>"""
 
 
 def history_panel(status: dict[str, Any], csrf: str, zone: ZoneInfo, details: str) -> str:
@@ -1080,14 +1179,11 @@ def history_panel(status: dict[str, Any], csrf: str, zone: ZoneInfo, details: st
             else f"{last['added']} {unit} toegevoegd uit {last['days']} dagen"
         )
         note = f"{note} {outcome} · {when}".strip()
-    options = select_options(((days, f"{days} dagen") for days in HISTORY_WINDOWS), 90)
-    return f'''<section class="panel" id="garmin-imports"><h2>Garmin-imports</h2><div class="import-tools">
-<div><h3>Geschiedenis importeren</h3><form class="controls" method="post" action="/history">
-<input type="hidden" name="csrf" value="{text(csrf)}"><label>Periode <select name="days">{options}</select></label>
-<button type="submit">Activiteiten importeren</button></form>
-<p class="muted">Voeg samenvattingen toe uit de gekozen periode.</p><p class="muted" role="status">{text(note)}</p></div>
+    return f"""<section class="panel" id="garmin-imports"><h2>Garmin-imports</h2>
+{archive_panel(status, csrf, zone)}<div class="import-tools">
 <div><h3>Activiteitsdetails</h3>{details or '<p class="muted">Er staan geen oudere activiteiten in de wachtrij voor details.</p>'}</div>
-</div></section>'''
+<p class="muted" role="status">{text(note)}</p>
+</div></section>"""
 
 
 def run_quality(run: sqlite3.Row) -> str:
@@ -1602,10 +1698,15 @@ def summary_health(
     else:
         content = '<p class="muted">Voor deze periode zijn geen gezondheidsmetingen opgeslagen.</p>'
     action = ""
-    if initialized:
+    missing = any(
+        (day, dataset) not in cache
+        for day in calendar_days(start, end)
+        for dataset in HISTORY_DATASETS
+    ) or (period == "day" and any((end, dataset) not in cache for dataset in DATASETS))
+    if initialized and (missing or pending):
         action = f'''<form method="post" action="/summary/health"><input type="hidden" name="csrf" value="{text(csrf)}">
 <input type="hidden" name="period" value="{period}"><input type="hidden" name="date" value="{start.isoformat()}">
-<button type="submit"{" disabled" if pending else ""}>Gezondheid synchroniseren</button></form>'''
+<button type="submit"{" disabled" if pending else ""}>Gezondheidsgegevens aanvullen</button></form>'''
     status = (
         "Gezondheidssynchronisatie staat in de wachtrij. Vernieuw de pagina om de voortgang te zien."
         if pending
@@ -1697,6 +1798,7 @@ def period_detail(
                 run_load_reading(load, row["started"], load_history)
                 if row["is_run"]
                 else health_value(load, "points"),
+                *(measure(metrics.get(key), "", 1) for key in EFFECT_LABELS),
             )
         )
     sports = [
@@ -1704,7 +1806,10 @@ def period_detail(
         for sport, group in sorted(groups.items())
     ]
     summary = table(("Sport", "Activiteiten", "Afstand", "Tijd", "Trainingsbelasting"), sports)
-    details = table(("Activiteit", "Start", "Afstand", "Tijd", "Trainingsbelasting"), sessions)
+    details = table(
+        ("Activiteit", "Start", "Afstand", "Tijd", "Trainingsbelasting", *EFFECT_LABELS.values()),
+        sessions,
+    )
     all_metrics = [metrics for group in groups.values() for metrics in group]
     _, total_time, load = training_totals(all_metrics)
     running_distance, _, _ = training_totals(running_metrics)
@@ -1730,6 +1835,25 @@ def period_detail(
     activity_details = (
         f'<section class="panel"><h2>Activiteiten</h2>{details}</section>' if sessions else ""
     )
+    effects = ""
+    if sessions:
+        effect_rows = []
+        for key, label in EFFECT_LABELS.items():
+            values = [metrics[key] for metrics in all_metrics if key in metrics]
+            effect_rows.append(
+                (
+                    label,
+                    measure(mean(values), "/ 5", 1) if values else "—",
+                    measure(max(values), "/ 5", 1) if values else "—",
+                    f"{len(values)} van {len(activities)}",
+                )
+            )
+        effects = (
+            '<section class="panel"><h2>Trainingseffect</h2>'
+            + table(("Garmin-score", "Gemiddeld", "Hoogste", "Activiteiten met score"), effect_rows)
+            + '<p class="muted chart-note">Garmin geeft elke activiteit een score van 0 tot 5. '
+            "Hier zie je het gemiddelde en de hoogste score van de gemeten activiteiten.</p></section>"
+        )
     by_date = ""
     if period != "day":
         daily = []
@@ -1761,7 +1885,7 @@ def period_detail(
 <nav class="pagination" aria-label="Periodes in het overzicht"><a href="{text(summary_url(period, previous_date(start, 1)))}">Vorige</a>{next_link}</nav></section>'''
     return layout(
         "Trainingsoverzicht",
-        f'<h1 class="heading">{text(period_label)}</h1>{controls}{activity_totals}{load_view}{by_sport}{planned}'
+        f'<h1 class="heading">{text(period_label)}</h1>{controls}{activity_totals}{load_view}{effects}{by_sport}{planned}'
         f"{zone_summary(activities, pending, csrf, period, start, backoff, initialized)}"
         f"{summary_health(cache, period, start, latest, csrf, initialized, health_pending, backoff, sync_result)}"
         f"{by_date}{activity_details}{weeks}",
@@ -1984,6 +2108,7 @@ def activity_detail(
         ("Hoogtemeters dalen", "elevation_loss_m", lambda n: measure(n, "m")),
         ("Slagfrequentie", "stroke_rate_spm", lambda n: measure(n, "spm")),
         ("Trainingsbelasting", "activity_training_load", lambda n: health_value(n, "points")),
+        *((label, key, lambda n: measure(n, "/ 5", 1)) for key, label in EFFECT_LABELS.items()),
     )
     summary = "".join(
         f"<div><dt>{text(label)}</dt><dd>{formatter(metrics[key])}</dd></div>"
@@ -2647,6 +2772,8 @@ class Handler(BaseHTTPRequestHandler):
                 "/sync",
                 "/enrich",
                 "/history",
+                "/archive",
+                "/health/update",
                 "/health/sync",
                 "/summary/zones",
                 "/summary/health",
@@ -2702,6 +2829,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/history":
                 self.request_history(form.get("days", [""])[0])
                 return
+            if self.path == "/archive":
+                self.request_archive()
+                return
+            if self.path == "/health/update":
+                self.request_health(self.summary_today().isoformat(), str(RECENT_HEALTH_DAYS), "")
+                return
             if self.path == "/health/sync":
                 self.request_health(
                     form.get("date", [""])[0],
@@ -2754,6 +2887,23 @@ class Handler(BaseHTTPRequestHandler):
             atomic_write(request, "")
         self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/status?history=queued"})
 
+    def request_archive(self) -> None:
+        data = self.server.config.data
+        if not (data / "analyzer.sqlite3").is_file():
+            self.not_found()
+            return
+        with open_store(data) as store:
+            if store.meta("initialized") is None:
+                self.reply("Wacht tot de eerste import klaar is.", status=HTTPStatus.CONFLICT)
+                return
+            finished = json.loads(store.meta("archive_result") or "{}").get("state") == "complete"
+        if not finished:
+            try:
+                (data / ARCHIVE_REQUEST).touch(exist_ok=False)
+            except FileExistsError:
+                pass
+        self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": "/status#archive"})
+
     def request_sync(self) -> None:
         data = self.server.config.data
         if not (data / "analyzer.sqlite3").is_file():
@@ -2770,9 +2920,12 @@ class Handler(BaseHTTPRequestHandler):
     def request_health(self, day: str, period: str, metric: str) -> None:
         config = self.server.config
         today = utcnow().astimezone(ZoneInfo(config.timezone)).date()
-        end, days = health_window(day, period, today)
+        end, view_days = health_window(
+            day, str(RECENT_HEALTH_DAYS) if period == "1" else period, today
+        )
         if metric and metric not in HEALTH_LABELS:
             raise ValueError("invalid_health_metric")
+        days = 1 if period == "1" else view_days
         if not (config.data / "analyzer.sqlite3").is_file():
             self.not_found()
             return
@@ -2786,7 +2939,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(
             "",
             status=HTTPStatus.SEE_OTHER,
-            headers={"Location": health_url(end, days, metric)},
+            headers={"Location": health_url(end, view_days, metric)},
         )
 
     def request_analysis(self, activity_id: int, *, running: bool) -> None:
@@ -2839,7 +2992,7 @@ class Handler(BaseHTTPRequestHandler):
             last_day = min(today, end - timedelta(days=1))
             marker = health_request_path(config.data, last_day, (last_day - start).days + 1)
             if not marker.is_file():
-                atomic_write(marker, "")
+                atomic_write(marker, "missing")
         fragment = "#zone-time" if zones else "#period-health"
         self.reply(
             "",

@@ -17,11 +17,13 @@ ENRICHMENT_REQUEST = ".enrichment-request"
 ENRICHMENT_CLAIM = ".enrichment-request.processing"
 SYNC_REQUEST = ".sync-request"
 SYNC_CLAIM = ".sync-request.processing"
+ARCHIVE_REQUEST = ".archive-request"
 RUN_RETRY_PREFIX = ".run-retry-"
 TRAINING_REQUEST_PREFIX = ".training-request-"
 ZONE_REQUEST_PREFIX = ".zone-request-"
 HISTORY_WINDOWS = (42, 90, 180, 365)
 HEALTH_WINDOWS = (7, 14, 28, 90)
+RECENT_HEALTH_DAYS = 7
 
 
 def history_request_path(data: Path, days: int) -> Path:

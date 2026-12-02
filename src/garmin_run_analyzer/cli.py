@@ -24,6 +24,7 @@ from .payload import build
 from .store import open_store
 from .tunnel_status import last_mcp_report, read_tunnel_status
 from .util import (
+    ARCHIVE_REQUEST,
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
     HISTORY_WINDOWS,
@@ -114,6 +115,8 @@ def read_status(cfg: Config) -> dict[str, Any]:
         return {
             "initialized": False,
             "history_request_result": None,
+            "archive_result": None,
+            "archive_queued": (cfg.data / ARCHIVE_REQUEST).is_file(),
             "sync_request_result": None,
             "garmin_retry_at": None,
             "tunnel": tunnel,
@@ -135,7 +138,12 @@ def read_status(cfg: Config) -> dict[str, Any]:
             "recent_errors": [],
         }
     with open_store(cfg.data) as store:
-        return {**store.status(utcnow().timestamp()), "requests": requests, "tunnel": tunnel}
+        return {
+            **store.status(utcnow().timestamp()),
+            "archive_queued": (cfg.data / ARCHIVE_REQUEST).is_file(),
+            "requests": requests,
+            "tunnel": tunnel,
+        }
 
 
 def health(cfg: Config, status: dict[str, Any], *, same_pid_namespace: bool = True) -> str:
@@ -268,6 +276,7 @@ def dashboard_requests(data: Path) -> set[tuple[Path, int]]:
     paths = [
         data / ENRICHMENT_REQUEST,
         data / SYNC_REQUEST,
+        data / ARCHIVE_REQUEST,
         *(history_request_path(data, days) for days in HISTORY_WINDOWS),
         *(path for _, path in run_retry_requests(data)),
     ]
@@ -294,7 +303,7 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                 raise AppError("bootstrap_required")
     path = cfg.data / "heartbeat.json"
     next_poll = monotonic()
-    next_health_retry = float("inf")
+    next_background_step = float("inf")
     seen_requests: set[tuple[Path, int]] = set()
     with process_lock(cfg.data / ".watch.lock"), garmin_client(cfg, stop) as source:
         try:
@@ -302,13 +311,13 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                 requests = dashboard_requests(cfg.data)
                 until_poll = next_poll - monotonic()
                 scheduled = until_poll <= 0
-                until_health_retry = next_health_retry - monotonic()
+                until_background_step = next_background_step - monotonic()
                 if (
                     not scheduled
-                    and until_health_retry > 0
+                    and until_background_step > 0
                     and not requests.difference(seen_requests)
                 ):
-                    stop.wait(min(REQUEST_CHECK_SECONDS, until_poll, until_health_retry))
+                    stop.wait(min(REQUEST_CHECK_SECONDS, until_poll, until_background_step))
                     continue
                 stop.progress, stop.last = path, 0
                 stop.wait(0)
@@ -331,9 +340,13 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                             print(compact({"bootstrap_added": added}), flush=True)
                         else:
                             worker.once()
-                        next_health_retry = (
-                            monotonic() + max(0, worker.health_retry_at - utcnow().timestamp())
-                            if worker.health_retry_at
+                        retry_at = min(
+                            (at for at in (worker.health_retry_at, worker.archive_retry_at) if at),
+                            default=None,
+                        )
+                        next_background_step = (
+                            monotonic() + max(0, retry_at - utcnow().timestamp())
+                            if retry_at is not None
                             else float("inf")
                         )
                 except AppError as exc:

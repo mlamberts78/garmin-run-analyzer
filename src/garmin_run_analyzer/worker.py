@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+from calendar import monthrange
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -12,12 +13,13 @@ from .config import AppError, Config
 from .fit import FitRun, parse_activity
 from .garmin import Activity, Run, Source, garmin_source
 from .health import HealthReports, LiveSource, previous_date
-from .health_data import DETAIL_DATASETS
+from .health_data import DETAIL_DATASETS, HISTORY_DATASETS
 from .normalize import Metrics
 from .payload import build, build_activity
 from .store import Store
 from .training import time_in_zones, workout_laps, zone_sport
 from .util import (
+    ARCHIVE_REQUEST,
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
     SYNC_CLAIM,
@@ -41,6 +43,11 @@ GARMIN_IMPORT_BLOCKERS = {
     "garmin_http_429",
     "garmin_token_expired",
 }
+ARCHIVE_YEARS = 3
+ARCHIVE_ACTIVITY_DAYS = 90
+ARCHIVE_HEALTH_DAYS = 30
+ARCHIVE_STEP_SECONDS = 2
+ARCHIVE_STOP_ERRORS = {"garmin_http_401", "garmin_token_expired", "missing_garmin_api_key"}
 
 
 class Worker:
@@ -61,6 +68,7 @@ class Worker:
         self.clock = clock
         self.health_source = health_source
         self.health_retry_at = 0.0
+        self.archive_retry_at = 0.0
 
     def report(self, stage: str, code: str) -> None:
         now = self.clock().timestamp()
@@ -88,25 +96,29 @@ class Worker:
             with self.store.db:
                 self.store.defer_garmin(self.clock().timestamp(), exc)
             raise
-        count = 0
         with self.store.db:
-            for activity in activities:
-                self.wait(0)
-                if isinstance(activity, Activity):
-                    count += self.store.discover_activity(activity, started.timestamp())
-                elif self.store.discover(
-                    activity, started.timestamp(), restore_pruned=before is not None
-                ):
-                    self.store.finish(
-                        activity.id,
-                        started.timestamp(),
-                        self.payload(activity, {}, None, ["bootstrap_summary"]),
-                    )
-                    count += 1
+            count = self.store_summaries(
+                activities, started.timestamp(), restore_pruned=before is not None
+            )
             if not self.store.meta("initialized"):
                 self.store.set_meta("initialized", str(started.timestamp()))
                 self.store.set_meta("watermark", str(started.timestamp()))
         self.store.export_pending()
+        return count
+
+    def store_summaries(
+        self, activities: list[Run | Activity], now: float, *, restore_pruned: bool
+    ) -> int:
+        count = 0
+        for activity in activities:
+            self.wait(0)
+            if isinstance(activity, Activity):
+                count += self.store.discover_activity(activity, now)
+            elif self.store.discover(activity, now, restore_pruned=restore_pruned):
+                self.store.finish(
+                    activity.id, now, self.payload(activity, {}, None, ["bootstrap_summary"])
+                )
+                count += 1
         return count
 
     def poll(self, now: datetime) -> bool:
@@ -258,6 +270,7 @@ class Worker:
         self.store.export_pending()
         self.process_health_request()
         self.process_training_request()
+        self.process_archive()
 
     def queue_run_retries(self, now: float) -> tuple[int, ...]:
         queued: list[int] = []
@@ -332,6 +345,7 @@ class Worker:
             return
         try:
             request_id = marker.stat().st_mtime_ns
+            missing_only = marker.read_text(encoding="utf-8") == "missing"
         except FileNotFoundError:
             return
         previous = json.loads(self.store.meta("health_sync_result") or "{}")
@@ -365,6 +379,7 @@ class Worker:
             extra=DETAIL_DATASETS,
             worker_wait=self.wait,
             sync_started=started,
+            missing_only=missing_only,
         )
         warnings = result["warnings"]
         retry = result["retry_after_seconds"] or (
@@ -387,6 +402,153 @@ class Worker:
             self.store.set_meta("health_sync_result", compact(progress))
         if not retry:
             marker.unlink(missing_ok=True)
+
+    def process_archive(self) -> None:
+        marker = self.cfg.data / ARCHIVE_REQUEST
+        try:
+            request_id = marker.stat().st_mtime_ns
+        except FileNotFoundError:
+            return
+        reports = HealthReports(self.cfg, self.health_source, self.clock)
+        now = self.clock()
+        today = now.astimezone(reports.zone).date()
+        progress = json.loads(self.store.meta("archive_result") or "{}")
+        previous_request = progress.get("request_id") == request_id
+        if progress.get("state") == "complete" or (
+            previous_request and progress.get("state") == "partial"
+        ):
+            marker.unlink(missing_ok=True)
+            return
+        if previous_request and progress["retry_at"] > now.timestamp():
+            self.archive_retry_at = progress["retry_at"]
+            return
+        if not progress:
+            year = today.year - ARCHIVE_YEARS
+            first = today.replace(year=year, day=min(today.day, monthrange(year, today.month)[1]))
+            until = (today + timedelta(days=1)).isoformat()
+            progress = {
+                "start": first.isoformat(),
+                "end": today.isoformat(),
+                "activities_until": until,
+                "health_until": until,
+                "activities_added": 0,
+            }
+        elif not previous_request:
+            # Revisit unchecked health dates while keeping confirmed data and activity progress.
+            progress["health_until"] = (
+                date.fromisoformat(progress["end"]) + timedelta(days=1)
+            ).isoformat()
+            progress.pop("activities_error", None)
+            progress.pop("health_errors", None)
+        progress.update(request_id=request_id, state="running", retry_at=0, warnings=[])
+        self.save_archive(progress)
+        first = date.fromisoformat(progress["start"])
+        activities_until = date.fromisoformat(progress["activities_until"])
+        health_until = date.fromisoformat(progress["health_until"])
+        retry = self.store.garmin_retry_at()
+        if retry > now.timestamp():
+            self.save_archive(
+                progress, state="waiting", retry_at=retry, warnings=["garmin_backoff"]
+            )
+            return
+        try:
+            if first < activities_until and "activities_error" not in progress:
+                start = max(first, activities_until - timedelta(days=ARCHIVE_ACTIVITY_DAYS))
+                try:
+                    activities = self.source.list_activities(
+                        datetime.combine(start, time.min, reports.zone),
+                        min(now, datetime.combine(activities_until, time.min, reports.zone)),
+                    )
+                except AppError as exc:
+                    if exc.status not in {400, 403} or exc.retry_after:
+                        raise
+                    progress["activities_error"] = exc.code
+                else:
+                    with self.store.db:
+                        progress["activities_added"] += self.store_summaries(
+                            activities, self.clock().timestamp(), restore_pruned=True
+                        )
+                        progress["activities_until"] = start.isoformat()
+                        self.store.set_meta("archive_result", compact(progress))
+                    self.store.export_pending()
+            if first < health_until:
+                start = max(first, health_until - timedelta(days=ARCHIVE_HEALTH_DAYS))
+                result = reports.query(
+                    start,
+                    health_until - timedelta(days=1),
+                    worker_wait=self.wait,
+                    missing_only=True,
+                )
+                warnings = result["warnings"]
+                if result["retry_after_seconds"] or "health_refresh_time_budget" in warnings:
+                    self.save_archive(
+                        progress,
+                        state="waiting",
+                        warnings=warnings,
+                        retry_at=self.clock().timestamp()
+                        + (result["retry_after_seconds"] or ARCHIVE_STEP_SECONDS),
+                    )
+                    return
+                if ARCHIVE_STOP_ERRORS.intersection(warnings):
+                    self.save_archive(progress, state="partial", warnings=warnings)
+                    marker.unlink(missing_ok=True)
+                    return
+                for day in result["days"]:
+                    for dataset, status in day["datasets"].items():
+                        if error := status.get("error"):
+                            progress.setdefault("health_errors", {})[dataset] = error
+                progress["health_until"] = start.isoformat()
+                progress["warnings"] = warnings
+        except AppError as exc:
+            with self.store.db:
+                self.store.defer_garmin(self.clock().timestamp(), exc)
+            if exc.status in {400, 401, 403} or exc.code in ARCHIVE_STOP_ERRORS:
+                self.save_archive(progress, state="partial", warnings=[exc.code])
+                marker.unlink(missing_ok=True)
+            else:
+                retry = max(self.store.garmin_retry_at(), self.clock().timestamp() + 30)
+                self.save_archive(progress, state="waiting", retry_at=retry, warnings=[exc.code])
+            return
+        activities_done = (
+            progress["activities_until"] == progress["start"] or "activities_error" in progress
+        )
+        if activities_done and progress["health_until"] == progress["start"]:
+            self.save_archive(progress, state="complete")
+            marker.unlink(missing_ok=True)
+        else:
+            self.save_archive(progress, retry_at=self.clock().timestamp() + ARCHIVE_STEP_SECONDS)
+
+    def save_archive(
+        self,
+        progress: dict[str, Any],
+        *,
+        state: str = "running",
+        retry_at: float = 0,
+        warnings: list[str] | None = None,
+    ) -> None:
+        coverage = self.store.health_coverage(self.cfg.timezone, progress["start"], progress["end"])
+        days = (
+            date.fromisoformat(progress["end"]) - date.fromisoformat(progress["start"])
+        ).days + 1
+        progress["health"] = {
+            dataset: {
+                "saved": (counts := coverage.get(dataset, {})).get("saved", 0),
+                "empty": counts.get("empty", 0),
+                "unchecked": days - counts.get("saved", 0) - counts.get("empty", 0),
+            }
+            for dataset in HISTORY_DATASETS
+        }
+        if state == "complete" and (
+            "activities_error" in progress
+            or any(dataset["unchecked"] for dataset in progress["health"].values())
+        ):
+            state = "partial"
+        progress.update(state=state, retry_at=retry_at, at=self.clock().isoformat())
+        if warnings is not None:
+            progress["warnings"] = warnings
+        with self.store.db:
+            self.store.set_meta("archive_result", compact(progress))
+        self.archive_retry_at = retry_at
 
     def process_training_request(self) -> None:
         request = next_training_request(self.cfg.data)
@@ -472,9 +634,9 @@ class Worker:
                     activity_id, activity_kind=None if running else activity.kind
                 ),
             )
-            if details is not None and (load := details.get("activity_training_load")) is not None:
+            if details:
                 with self.store.db:
-                    self.store.fill_training_load(activity_id, load, running=running)
+                    self.store.fill_training_metrics(activity_id, details, running=running)
                 self.store.export_pending()
         if not rate_limited:
             report = {
@@ -520,7 +682,9 @@ class Worker:
         self.store.export_pending()
         self.process_health_request()
         self.process_training_request()
-        self.store.prune(now.timestamp() - self.cfg.retain * 86400)
+        self.process_archive()
+        if self.cfg.retain:
+            self.store.prune(now.timestamp() - self.cfg.retain * 86400)
         return listed and imported and history_ok
 
 

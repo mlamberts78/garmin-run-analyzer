@@ -228,6 +228,7 @@ class HealthReports:
         historical_resting_heart_rate: bool = False,
         worker_wait: Callable[[float], None] | None = None,
         sync_started: float | None = None,
+        missing_only: bool = False,
     ) -> dict[str, Any]:
         now = self.clock()
         today = now.astimezone(self.zone).date()
@@ -243,6 +244,12 @@ class HealthReports:
                 return dates
             return [end]
 
+        def needs_check(day: date, dataset: str) -> bool:
+            entry = cache.get((day, dataset))
+            if missing_only:
+                return entry is None
+            return needs_health_check(entry, dataset, day, today, now_s, sync_started)
+
         def jobs() -> list[tuple[str, date, date]]:
             ordered = (
                 ("weight", *(name for name in requested if name != "weight"))
@@ -253,13 +260,7 @@ class HealthReports:
                 (dataset, first, last)
                 for dataset in ordered
                 for first, last in refresh_ranges(
-                    [
-                        day
-                        for day in requested_days(dataset)
-                        if needs_health_check(
-                            cache.get((day, dataset)), dataset, day, today, now_s, sync_started
-                        )
-                    ],
+                    [day for day in requested_days(dataset) if needs_check(day, dataset)],
                     DATASETS[dataset].range_days,
                 )
             ]

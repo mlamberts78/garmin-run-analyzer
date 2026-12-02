@@ -184,7 +184,12 @@ def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, mo
     source = FakeGarmin()
     source.runs.extend(
         [
-            Activity(987, "indoor_rowing", START + timedelta(minutes=5), {"timer_s": 900}),
+            Activity(
+                987,
+                "indoor_rowing",
+                START + timedelta(minutes=5),
+                {"timer_s": 900, "aerobic_training_effect": 2.7, "anaerobic_training_effect": 0.0},
+            ),
             Activity(988, "walking", START + timedelta(minutes=15), {"distance_m": 1000}),
         ]
     )
@@ -257,6 +262,9 @@ def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, mo
                 assert len(rowing.structuredContent["activities"]) == 1
                 assert rowing.structuredContent["activities"][0]["activity_id"] == 987
                 assert rowing.structuredContent["activities"][0]["timer_s"] == 900
+                assert rowing.structuredContent["activities"][0]["aerobic_training_effect"] == 2.7
+                assert rowing.structuredContent["activities"][0]["anaerobic_training_effect"] == 0.0
+                assert recent.structuredContent["activities"][0]["aerobic_training_effect"] is None
                 await session.call_tool("get_run", {"activity_id": 999})
                 assert last_mcp_report(tmp_path) is None
                 result = await session.call_tool("get_latest_run", {})

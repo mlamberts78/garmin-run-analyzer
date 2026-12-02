@@ -8,7 +8,8 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -19,9 +20,11 @@ from garmin_run_analyzer import cli
 from garmin_run_analyzer.cli import main
 from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Activity, Run
+from garmin_run_analyzer.health_data import HISTORY_DATASETS
 from garmin_run_analyzer.store import MIGRATIONS, open_store
 from garmin_run_analyzer.training import workout_steps, zone_profiles
 from garmin_run_analyzer.util import (
+    ARCHIVE_REQUEST,
     ENRICHMENT_CLAIM,
     ENRICHMENT_REQUEST,
     SYNC_CLAIM,
@@ -34,7 +37,7 @@ from garmin_run_analyzer.util import (
     utcnow,
     zone_request_path,
 )
-from garmin_run_analyzer.worker import Worker
+from garmin_run_analyzer.worker import ARCHIVE_STEP_SECONDS, Worker
 
 
 class Source:
@@ -427,6 +430,173 @@ def test_watch_resumes_health_sync_without_waiting_for_next_poll(tmp_path, monke
     assert len(source.requested) == 2  # Bootstrap and the first scheduled listing.
     with open_store(tmp_path) as store:
         assert json.loads(store.meta("health_sync_result"))["state"] == "complete"
+
+
+def test_three_year_archive_resumes_and_retries_only_unchecked_data(tmp_path):
+    cfg = Config(data=tmp_path)
+    clock, source = Clock(START), Source()
+    older = START - timedelta(days=800)
+    recent = START - timedelta(days=10)
+    source.runs = [
+        Run(7, "running", older, {"aerobic_training_effect": 3.2}),
+        Activity(8, "walking", older, {"anaerobic_training_effect": 0.0}),
+        Run(9, "running", recent, {"anaerobic_training_effect": 2.3}),
+    ]
+    activity_calls = source.requested
+    calls = []
+    blocked = True
+    rate_limited = False
+
+    class HealthSource:
+        def health(self, dataset, start, end):
+            nonlocal rate_limited
+            calls.append((dataset, start, end))
+            if not rate_limited:
+                rate_limited = True
+                raise AppError("garmin_http_429", status=429, retry_after=10)
+            if blocked and dataset == "sleep" and start <= older.date() <= end:
+                raise AppError("garmin_http_400", status=400)
+            if dataset == "daily_summary" and start <= older.date() <= end:
+                return {
+                    older.date().isoformat(): {
+                        "values": {"steps": 5000},
+                        "timestamps": {},
+                        "series": {},
+                    }
+                }
+            return {}
+
+    @contextmanager
+    def health_client(*_):
+        yield HealthSource()
+
+    def step():
+        with open_store(tmp_path, write=True) as store:
+            worker = Worker(cfg, store, source, lambda _: None, clock, health_source=health_client)
+            worker.process_archive()
+            return json.loads(store.meta("archive_result"))
+
+    with open_store(tmp_path, write=True) as store:
+        Worker(cfg, store, source, lambda _: None, clock).bootstrap(42)
+        source.runs[-1] = Run(
+            9, "running", recent, {"aerobic_training_effect": 3.8, "anaerobic_training_effect": 1.0}
+        )
+        with store.db:
+            store.save_health(
+                [(cfg.timezone, START.date().isoformat(), "daily_summary", START.timestamp(), None)]
+            )
+    marker = tmp_path / ARCHIVE_REQUEST
+    marker.touch()
+    assert any(path == marker for path, _ in cli.dashboard_requests(tmp_path))
+    waiting = step()
+    assert waiting["state"] == "waiting" and waiting["retry_at"] == START.timestamp() + 10
+    assert waiting["start"] == "2023-10-25" and waiting["end"] == "2026-10-25"
+    assert step() == waiting and len(calls) == 1
+    clock.now += timedelta(seconds=10)
+    for _ in range(40):
+        progress = step()
+        if not marker.exists():
+            break
+        clock.now += timedelta(seconds=ARCHIVE_STEP_SECONDS)
+    assert progress["state"] == "partial" and not marker.exists()
+    assert progress["activities_added"] == 2 and progress["activities_until"] == progress["start"]
+    assert progress["health"]["daily_summary"] == {"saved": 1, "empty": 1096, "unchecked": 0}
+    assert progress["health"]["sleep"]["unchecked"] == 30
+    assert progress["health_errors"] == {"sleep": "garmin_http_400"}
+    assert all(
+        (end - start).days < 30 and (dataset != "daily_summary" or end < START.date())
+        for dataset, start, end in calls
+    )
+    _, *archive_activity_calls = activity_calls
+    assert archive_activity_calls[0][1] == START
+    assert archive_activity_calls[-1][0].date() == date(2023, 10, 25)
+    assert all(
+        next_end == previous_start
+        for (previous_start, _), (_, next_end) in pairwise(archive_activity_calls)
+    )
+    count = len(activity_calls)
+    blocked = False
+    calls.clear()
+    marker.touch()
+    for _ in range(40):
+        progress = step()
+        if not marker.exists():
+            break
+        clock.now += timedelta(seconds=ARCHIVE_STEP_SECONDS)
+    assert progress["state"] == "complete" and not marker.exists()
+    assert [dataset for dataset, _, _ in calls] == ["sleep"]
+    assert len(activity_calls) == count
+    assert set(progress["health"]) == set(HISTORY_DATASETS)
+    with open_store(tmp_path) as store:
+        assert store.meta("watermark") == str(START.timestamp())
+        assert (
+            json.loads(store.run_payload(7))["metrics"]["aerobic_training_effect"]["value"] == 3.2
+        )
+        assert json.loads(store.activity_summary(8)["metrics"])["anaerobic_training_effect"] == 0.0
+        run = json.loads(store.run_payload(9))
+        assert run["metrics"]["aerobic_training_effect"] == {"value": 3.8, "source": "garmin_rest"}
+        assert run["metrics"]["anaerobic_training_effect"]["value"] == 2.3
+    marker.touch()
+    assert step() == progress and not marker.exists()
+
+
+def test_default_retention_preserves_old_archive_entries(tmp_path, monkeypatch):
+    monkeypatch.delenv("RETENTION_DAYS", raising=False)
+    cfg = Config.load()
+    assert cfg.retain == 0
+    clock, source = Clock(START), Source()
+    source.runs = [Run(2, "running", START - timedelta(days=10), {})]
+    cfg = Config(data=tmp_path)
+    with open_store(tmp_path, write=True) as store:
+        Worker(cfg, store, source, lambda _: None, clock).bootstrap(42)
+        clock.now += timedelta(days=3650)
+        assert Worker(cfg, store, source, lambda _: None, clock).once()
+        assert store.run_payload(2)
+        assert Worker(
+            Config(data=tmp_path, retain=180), store, source, lambda _: None, clock
+        ).once()
+        assert store.run_payload(2) is None
+
+
+def test_watch_processes_archive_blocks_between_regular_polls(tmp_path, monkeypatch):
+    cfg = Config(data=tmp_path, poll=900)
+    clock, source = Clock(START), Source()
+    with open_store(tmp_path, write=True) as store:
+        Worker(cfg, store, source, lambda _: None, clock).bootstrap(42)
+    (tmp_path / ARCHIVE_REQUEST).touch()
+
+    class HealthSource:
+        def health(self, dataset, start, end):
+            return {}
+
+    @contextmanager
+    def client(*_):
+        yield source
+
+    @contextmanager
+    def health_client(*_):
+        yield HealthSource()
+
+    def wait(_, seconds):
+        if seconds <= 0:
+            return
+        if len(source.requested) >= 4:
+            raise cli.Stopped()
+        assert clock.now < START + timedelta(seconds=10), "Archive waited for the scheduled poll"
+        clock.now += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(cli, "garmin_client", client)
+    monkeypatch.setattr(
+        cli, "Worker", lambda *args: Worker(*args, clock=clock, health_source=health_client)
+    )
+    monkeypatch.setattr(cli, "utcnow", clock)
+    monkeypatch.setattr(cli, "monotonic", lambda: (clock.now - START).total_seconds())
+    monkeypatch.setattr(cli.Stop, "wait", wait)
+    with pytest.raises(cli.Stopped):
+        cli.watch(cfg, cli.Stop())
+
+    _, _, first, second = source.requested
+    assert first[0] == second[1] and clock.now < START + timedelta(seconds=10)
 
 
 @pytest.mark.parametrize("failure", ["missing", "corrupt"])

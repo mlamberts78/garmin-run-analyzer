@@ -10,7 +10,7 @@ from typing import Any
 
 from .config import AppError
 from .garmin import Activity, Run
-from .normalize import Metrics
+from .normalize import TRAINING_METRICS, Metrics
 from .payload import refresh_activity_type
 from .util import atomic_write, compact
 
@@ -175,8 +175,7 @@ class Store:
         if cursor.rowcount == 1:
             self.db.execute("DELETE FROM other_activities WHERE id=?", (run.id,))
             return True
-        if (load := run.metrics.get("activity_training_load")) is not None:
-            self.fill_training_load(run.id, load, running=True)
+        self.fill_training_metrics(run.id, run.metrics, running=True)
         if run.kind != "running":
             row = self.db.execute(
                 "SELECT payload FROM activities WHERE id=? AND kind NOT IN (?, 'pruned')",
@@ -210,28 +209,39 @@ class Store:
         )
         if cursor.rowcount == 1:
             return True
+        previous = json.loads(
+            self.db.execute(
+                "SELECT metrics FROM other_activities WHERE id=?", (activity.id,)
+            ).fetchone()[0]
+        )
+        training = {key: previous[key] for key in TRAINING_METRICS if key in previous}
+        fields = (*fields[:2], compact({**training, **activity.metrics}))
         self.db.execute(
             """UPDATE other_activities SET kind=?, started=?, metrics=? WHERE id=?
                AND (kind, started, metrics) != (?, ?, ?)""",
             (*fields, activity.id, *fields),
         )
-        if (load := activity.metrics.get("activity_training_load")) is not None:
-            self.fill_training_load(activity.id, load, running=False)
+        self.fill_training_metrics(activity.id, activity.metrics, running=False)
         return False
 
-    def fill_training_load(self, activity_id: int, value: float, *, running: bool) -> None:
+    def fill_training_metrics(self, activity_id: int, metrics: Metrics, *, running: bool) -> None:
         table = "activities" if running else "other_activities"
-        entry: object = {"value": value, "source": "garmin_rest"} if running else value
         publish = ", exported=CASE WHEN payload IS NULL THEN exported ELSE 0 END" if running else ""
-        self.db.execute(
-            f"""UPDATE {table} SET metrics=json_set(COALESCE(metrics,'{{}}'), '$.activity_training_load', ?),
-                    payload=CASE WHEN payload IS NULL THEN NULL
-                        ELSE json_set(payload, '$.metrics.activity_training_load', json(?)) END {publish}
-                WHERE id=? AND kind!='pruned' AND
-                    (CASE WHEN payload IS NULL THEN json_extract(metrics, '$.activity_training_load')
-                          ELSE json_extract(payload, '$.metrics.activity_training_load') END) IS NULL""",
-            (value, compact(entry), activity_id),
-        )
+        for key in TRAINING_METRICS:
+            if (value := metrics.get(key)) is None:
+                continue
+            entry: object = {"value": value, "source": "garmin_rest"} if running else value
+            metric, payload = f"$.{key}", f"$.metrics.{key}"
+            existing = f"{payload}.value" if running else payload
+            self.db.execute(
+                f"""UPDATE {table} SET metrics=json_set(COALESCE(metrics,'{{}}'), ?, ?),
+                        payload=CASE WHEN payload IS NULL THEN NULL
+                            ELSE json_set(payload, ?, json(?)) END {publish}
+                    WHERE id=? AND kind!='pruned' AND
+                        (CASE WHEN payload IS NULL THEN json_extract(metrics, ?)
+                              ELSE json_extract(payload, ?) END) IS NULL""",
+                (metric, value, payload, compact(entry), activity_id, metric, existing),
+            )
 
     def activities_between(self, start: float, end: float) -> list[sqlite3.Row]:
         return self.db.execute(
@@ -369,7 +379,7 @@ class Store:
                       FROM activities WHERE payload IS NOT NULL AND exported=1"""
         if include_other:
             entries += """ UNION ALL SELECT id, kind, started,
-                             COALESCE(json_extract(payload, '$.metrics'), metrics),
+                             json_patch(metrics, COALESCE(json_extract(payload, '$.metrics'), '{}')),
                              json_extract(payload, '$.partial'), payload IS NULL,
                              next_attempt IS NOT NULL, 0
                            FROM other_activities"""
@@ -470,6 +480,17 @@ class Store:
             (timezone, start, end),
         ).fetchall()
 
+    def health_coverage(self, timezone: str, start: str, end: str) -> dict[str, dict[str, int]]:
+        return {
+            dataset: {"saved": saved, "empty": empty}
+            for dataset, saved, empty in self.db.execute(
+                """SELECT dataset, count(payload), count(*) - count(payload)
+                   FROM health_cache WHERE timezone=? AND day BETWEEN ? AND ?
+                   GROUP BY dataset""",
+                (timezone, start, end),
+            )
+        }
+
     def latest_weight(self, timezone: str, end: str) -> sqlite3.Row | None:
         return self.db.execute(
             """SELECT day, payload
@@ -545,6 +566,7 @@ class Store:
         return {
             "initialized": self.meta("initialized") is not None,
             "history_request_result": json.loads(self.meta("history_request_result") or "null"),
+            "archive_result": json.loads(self.meta("archive_result") or "null"),
             "sync_request_result": json.loads(self.meta("sync_request_result") or "null"),
             "garmin_retry_at": iso(str(self.garmin_retry_at())) if self.garmin_retry_at() else None,
             "last_successful_poll": iso(self.meta("watermark")),

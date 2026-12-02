@@ -22,6 +22,7 @@ from garmin_run_analyzer.payload import build_activity
 from garmin_run_analyzer.store import open_store
 from garmin_run_analyzer.tunnel_status import LAST_REPORT_FILE, STATUS_FILE
 from garmin_run_analyzer.util import (
+    ARCHIVE_REQUEST,
     ENRICHMENT_REQUEST,
     SYNC_REQUEST,
     health_request_path,
@@ -576,7 +577,12 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
                     102,
                     "indoor_rowing",
                     datetime(2026, 11, 30, 12, tzinfo=UTC),
-                    {"timer_s": 900, "activity_training_load": 37},
+                    {
+                        "timer_s": 900,
+                        "activity_training_load": 37,
+                        "aerobic_training_effect": 3.5,
+                        "anaerobic_training_effect": 0,
+                    },
                 ),
                 (
                     103,
@@ -599,7 +605,12 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
                             "floors": floors,
                             "seconds": seconds,
                             "timer_s": 900,
-                        }
+                            "fetched": now.timestamp(),
+                        },
+                        "checked_at": now.isoformat(),
+                        "workouts": [],
+                        "matched_laps": [],
+                        "errors": {},
                     },
                 )
             for day, hrv, steps in (
@@ -635,6 +646,9 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
             and "/activities/103" not in month
         )
         assert "45 ms" in month and "1.000 stappen" in month and "Alle gezondheidsmetingen" in month
+        assert "Aeroob trainingseffect</td><td>3,5 / 5</td><td>3,5 / 5</td><td>1 van 2" in month
+        assert "Anaeroob trainingseffect</td><td>0,0 / 5</td><td>0,0 / 5</td><td>1 van 2" in month
+        assert "Anaeroob trainingseffect</dt><dd>0,0 / 5" in request(server, "/activities/102")[2]
         week = request(server, week_url)[2]
         assert (
             "Week van 30 november 2026" in week
@@ -643,8 +657,10 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
         )
         assert "/activities/103" in week and "/activities/101" not in week
         assert "60 ms" in week and "Dagelijkse trainingstotalen" in week
+        assert "Aeroob trainingseffect" in week and "Hoogste" in week
         day = request(server, "/summary?period=day&date=2026-12-01")[2]
         assert "/activities/103" in day and "/activities/102" not in day and "70 ms" in day
+        assert "Aeroob trainingseffect</td><td>—</td><td>—</td><td>0 van 1" in day
         assert request(server, month_url, password=False)[0] == 401
         assert request(server, "/summary?period=year")[0] == 400
         form = {"csrf": server.csrf, "period": "week", "date": "2026-11-30"}
@@ -660,9 +676,68 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
         month_form = {**form, "period": "month"}
         assert request(server, "/summary/health", body=month_form)[0] == 303
         health = health_request_path(tmp_path, datetime(2026, 11, 30).date(), 30)
-        assert health.is_file() and (health, health.stat().st_mtime_ns) in dashboard_requests(
-            tmp_path
+        assert health.read_text() == "missing" and (
+            health,
+            health.stat().st_mtime_ns,
+        ) in dashboard_requests(tmp_path)
+
+
+def test_archive_request_and_recent_health_update_are_separate_from_view(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 2, 11, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.set_meta("initialized", str(now.timestamp()))
+        form = {"csrf": server.csrf}
+        status = request(server, "/status")[2]
+        assert 'action="/archive"' in status and "3 jaar importeren" in status
+        assert request(server, "/archive", body=form, password=False)[0] == 401
+        assert request(server, "/archive", body=form, origin="http://outside.invalid")[0] == 403
+        code, headers, _ = request(server, "/archive", body=form)
+        assert code == 303 and "Location: /status#archive" in headers
+        marker = tmp_path / ARCHIVE_REQUEST
+        request_id = marker.stat().st_mtime_ns
+        assert "De geschiedenisimport staat in de wachtrij." in request(server, "/status")[2]
+        assert request(server, "/archive", body=form)[0] == 303
+        assert marker.stat().st_mtime_ns == request_id
+
+        marker.unlink()
+        with open_store(tmp_path, write=True) as store, store.db:
+            store.set_meta(
+                "archive_result",
+                json.dumps(
+                    {
+                        "start": "2023-12-02",
+                        "end": "2026-12-02",
+                        "activities_until": "2023-12-02",
+                        "activities_added": 65,
+                        "state": "complete",
+                        "warnings": [],
+                        "health": {"sleep": {"saved": 900, "empty": 197, "unchecked": 0}},
+                    }
+                ),
+            )
+        status = request(server, "/status")[2]
+        assert "1.097 van 1.097 kalenderdagen gecontroleerd" in status
+        assert "65 samenvattingen toegevoegd" in status and "De import is voltooid." in status
+        assert 'action="/archive"' not in status
+        assert request(server, "/archive", body=form)[0] == 303 and not marker.exists()
+
+        health = request(server, "/health?date=2024-01-03&days=90")[2]
+        form_html = health.split('action="/health/update"', 1)[1].split("</form>", 1)[0]
+        assert "Nu bijwerken" in form_html
+        assert not list(tmp_path.glob(".health-request-*"))
+        code, headers, _ = request(server, "/health/update", body=form)
+        assert code == 303 and "/health?date=2026-12-02&days=7" in headers
+        assert health_request_path(tmp_path, now.date(), 7).is_file()
+        detail = request(server, "/health?date=2024-01-03&days=90&metric=resting_heart_rate")[2]
+        assert "Dagdetails ophalen" in detail
+        code, headers, _ = request(
+            server,
+            "/health/sync",
+            body={**form, "date": "2024-01-03", "days": "1", "metric": "resting_heart_rate"},
         )
+        assert code == 303 and "/health?date=2024-01-03&days=7&metric=resting_heart_rate" in headers
 
 
 def test_training_load_shows_personal_run_rating_and_comparable_periods(tmp_path, monkeypatch):

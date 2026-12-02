@@ -15,6 +15,7 @@ from conftest import START
 
 from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Garmin, activity_hierarchy, retry_after
+from garmin_run_analyzer.normalize import fit_metrics
 
 
 def jwt(expiry: float) -> str:
@@ -456,7 +457,13 @@ def test_paginated_hierarchy_and_documented_shapes(synthetic_key, monkeypatch):
                         activity(41, "rowing"),
                         activity(42, "cycling"),
                         activity(5, "virtual_run"),
-                        {**activity(43, "indoor_rowing"), "avgStrokeCadence": 27, "distance": 2000},
+                        {
+                            **activity(43, "indoor_rowing"),
+                            "avgStrokeCadence": 27,
+                            "distance": 2000,
+                            "aerobicTrainingEffect": 2.9,
+                            "anaerobicTrainingEffect": 0,
+                        },
                     ]
                 ),
             ),
@@ -464,7 +471,18 @@ def test_paginated_hierarchy_and_documented_shapes(synthetic_key, monkeypatch):
             response(200, '{"activityId":1,"summaryDTO":{"averageRunCadence":172}}'),
             response(
                 200,
-                '{"activityId":43,"summaryDTO":{"averagePower":130,"averageStrokeCadence":28,"averageRunCadence":172}}',
+                json.dumps(
+                    {
+                        "activityId": 43,
+                        "summaryDTO": {
+                            "averagePower": 130,
+                            "averageStrokeCadence": 28,
+                            "averageRunCadence": 172,
+                            "trainingEffect": 3.1,
+                            "anaerobicTrainingEffect": 5.2,
+                        },
+                    }
+                ),
             ),
         ],
     )
@@ -482,7 +500,12 @@ def test_paginated_hierarchy_and_documented_shapes(synthetic_key, monkeypatch):
     ]
     assert runs[0].metrics == {"cadence_spm": 171.5}
     assert runs[-3].metrics == {}
-    assert runs[-1].metrics == {"distance_m": 2000, "stroke_rate_spm": 27}
+    assert runs[-1].metrics == {
+        "distance_m": 2000,
+        "stroke_rate_spm": 27,
+        "aerobic_training_effect": 2.9,
+        "anaerobic_training_effect": 0.0,
+    }
     assert [parse_qs(urlsplit(call.url).query)["start"] for call in calls[2:5]] == [
         ["0"],
         ["3"],
@@ -492,7 +515,13 @@ def test_paginated_hierarchy_and_documented_shapes(synthetic_key, monkeypatch):
     assert source.details(43, activity_kind="indoor_rowing") == {
         "power_w": 130,
         "stroke_rate_spm": 28,
+        "aerobic_training_effect": 3.1,
     }
+    assert fit_metrics(
+        {"total_training_effect": 4.0, "total_anaerobic_training_effect": 1.5},
+        summary=True,
+        running=False,
+    ) == {"aerobic_training_effect": 4.0, "anaerobic_training_effect": 1.5}
 
 
 @pytest.mark.parametrize(

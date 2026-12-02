@@ -31,7 +31,7 @@ from .config import AppError, Config
 from .fit import FitRun, parse_activity
 from .garmin import Run, garmin_source
 from .health import HealthReports, LiveSource
-from .normalize import Metrics, pace
+from .normalize import TRAINING_EFFECTS, Metrics, pace
 from .payload import bounded_report, build, refresh_activity_type
 from .store import Store, open_store
 from .tunnel_status import LAST_REPORT_FILE, monitor_tunnel
@@ -202,6 +202,7 @@ class RunReports:
                     "distance_m": metrics.get("distance_m"),
                     "timer_s": metrics.get("timer_s"),
                     "average_pace_s_per_km": pace(metrics.get("speed_mps")),
+                    **{key: metrics.get(key) for key in TRAINING_EFFECTS},
                     "partial": bool(row["partial"]),
                 }
             )
@@ -226,6 +227,7 @@ class RunReports:
                     "heart_rate_bpm": metrics.get("heart_rate_bpm"),
                     "power_w": metrics.get("power_w"),
                     "stroke_rate_spm": metrics.get("stroke_rate_spm"),
+                    **{key: metrics.get(key) for key in TRAINING_EFFECTS},
                 }
             )
         return {"source": "stored", "activities": activities}
@@ -313,7 +315,7 @@ def create_mcp_app(
 
     @server.tool(annotations=read_only)
     def list_recent_runs(limit: Annotated[int, Field(ge=1, le=20)] = 5) -> dict[str, Any]:
-        """List up to twenty stored runs with their dates, activity IDs and basic metrics."""
+        """List up to twenty stored runs with dates, activity IDs and available training effect."""
         return tool_result(reports.list_recent_runs, limit)
 
     @server.tool(annotations=read_only)
@@ -321,7 +323,7 @@ def create_mcp_app(
         limit: Annotated[int, Field(ge=1, le=20)] = 10,
         activity_type: Annotated[str | None, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")] = None,
     ) -> dict[str, Any]:
-        """List stored Garmin activities. Filter by an exact Garmin type such as walking or indoor_rowing."""
+        """List stored activities with available aerobic and anaerobic training effect. Optionally filter by Garmin activity type."""
         return tool_result(reports.list_recent_activities, limit, activity_type)
 
     @server.tool(annotations=read_only)

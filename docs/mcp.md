@@ -35,7 +35,7 @@ Both MCP containers use a separate Docker network and publish no ports. The tunn
 
 After updating the containers with `git pull --ff-only` and `docker compose up -d --build`, open **Plugins** in ChatGPT on the web. Open the details of your existing Garmin Run Analyzer connection and select **Refresh**. Confirm that `list_planned_workouts` appears and is enabled alongside the activity and health tools. For an app published by your workspace, ask the workspace admin or owner to apply the update. [OpenAI instructions for refreshing plugin metadata](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata) · [Workspace app updates](https://help.openai.com/en/articles/12584461-developer-mode-and-full-mcp-connectors-in-chatgpt-beta)
 
-Start a new Work conversation, select the Garmin plugin with `@`, and ask it to use `list_recent_activities` to list your recent training across sports. If the tool is available but returns only runs, use **Nu synchroniseren** on the dashboard for recent activities or **Garmin-imports → Geschiedenis importeren → Activiteiten importeren** for older history. Check that the activities appear under **Recente activiteiten** on the dashboard and ask again.
+Start a new Work conversation, select the Garmin plugin with `@`, and ask it to use `list_recent_activities` to list your recent training across sports. If the tool is available but returns only runs, use **Nu synchroniseren** on the dashboard for recent activities or **Status → Geschiedenis importeren → 3 jaar importeren** for older history. Check that the activities appear under **Recente activiteiten** on the dashboard and ask again.
 
 ## Tools
 

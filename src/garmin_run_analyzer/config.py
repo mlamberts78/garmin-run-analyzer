@@ -36,7 +36,7 @@ class Config:
     history: int = 42
     overlap: int = 7
     lookback: int = 90
-    retain: int = 180
+    retain: int = 0
     timeout: int = 15
     http_interval_ms: int = 1000
     max_download: int = 16 * 1024 * 1024
@@ -58,7 +58,7 @@ class Config:
             history=integer("HISTORY_DAYS", 42, 1, 365),
             overlap=integer("OVERLAP_DAYS", 7, 1, 365),
             lookback=integer("MAX_LOOKBACK_DAYS", 90, 1, 365),
-            retain=integer("RETENTION_DAYS", 180, 1, 3650),
+            retain=integer("RETENTION_DAYS", 0, 0, 3650),
             timeout=integer("REQUEST_TIMEOUT_SECONDS", 15, 1, 120),
             http_interval_ms=integer("REQUEST_INTERVAL_MS", 1000, 100, 10000),
             max_download=integer("MAX_DOWNLOAD_BYTES", 16 * 1024**2, 1024, 64 * 1024**2),
