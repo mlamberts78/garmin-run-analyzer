@@ -113,8 +113,9 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .load-advice p + p { margin-top: .5rem; }
 .load-advice .advice-status { color: var(--level-color, var(--muted)); font-size: 1.2rem; font-weight: 650; }
 .load-advice ul { margin-block: .35rem .8rem; padding-inline-start: 1.35rem; }
-.zone-balance { margin-block: .75rem; padding: .5rem .75rem; border-inline-start: .2rem solid var(--level-color, var(--border)); background: var(--level-background, #202e39); }
-.zone-balance strong { color: var(--level-color, var(--muted)); }
+.friel-summary { margin-block: .75rem; padding-block-end: .75rem; border-bottom: 1px solid var(--border); }
+.friel-summary h3 { margin-block: .4rem; }
+.friel-metrics { margin-block: .75rem; }
 .load-comparison meter { width: 5rem; }
 .load-comparison meter::-webkit-meter-optimum-value { background: var(--level-color, var(--muted)); }
 .load-comparison meter::-moz-meter-bar { background: var(--level-color, var(--muted)); }

@@ -17,7 +17,7 @@ from .health_data import DETAIL_DATASETS, HISTORY_DATASETS
 from .normalize import Metrics
 from .payload import build, build_activity
 from .store import Store
-from .training import time_in_zones, workout_laps, zone_sport
+from .training import friel_floors, time_in_zones, workout_laps, zone_sport
 from .util import (
     ARCHIVE_REQUEST,
     ENRICHMENT_CLAIM,
@@ -589,14 +589,24 @@ class Worker:
 
         snapshot = json.loads(self.store.meta("heart_rate_zones_snapshot") or "null")
         max_age = 900 if snapshot and snapshot.get("error") else 86400
-        if snapshot is None or not 0 <= now.timestamp() - snapshot["fetched"] < max_age:
+        if (
+            snapshot is None
+            or "running_reference" not in snapshot
+            or not 0 <= now.timestamp() - snapshot["fetched"] < max_age
+        ):
             snapshot = None
-            if (profiles := fetch("zones", self.source.heart_rate_zones)) is not None:
-                snapshot = {"fetched": self.clock().timestamp(), "profiles": profiles}
+            if (settings := fetch("zones", self.source.heart_rate_zones)) is not None:
+                profiles, running_reference = settings
+                snapshot = {
+                    "fetched": self.clock().timestamp(),
+                    "profiles": profiles,
+                    "running_reference": running_reference,
+                }
             elif not rate_limited and errors.get("zones") in {"garmin_http_401", "garmin_http_403"}:
                 snapshot = {
                     "fetched": self.clock().timestamp(),
                     "profiles": {},
+                    "running_reference": {},
                     "error": errors["zones"],
                 }
             if snapshot is not None:
@@ -613,9 +623,31 @@ class Worker:
         zones = None
         profiles = snapshot["profiles"] if snapshot else {}
         selected = sport if sport in profiles else "DEFAULT"
+        friel: dict[str, Any] | None = None
+        if running:
+            reference = snapshot["running_reference"] if snapshot else {}
+            lthr = reference.get("lthr_bpm")
+            source = "garmin_profile"
+            floors = friel_floors(lthr, reference) if lthr is not None else []
+            if not floors:
+                source = "garmin_activity"
+                lthr = fetch(
+                    "lactate_threshold", lambda: self.source.activity_lactate_threshold(activity_id)
+                )
+                floors = friel_floors(lthr, reference) if lthr is not None else []
+            if floors:
+                friel = {
+                    "lthr_bpm": lthr,
+                    "max_bpm": reference.get("max_bpm"),
+                    "resting_bpm": reference.get("resting_bpm"),
+                    "source": source,
+                    "floors": floors,
+                    "seconds": None,
+                    "timer_s": None,
+                }
         fit = (
             fetch("recording", lambda: self.fetch_fit(activity))
-            if selected in profiles or plans
+            if selected in profiles or plans or friel
             else None
         )
         if snapshot and selected in profiles:
@@ -627,6 +659,9 @@ class Worker:
                 "seconds": time_in_zones(fit, floors) if fit else None,
                 "timer_s": fit.summary["timer_s"] if fit else None,
             }
+        if friel and fit:
+            friel["seconds"] = time_in_zones(fit, friel["floors"])
+            friel["timer_s"] = fit.summary["timer_s"]
         if not zones_only and "activity_training_load" not in json.loads(row["metrics"] or "{}"):
             details = fetch(
                 "activity",
@@ -660,6 +695,15 @@ class Worker:
                 )
             if previous and (zones is None or not zones["seconds"] or not sum(zones["seconds"])):
                 report["zones"] = previous["zones"] or zones
+            if running:
+                last_friel = previous.get("friel") if previous else None
+                if last_friel and (
+                    friel is None
+                    or any(last_friel["seconds"] or ())
+                    and not any(friel["seconds"] or ())
+                ):
+                    friel = last_friel
+                report["friel"] = friel
             with self.store.db:
                 self.store.save_training_analysis(activity_id, now.timestamp(), report)
             marker.unlink(missing_ok=True)

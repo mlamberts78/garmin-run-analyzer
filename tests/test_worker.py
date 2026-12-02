@@ -22,7 +22,7 @@ from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Activity, Run
 from garmin_run_analyzer.health_data import HISTORY_DATASETS
 from garmin_run_analyzer.store import MIGRATIONS, open_store
-from garmin_run_analyzer.training import workout_steps, zone_profiles
+from garmin_run_analyzer.training import workout_steps, zone_settings
 from garmin_run_analyzer.util import (
     ARCHIVE_REQUEST,
     ENRICHMENT_CLAIM,
@@ -191,13 +191,17 @@ def test_training_analysis_reuses_zones_and_matches_fit_laps_to_workout_steps(tm
     class TrainingSource(Source):
         zone_calls = 0
         workout_calls = 0
+        fallback_lthr = 165
 
         def heart_rate_zones(self):
             self.zone_calls += 1
-            return zone_profiles(
+            return zone_settings(
                 [
                     {
                         "sport": "RUNNING",
+                        "lactateThresholdHeartRateUsed": 160,
+                        "maxHeartRateUsed": 181,
+                        "restingHeartRateUsed": 52,
                         **{
                             f"zone{i}Floor": floor
                             for i, floor in enumerate((90, 110, 130, 145, 165), 1)
@@ -205,6 +209,9 @@ def test_training_analysis_reuses_zones_and_matches_fit_laps_to_workout_steps(tm
                     }
                 ]
             )
+
+        def activity_lactate_threshold(self, activity_id):
+            return self.fallback_lthr
 
         def workouts(self, activity_id):
             self.workout_calls += 1
@@ -251,9 +258,19 @@ def test_training_analysis_reuses_zones_and_matches_fit_laps_to_workout_steps(tm
         report = store.training_analysis(7)
         assert not marker.exists() and report["errors"] == {}
         assert report["zones"]["seconds"] == [0, 0, 0, 60, 60, 0]
+        assert report["friel"] == {
+            "lthr_bpm": 160,
+            "max_bpm": 181,
+            "resting_bpm": 52,
+            "source": "garmin_profile",
+            "floors": [136, 144, 152, 160, 165, 170],
+            "seconds": [0, 60, 60, 0, 0, 0, 0],
+            "timer_s": 120,
+        }
         assert [lap["step"] for lap in report["matched_laps"]] == [0, 0]
         assert report["matched_laps"][0]["pace_s_per_km"] == 333.33
         assert "private note" not in json.dumps(report)
+        assert "friel" not in json.loads(store.run_payload(7))
         assert (
             json.loads(store.run_payload(7))["metrics"]["activity_training_load"]["value"] == 82.4
         )
@@ -270,6 +287,15 @@ def test_training_analysis_reuses_zones_and_matches_fit_laps_to_workout_steps(tm
             rechecked["workouts"] == report["workouts"]
             and rechecked["matched_laps"] == report["matched_laps"]
         )
+        snapshot = json.loads(store.meta("heart_rate_zones_snapshot"))
+        del snapshot["running_reference"]["lthr_bpm"]
+        with store.db:
+            store.set_meta("heart_rate_zones_snapshot", json.dumps(snapshot))
+        zones.touch()
+        worker.process_dashboard_requests()
+        fallback = store.training_analysis(7)["friel"]
+        assert fallback["lthr_bpm"] == 165 and fallback["source"] == "garmin_activity"
+        assert fallback["seconds"] == [60, 0, 60, 0, 0, 0, 0]
 
 
 def test_failed_listing_watermark_gap_and_bootstrap_gate(tmp_path, monkeypatch, capsys):

@@ -245,7 +245,8 @@ class Store:
 
     def activities_between(self, start: float, end: float) -> list[sqlite3.Row]:
         return self.db.execute(
-            """SELECT sessions.*, json_extract(analysis.payload, '$.zones') AS zones
+            """SELECT sessions.*, json_extract(analysis.payload, '$.zones') AS zones,
+                      json_extract(analysis.payload, '$.friel') AS friel
                FROM (
                  SELECT id, kind, started, metrics, 1 AS is_run,
                         exported=1 AND payload IS NOT NULL AS report_ready FROM activities

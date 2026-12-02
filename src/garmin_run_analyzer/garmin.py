@@ -32,7 +32,7 @@ from .health_data import (
     normalize_weights,
 )
 from .normalize import Metrics, activity_metrics, number, rest_metrics
-from .training import workout_steps, zone_profiles
+from .training import workout_steps, zone_settings
 from .util import parse_time, utcnow
 
 PAGE_SIZE = 99
@@ -69,9 +69,10 @@ class Activity:
 class Source(Protocol):
     def list_activities(self, start: datetime, end: datetime) -> list[Run | Activity]: ...
     def details(self, activity_id: int, *, activity_kind: str | None = None) -> Metrics: ...
+    def activity_lactate_threshold(self, activity_id: int) -> float | None: ...
     def download(self, activity_id: int) -> bytes: ...
     def health(self, dataset: str, start: date, end: date) -> dict[str, dict[str, Any]]: ...
-    def heart_rate_zones(self) -> dict[str, list[int]]: ...
+    def heart_rate_zones(self) -> tuple[dict[str, list[int]], dict[str, float]]: ...
     def workouts(self, activity_id: int) -> list[dict[str, Any]]: ...
 
 
@@ -303,7 +304,7 @@ class Garmin:
             offset += len(page)
         raise AppError("activity_page_limit_reached")
 
-    def details(self, activity_id: int, *, activity_kind: str | None = None) -> Metrics:
+    def activity_summary_fields(self, activity_id: int) -> dict[str, Any]:
         value = self.call(lambda: self.client.get_activity(activity_id))
         if (
             not isinstance(value, dict)
@@ -314,9 +315,18 @@ class Garmin:
         summary = value.get("summaryDTO")
         if not isinstance(summary, dict) or not summary:
             raise AppError("activity_details_unavailable")
+        return summary
+
+    def details(self, activity_id: int, *, activity_kind: str | None = None) -> Metrics:
+        summary = self.activity_summary_fields(activity_id)
         if activity_kind is not None:
             return activity_metrics(summary, rowing=activity_kind in ROWING_TYPES, details=True)
         return rest_metrics(summary, details=True)
+
+    def activity_lactate_threshold(self, activity_id: int) -> float | None:
+        return number(
+            self.activity_summary_fields(activity_id).get("lactateThresholdHeartRate"), 1, 255
+        )
 
     def download(self, activity_id: int) -> bytes:
         return self.call(lambda: self.client.download_activity(activity_id))
@@ -394,8 +404,8 @@ class Garmin:
                 raise errors[0]
         return reports
 
-    def heart_rate_zones(self) -> dict[str, list[int]]:
-        return zone_profiles(self.call(self.client.get_heart_rate_zones))
+    def heart_rate_zones(self) -> tuple[dict[str, list[int]], dict[str, float]]:
+        return zone_settings(self.call(self.client.get_heart_rate_zones))
 
     def workouts(self, activity_id: int) -> list[dict[str, Any]]:
         return workout_steps(self.call(partial(self.client.get_activity_workouts, activity_id)))

@@ -37,7 +37,7 @@ from .health_data import (
 )
 from .normalize import pace
 from .store import Store, open_store
-from .training import zone_sport
+from .training import FRIEL_ZONE_LABELS, zone_sport
 from .training_load import (
     ACTIVITY_LOAD_DAYS,
     MIN_ACTIVITY_SCORES,
@@ -117,8 +117,10 @@ COMPARISON_HEALTH = (
     ("Stappen totaal", "steps", sum),
 )
 ZONE_LABELS = ("Onder zone 1", "Zone 1", "Zone 2", "Zone 3", "Zone 4", "Zone 5")
-ZONE_BALANCE_MIN_COVERAGE = 75
-ZONE_BALANCE_QUIET_SHARE = 70
+FRIEL_SOURCES = {
+    "garmin_profile": "Garmin-hardloopprofiel bij analyse",
+    "garmin_activity": "Garmin-activiteit",
+}
 HOST = re.compile(r"(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::[0-9]{1,5})?", re.IGNORECASE)
 RUN_NAMES = {
     "running": "Hardlopen",
@@ -1933,32 +1935,84 @@ def zone_meter(label: str, seconds: float, total: float) -> str:
     return f'<meter min="0" max="100" value="{share:.2f}" aria-label="{description}" title="{description}"></meter> {share:.0f}%'
 
 
-def zone_balance(seconds: list[float], covered: int, coverage: float | None) -> str:
-    coverage_text = (
-        f"{format_number(coverage, 1)}% van de trainingstijd gemeten. "
-        if coverage is not None
-        else ""
-    )
-    if covered < 2 or coverage is None or coverage < ZONE_BALANCE_MIN_COVERAGE:
-        return f"""<div class="zone-balance advice-unknown"><p><strong>Onvoldoende zonegegevens</strong></p>
-<p class="muted">{coverage_text}Voor een beoordeling zijn minstens twee activiteiten met zonetijd en {ZONE_BALANCE_MIN_COVERAGE}% gemeten trainingstijd nodig.</p></div>"""
+def saved_friel(row: sqlite3.Row) -> dict[str, Any] | None:
+    return json.loads(row["friel"]) if row["friel"] else None
 
-    total = sum(seconds)
-    quiet = round(100 * sum(seconds[:3]) / total, 1)
-    moderate = 100 * seconds[3] / total
-    intense = 100 * sum(seconds[4:]) / total
-    mostly_quiet = quiet >= ZONE_BALANCE_QUIET_SHARE
-    state = "steady" if mostly_quiet else "monitor"
-    heading = "Overwegend rustig" if mostly_quiet else "Relatief veel matige of intensieve tijd"
-    shares = " · ".join(
-        f"{label} {format_number(share, 1)}%"
-        for label, share in (("Rustig", quiet), ("Matig", moderate), ("Intensief", intense))
+
+def has_friel_time(report: dict[str, Any] | None) -> bool:
+    return bool(report and any(report["seconds"] or ()))
+
+
+def heart_rate_ranges(floors: Sequence[int]) -> list[str]:
+    return [
+        f"Onder {floors[0]} bpm",
+        *(f"{lo}–{hi - 1} bpm" for lo, hi in itertools.pairwise(floors)),
+        f"{floors[-1]} bpm en hoger",
+    ]
+
+
+def friel_references(reports: list[dict[str, Any]]) -> str:
+    references = {
+        (
+            report["lthr_bpm"],
+            report["source"],
+            tuple(report["floors"]),
+            report.get("max_bpm"),
+            report.get("resting_bpm"),
+        )
+        for report in reports
+    }
+    rows = [
+        (
+            health_value(lthr, "bpm"),
+            heart_rate_ranges(floors)[1],
+            FRIEL_SOURCES[source],
+            health_value(maximum, "bpm"),
+            health_value(resting, "bpm"),
+        )
+        for lthr, source, floors, maximum, resting in sorted(
+            references, key=lambda row: (row[0], row[1], row[3] or 0, row[4] or 0)
+        )
+    ]
+    return table(("Drempel", "Friel-zone 2", "Bron", "Max. hartslag", "Rusthartslag"), rows)
+
+
+def friel_period(runs: list[tuple[dict[str, Any] | None, float | None]]) -> str:
+    measured = [report for report, _ in runs if report and has_friel_time(report)]
+    header = "<h3>Friel-zones voor hardlopen</h3>"
+    if not measured:
+        references = [report for report, _ in runs if report is not None]
+        if references:
+            return f'{header}<p class="muted">De Garmin-drempel is bekend. Er is nog geen bruikbare FIT-hartslagtijd gemeten.</p>{friel_references(references)}'
+        return f'{header}<p class="muted">Nog geen gemeten Friel-zonetijd. Een Garmin-lactaatdrempel voor hardlopen en een FIT-opname met hartslag zijn nodig. Kies Zonetijd ophalen om beschikbare gegevens te berekenen.</p>'
+
+    time_by_zone = [
+        sum(column) for column in zip(*(report["seconds"] for report in measured), strict=True)
+    ]
+    total = sum(time_by_zone)
+    timers = [timer for _, timer in runs if timer is not None and timer > 0]
+    coverage = f"{len(measured)} van {len(runs)} hardloopsessies · {duration(total)} gemeten"
+    if len(timers) == len(runs):
+        measured_timer = sum(
+            min(sum(report["seconds"]), timer)
+            for report, timer in runs
+            if report and report["seconds"] and timer is not None
+        )
+        coverage += (
+            f" · {format_number(100 * measured_timer / sum(timers), 1)}% van de hardlooptijd"
+        )
+    parts = (
+        ("Onder zone 2", time_by_zone[0], "low"),
+        ("In zone 2", time_by_zone[1], "typical"),
+        ("Boven zone 2", sum(time_by_zone[2:]), "high"),
     )
-    note = f"Richtpunt voor duursport is minstens {ZONE_BALANCE_QUIET_SHARE}% in zone 2 of lager."
-    if not mostly_quiet:
-        note += " Houd je rustige sessies in die zones."
-    return f"""<div class="zone-balance advice-{state}"><p><strong>{heading}</strong> · {shares}</p>
-<p class="muted">{coverage_text}{note}</p></div>"""
+    values = "".join(
+        f'<div><dt class="load-level load-{tone}">{label}</dt><dd>{duration(seconds)} · {format_number(100 * seconds / total, 1)}%</dd></div>'
+        for label, seconds, tone in parts
+    )
+    return f"""{header}<p class="muted">{text(coverage)}.</p><dl class="metrics friel-metrics">{values}</dl>
+<details><summary>Gebruikte Garmin-drempels</summary>{friel_references(measured)}</details>
+<p class="muted chart-note">Gebruik zone 1 voor herstel en zone 2 als richtgebied voor rustige duurlopen. Tijd boven zone 2 kan passen bij tempo- en intervaltraining. De percentages gaan over de gemeten hardlooptijd.</p>"""
 
 
 def zone_summary(
@@ -1973,20 +2027,19 @@ def zone_summary(
     groups: dict[tuple[str, tuple[int, ...]], list[float]] = {}
     total = [0.0] * len(ZONE_LABELS)
     covered = 0
-    activities_with_timer = 0
-    total_timer = 0.0
-    measured_timer = 0.0
+    runs = []
+    refresh_needed = False
     for row in activities:
         result = activity_zones(row)
-        timer = result.get("timer_s") if result else None
-        if timer is None or timer <= 0:
-            timer = json.loads(row["metrics"] or "{}").get("timer_s")
-        if timer is not None and timer > 0:
-            activities_with_timer += 1
-            total_timer += timer
-            if result:
-                measured_timer += min(timer, sum(result["seconds"]))
+        if row["is_run"] and period in COMPARISON_PERIODS:
+            friel = saved_friel(row)
+            timer = (friel or {}).get("timer_s") or (result or {}).get("timer_s")
+            if not timer:
+                timer = json.loads(row["metrics"] or "{}").get("timer_s")
+            runs.append((friel, timer))
+            refresh_needed |= not has_friel_time(friel)
         if result is None:
+            refresh_needed = True
             continue
         covered += 1
         key = (result["sport"], tuple(result["floors"]))
@@ -1995,7 +2048,7 @@ def zone_summary(
             group[index] += seconds
             total[index] += seconds
     action = ""
-    if initialized and not pending and covered < len(activities):
+    if initialized and not pending and refresh_needed:
         action = f'''<form method="post" action="/summary/zones"><input type="hidden" name="csrf" value="{text(csrf)}">
 <input type="hidden" name="period" value="{period}"><input type="hidden" name="date" value="{start.isoformat()}">
 <button type="submit">Zonetijd ophalen</button></form>'''
@@ -2004,14 +2057,7 @@ def zone_summary(
         status += f" {pending} in de wachtrij. Vernieuw de pagina om de voortgang te zien."
         if backoff:
             status += f" Garmin-aanvragen worden hervat na {backoff}."
-    balance = ""
-    if period in COMPARISON_PERIODS and activities:
-        coverage = (
-            round(100 * measured_timer / total_timer, 1)
-            if total_timer and activities_with_timer == len(activities)
-            else None
-        )
-        balance = zone_balance(total, covered, coverage)
+    coach = f'<div class="friel-summary">{friel_period(runs)}</div>' if runs else ""
     rows = (
         [
             (
@@ -2041,7 +2087,7 @@ def zone_summary(
         breakdown = f"""{table(("Zone", "Opgenomen tijd", "Aandeel"), rows)}
 <details><summary>Per Garmin-zoneprofiel</summary>{table(("Profiel", "Zonegrenzen (bpm)", "Onder Z1", "Z1", "Z2", "Z3", "Z4", "Z5"), profiles)}</details>
 <p class="muted">De totale zonetijd gebruikt de zonenummers uit het opgeslagen profiel per activiteit.</p>"""
-    return f'<section class="panel" id="zone-time"><div class="heading"><h2>Tijd per hartslagzone</h2>{action}</div><p class="muted" role="status">{text(status)}</p>{balance}{breakdown}</section>'
+    return f'<section class="panel" id="zone-time"><div class="heading"><h2>Tijd per hartslagzone</h2>{action}</div>{coach}<h3>Garmin-zones</h3><p class="muted" role="status">{text(status)}</p>{breakdown}</section>'
 
 
 def summary_health(
@@ -2374,6 +2420,20 @@ def planned_target(step: dict[str, Any], running: bool) -> str:
     return target_label
 
 
+def friel_detail(report: dict[str, Any] | None) -> str:
+    heading = "<h3>Friel-zones voor hardlopen</h3>"
+    if report is None:
+        return f'{heading}<p class="muted">Er is nog geen bruikbare Garmin-lactaatdrempel beschikbaar voor deze analyse.</p>'
+    seconds = report["seconds"] if has_friel_time(report) else [None] * len(FRIEL_ZONE_LABELS)
+    rows = [
+        (label, bounds, duration(time_s))
+        for label, bounds, time_s in zip(
+            FRIEL_ZONE_LABELS, heart_rate_ranges(report["floors"]), seconds, strict=True
+        )
+    ]
+    return heading + friel_references([report]) + table(("Zone", "Bereik", "Gemeten tijd"), rows)
+
+
 def training_panel(
     activity_id: int,
     report: dict[str, Any] | None,
@@ -2399,11 +2459,7 @@ def training_panel(
     if zones and zones["seconds"] is not None and sum(zones["seconds"]) > 0:
         floors, seconds = zones["floors"], zones["seconds"]
         total = sum(seconds)
-        labels = [
-            f"Onder {floors[0]} bpm",
-            *(f"{lo}–{hi - 1} bpm" for lo, hi in itertools.pairwise(floors)),
-            f"{floors[-1]} bpm en hoger",
-        ]
+        labels = heart_rate_ranges(floors)
         rows = [
             (
                 "Onder zone 1" if index == 0 else f"Zone {index}",
@@ -2417,10 +2473,12 @@ def training_panel(
         ]
         as_of = clock_time(datetime.fromtimestamp(zones["fetched"], UTC).isoformat(), zone)
         sport = SPORT_LABELS.get(zones["sport"], "Overig")
-        body += f'<h3>Hartslagzones</h3><p class="muted">Zoneprofiel {text(sport)} gecontroleerd op {text(as_of)}. Hartslag gemeten tijdens {duration(total)} van {duration(zones["timer_s"])} timertijd.</p>'
+        body += f'<h3>Garmin-hartslagzones</h3><p class="muted">Zoneprofiel {text(sport)} gecontroleerd op {text(as_of)}. Hartslag gemeten tijdens {duration(total)} van {duration(zones["timer_s"])} timertijd.</p>'
         body += table(("Zone", "Bereik", "Opgenomen tijd", "Aandeel van de opgenomen tijd"), rows)
     else:
-        body += '<h3>Hartslagzones</h3><p class="muted">Garmin-zone-instellingen of bruikbare hartslagmetingen ontbreken.</p>'
+        body += '<h3>Garmin-hartslagzones</h3><p class="muted">Garmin-zone-instellingen of bruikbare hartslagmetingen ontbreken.</p>'
+    if running:
+        body += friel_detail(report.get("friel"))
     body += "<h3>Trainingsstappen en opgenomen rondes</h3>"
     if not report["workouts"]:
         body += '<p class="muted">Garmin leverde geen bijbehorende trainingsstappen.</p>'
@@ -3433,8 +3491,13 @@ class Handler(BaseHTTPRequestHandler):
         if zones:
             for row in rows:
                 marker = zone_request_path(config.data, row["id"])
+                missing_friel = (
+                    period in COMPARISON_PERIODS
+                    and row["is_run"]
+                    and not has_friel_time(saved_friel(row))
+                )
                 if (
-                    activity_zones(row) is None
+                    (activity_zones(row) is None or missing_friel)
                     and not marker.exists()
                     and not training_request_path(config.data, row["id"]).exists()
                 ):

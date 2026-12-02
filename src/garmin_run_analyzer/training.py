@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from itertools import pairwise
+from math import ceil, floor
 from typing import Any
 
 from .analysis import recorded_intervals
@@ -10,15 +11,17 @@ from .fit import FitRun
 from .normalize import number, pace, rounded
 
 ZONE_SPORTS = {"DEFAULT", "RUNNING", "CYCLING", "SWIMMING", "ROWING"}
+FRIEL_ZONE_LABELS = ("Zone 1", "Zone 2", "Zone 3", "Zone 4", "Zone 5a", "Zone 5b", "Zone 5c")
 INTENSITIES = {"ACTIVE", "WARMUP", "COOLDOWN", "REST", "RECOVERY", "INTERVAL", "OTHER"}
 DURATIONS = {"TIME", "DISTANCE", "REPS", "OPEN", "REPEAT_UNTIL_STEPS_CMPLT"}
 TARGETS = {"OPEN", "SPEED", "POWER", "HEART_RATE", "CADENCE", "SWIM_STROKE"}
 
 
-def zone_profiles(raw: object) -> dict[str, list[int]]:
+def zone_settings(raw: object) -> tuple[dict[str, list[int]], dict[str, float]]:
     if not isinstance(raw, list) or len(raw) > 30:
         raise AppError("invalid_garmin_zones")
-    result = {}
+    profiles = {}
+    running_reference = {}
     for row in raw:
         if not isinstance(row, dict) or row.get("sport") not in tuple(ZONE_SPORTS):
             continue
@@ -28,8 +31,18 @@ def zone_profiles(raw: object) -> dict[str, list[int]]:
             if type(value := row.get(f"zone{i}Floor")) is int and 1 <= value <= 255
         ]
         if len(bounds) == 5 and all(left < right for left, right in pairwise(bounds)):
-            result[row["sport"]] = bounds
-    return result
+            profiles[row["sport"]] = bounds
+        if row["sport"] == "RUNNING":
+            running_reference = {
+                name: value
+                for name, key in (
+                    ("lthr_bpm", "lactateThresholdHeartRateUsed"),
+                    ("max_bpm", "maxHeartRateUsed"),
+                    ("resting_bpm", "restingHeartRateUsed"),
+                )
+                if (value := number(row.get(key), 1, 255)) is not None
+            }
+    return profiles, running_reference
 
 
 def zone_sport(kind: str, running: bool) -> str:
@@ -51,12 +64,20 @@ def time_in_zones(fit: FitRun, floors: list[int]) -> list[float]:
         ((t, state) for t, state in fit.events if fit.start <= t <= finish),
         key=lambda event: event[0],
     )
-    seconds = [0.0] * 6
+    seconds = [0.0] * (len(floors) + 1)
     for left, right, values, following in recorded_intervals(records, events):
         if "heart_rate_bpm" in values and "heart_rate_bpm" in following:
             zone = bisect_right(floors, values["heart_rate_bpm"])
             seconds[zone] += right - left
     return [rounded(value) for value in seconds]
+
+
+def friel_floors(lthr_bpm: float, reference: dict[str, float]) -> list[int]:
+    if not reference.get("resting_bpm", 0) < lthr_bpm < reference.get("max_bpm", 256):
+        return []
+    floors = [ceil(lthr_bpm * percent / 100) for percent in (85, 90, 95, 100, 103)]
+    floors.append(floor(lthr_bpm * 106 / 100) + 1)
+    return floors if all(a < b for a, b in pairwise(floors)) else []
 
 
 def workout_steps(raw: object) -> list[dict[str, Any]]:

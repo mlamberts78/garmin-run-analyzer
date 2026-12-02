@@ -44,6 +44,44 @@ def fake_garmin(path: Path, monkeypatch: pytest.MonkeyPatch, replies: list[reque
     return source, requests_made
 
 
+def test_garmin_training_reference_reads_documented_running_threshold(synthetic_key, monkeypatch):
+    profile = {
+        "zone1Floor": 90,
+        "zone2Floor": 110,
+        "zone3Floor": 130,
+        "zone4Floor": 145,
+        "zone5Floor": 165,
+    }
+    source, calls = fake_garmin(
+        synthetic_key.parent,
+        monkeypatch,
+        [
+            response(200, jwt(time() + 12000)),
+            response(
+                200,
+                json.dumps(
+                    [
+                        {
+                            **profile,
+                            "sport": "RUNNING",
+                            "lactateThresholdHeartRateUsed": 160,
+                            "maxHeartRateUsed": 181,
+                            "restingHeartRateUsed": 52,
+                        },
+                        {**profile, "sport": "CYCLING", "lactateThresholdHeartRateUsed": 155},
+                    ]
+                ),
+            ),
+            response(200, '{"activityId":7,"summaryDTO":{"lactateThresholdHeartRate":163.5}}'),
+        ],
+    )
+    profiles, reference = source.heart_rate_zones()
+    assert profiles["RUNNING"] == [90, 110, 130, 145, 165]
+    assert reference == {"lthr_bpm": 160, "max_bpm": 181, "resting_bpm": 52}
+    assert source.activity_lactate_threshold(7) == 163.5
+    assert urlsplit(calls[-1].url).path == "/activity-service/activity/7"
+
+
 def test_token_expiry_and_401_retries_once(synthetic_key, monkeypatch):
     expired = jwt(time() - 10)
     first = jwt(time() + 12_000)
