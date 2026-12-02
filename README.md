@@ -29,6 +29,8 @@ Use **Systeem → Geschiedenis importeren → 3 jaar importeren** once to fill t
 
 The **Dashboard** compares weekly distance with your personal range from recent running weeks and combines recovery, five Friel running zones, recent trends, the latest run, and the Garmin calendar. **Training** adds extended periods, historical comparisons, and Garmin load. **Activiteiten** contains the complete activity history. **Systeem** shows synchronization, imports, and tunnel diagnostics. [Athlete settings](docs/runbook.md#athlete-settings)
 
+The optional **Trainingsplanner** supports reusable running workouts and dated training plans. Coach proposals can be previewed in ChatGPT, approved in the private dashboard, and then published to Garmin Connect. [Workout setup and Fenix 8 acceptance test](docs/workouts.md)
+
 An optional Garmin Connect calendar export adds upcoming workouts to **Training** and the **list_planned_workouts** MCP tool. [Set up the Garmin calendar](docs/runbook.md#upcoming-garmin-workouts)
 
 1. **Garmin Connect** receives the activity when your watch syncs. The analyzer checks Garmin every 15 minutes by default. It imports each new run and calculates the available measurements, trends, and training comparisons locally. Garmin can take longer to make the FIT file available. The analyzer retries delayed data and can publish a partial report if data is still missing.

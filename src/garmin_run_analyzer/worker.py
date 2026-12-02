@@ -334,6 +334,23 @@ class Worker:
         report["heart_rate_timer_s"] = fit.summary["timer_s"]
         report["elevation"] = elevation_bins(fit, self.cfg.bin_seconds)
         report["elevation_bin_s"] = self.cfg.bin_seconds
+        if self.cfg.workouts.enabled and self.store.garmin_retry_at() <= now.timestamp():
+            day = activity.start.astimezone(
+                ZoneInfo(self.cfg.workouts.timezone or self.cfg.timezone)
+            ).date()
+            if self.store.db.execute(
+                "SELECT 1 FROM workout_occurrences WHERE day=? AND state='published' LIMIT 1",
+                (day.isoformat(),),
+            ).fetchone():
+                try:
+                    plans = self.source.workouts(activity.id)
+                except AppError as exc:
+                    if exc.status == 429 or exc.retry_after:
+                        with self.store.db:
+                            self.store.defer_garmin(now.timestamp(), exc)
+                else:
+                    if plans:
+                        report.update(workouts=plans, matched_laps=workout_laps(fit, plans))
         return report
 
     def add_zone_results(

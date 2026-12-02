@@ -5,6 +5,7 @@ import stat
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
@@ -81,6 +82,64 @@ class AthleteProfile:
 
 
 @dataclass(frozen=True)
+class WorkoutConfig:
+    enabled: bool = False
+    tokens: Path | None = None
+    timezone: str = ""
+    batch: int = 30
+    timeout: int = 15
+    cooldown: int = 300
+    error: str | None = None
+    dashboard_url: str = ""
+
+    @classmethod
+    def load(cls) -> WorkoutConfig:
+        try:
+            return cls.from_environment()
+        except AppError as exc:
+            return cls(enabled=True, error=exc.code)
+
+    @classmethod
+    def from_environment(cls) -> WorkoutConfig:
+        env = os.environ
+        if env.get("GRA_WORKOUTS_ENABLED", "0") != "1":
+            return cls()
+        zone = env.get("GRA_WORKOUTS_TZ", "")
+        try:
+            if zone:
+                ZoneInfo(zone)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise AppError("invalid_GRA_WORKOUTS_TZ") from None
+        tokens = env.get("GRA_WORKOUTS_TOKEN_DIR", "").strip()
+        dashboard_url = env.get("GRA_WORKOUTS_DASHBOARD_URL", "").strip().rstrip("/")
+        if dashboard_url:
+            try:
+                parsed = urlsplit(dashboard_url)
+                if (
+                    parsed.scheme not in {"https", "http"}
+                    or not parsed.hostname
+                    or parsed.username
+                    or parsed.password
+                    or parsed.path
+                    or parsed.query
+                    or parsed.fragment
+                ):
+                    raise ValueError
+                _ = parsed.port
+            except ValueError:
+                raise AppError("invalid_GRA_WORKOUTS_DASHBOARD_URL") from None
+        return cls(
+            enabled=True,
+            tokens=Path(tokens) if tokens else None,
+            timezone=zone,
+            batch=integer("GRA_WORKOUTS_BATCH", 30, 1, 30),
+            timeout=integer("GRA_WORKOUTS_TIMEOUT", 15, 2, 30),
+            cooldown=integer("GRA_WORKOUTS_COOLDOWN", 300, 30, 86400),
+            dashboard_url=dashboard_url,
+        )
+
+
+@dataclass(frozen=True)
 class Config:
     data: Path = Path("/data")
     secrets: Path = Path("/run/secrets")
@@ -100,6 +159,7 @@ class Config:
     bin_seconds: int = 60
     calendar_url: str = field(default="", repr=False)
     athlete: AthleteProfile = field(default_factory=AthleteProfile)
+    workouts: WorkoutConfig = field(default_factory=WorkoutConfig)
 
     @classmethod
     def load(cls) -> Config:
@@ -123,6 +183,7 @@ class Config:
             bin_seconds=integer("BIN_SECONDS", 60, 15, 3600),
             calendar_url=env.get("GARMIN_CALENDAR_URL", "").strip(),
             athlete=AthleteProfile.load(),
+            workouts=WorkoutConfig.load(),
         )
         if cfg.overlap > cfg.lookback:
             raise AppError("overlap_exceeds_lookback")

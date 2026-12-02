@@ -1,5 +1,100 @@
 "use strict";
 
+for (const form of document.querySelectorAll("[data-workout-builder]")) {
+  const definition = JSON.parse(form.dataset.workoutBuilder);
+  const fields = form.querySelectorAll("[data-field]");
+  for (const field of fields) {
+    if (definition[field.dataset.field] != null) field.value = definition[field.dataset.field];
+  }
+  const steps = form.querySelector("[data-steps]");
+  const stepTemplate = form.querySelector("[data-step-template]");
+  const repeatTemplate = form.querySelector("[data-repeat-template]");
+
+  function addStep(container, item = { kind: "run", duration: { type: "time", value: 300 } }) {
+    const node = stepTemplate.content.firstElementChild.cloneNode(true);
+    const durationType = node.querySelector("[data-duration-type]");
+    const durationValue = node.querySelector("[data-duration-value]");
+    const targetType = node.querySelector("[data-target-type]");
+    const targetLow = node.querySelector("[data-target-low]");
+    const targetHigh = node.querySelector("[data-target-high]");
+    node.querySelector("[data-step-kind]").value = item.kind;
+    durationType.value = item.duration.type;
+    durationValue.value = item.duration.value ?? "";
+    targetType.value = item.target?.type ?? "";
+    targetLow.value = item.target?.low ?? "";
+    targetHigh.value = item.target?.high ?? "";
+    function update() {
+      durationValue.disabled = durationType.value === "lap_button";
+      for (const input of [targetLow, targetHigh]) {
+        input.disabled = !targetType.value;
+        input.required = Boolean(targetType.value);
+        input.placeholder = targetType.value === "pace" ? "m:ss" : "";
+      }
+    }
+    durationType.addEventListener("change", update);
+    targetType.addEventListener("change", update);
+    update();
+    container.append(node);
+  }
+
+  function addRepeat(item = {
+    repetitions: 3, skip_last_recovery: true,
+    steps: [{kind: "run", duration: {type: "time", value: 240}}, {kind: "recovery", duration: {type: "time", value: 120}}],
+  }) {
+    const node = repeatTemplate.content.firstElementChild.cloneNode(true);
+    const children = node.querySelector("[data-repeat-steps]");
+    node.querySelector("[data-count]").value = item.repetitions;
+    node.querySelector("[data-skip]").checked = item.skip_last_recovery;
+    item.steps.forEach(step => addStep(children, step));
+    node.querySelector("[data-add-child]").addEventListener("click", () => addStep(children));
+    steps.append(node);
+  }
+
+  function serializeStep(node) {
+    const field = name => node.querySelector(`[data-${name}]`);
+    const kind = field("step-kind").value;
+    const type = field("duration-type").value;
+    const targetType = field("target-type").value;
+    const bound = input => /^\d+$/.test(input.value.trim()) ? Number(input.value) : input.value.trim();
+    return {
+      kind,
+      duration: {type, value: type === "lap_button" ? null : Number(field("duration-value").value)},
+      target: targetType ? {type: targetType, low: bound(field("target-low")), high: bound(field("target-high"))} : null,
+    };
+  }
+
+  for (const item of definition.steps ?? []) {
+    if (item.kind === "repeat") addRepeat(item);
+    else addStep(steps, item);
+  }
+  if (!steps.children.length) addStep(steps);
+  form.querySelector("[data-add-step]").addEventListener("click", () => addStep(steps));
+  form.querySelector("[data-add-repeat]").addEventListener("click", () => addRepeat());
+  steps.addEventListener("click", event => {
+    const button = event.target.closest("button");
+    const row = button?.closest(".builder-step, .builder-repeat");
+    if (!row) return;
+    if (button.hasAttribute("data-remove")) row.remove();
+    if (button.hasAttribute("data-up") && row.previousElementSibling) row.previousElementSibling.before(row);
+    if (button.hasAttribute("data-down") && row.nextElementSibling) row.before(row.nextElementSibling);
+  });
+  form.addEventListener("submit", () => {
+    const workout = Object.fromEntries([...fields].map(field => [field.dataset.field, field.value]));
+    if (!workout.scheduled_date) delete workout.scheduled_date;
+    workout.steps = [...steps.children].map(node => {
+      const children = node.querySelector("[data-repeat-steps]");
+      if (!children) return serializeStep(node);
+      return {
+        kind: "repeat",
+        repetitions: Number(node.querySelector("[data-count]").value),
+        skip_last_recovery: node.querySelector("[data-skip]").checked,
+        steps: [...children.children].map(serializeStep),
+      };
+    });
+    form.elements.workout.value = JSON.stringify(workout);
+  });
+}
+
 function clockLabel(seconds) {
   const whole = Math.round(seconds);
   const minutes = Math.floor(whole / 60);

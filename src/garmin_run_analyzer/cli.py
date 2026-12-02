@@ -83,6 +83,13 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     mcp.add_argument("--port", type=int, default=8765)
     mcp.add_argument("--container", action="store_true", help=argparse.SUPPRESS)
     commands.add_parser("watch").add_argument("--bootstrap-if-needed", action="store_true")
+    workouts = commands.add_parser(
+        "workouts", help="Manage the optional Garmin Connect workout session"
+    )
+    actions = workouts.add_subparsers(dest="workout_action", required=True)
+    for action in ("auth", "status", "check", "logout", "list"):
+        actions.add_parser(action)
+    actions.add_parser("preview").add_argument("file", type=Path)
     for name in ("once", "status", "health"):
         commands.add_parser(name)
     return parser.parse_args(argv)
@@ -432,6 +439,10 @@ def main(argv: list[str] | None = None) -> int:
             preview(cfg, stop)
         elif command == "diagnose-weight":
             return diagnose_weight(cfg, stop, args.date)
+        elif command == "workouts":
+            from .workout_cli import workout_command
+
+            print(compact(workout_command(cfg, args)))
         elif command == "dashboard":
             from .dashboard import serve
 

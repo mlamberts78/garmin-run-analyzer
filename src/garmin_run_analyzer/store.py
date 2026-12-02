@@ -92,6 +92,31 @@ MIGRATIONS = (
     CREATE TABLE training_analysis (activity_id INTEGER PRIMARY KEY, fetched REAL NOT NULL, payload TEXT NOT NULL);
     """,
     "DELETE FROM health_cache WHERE dataset='weight' AND payload IS NULL;",
+    """
+    CREATE TABLE IF NOT EXISTS workout_requests (
+        id TEXT PRIMARY KEY, digest TEXT NOT NULL, operation TEXT NOT NULL,
+        body TEXT NOT NULL, source TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL,
+        state TEXT NOT NULL, result TEXT, completed REAL
+    );
+    CREATE INDEX IF NOT EXISTS workout_requests_state ON workout_requests(state, expires);
+    CREATE TABLE IF NOT EXISTS workout_library (
+        local_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, marker TEXT NOT NULL,
+        garmin_id INTEGER UNIQUE, definition TEXT NOT NULL, source TEXT NOT NULL,
+        state TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS workout_fingerprint ON workout_library(fingerprint)
+        WHERE state!='deleted';
+    CREATE TABLE IF NOT EXISTS workout_occurrences (
+        id INTEGER PRIMARY KEY, local_id TEXT NOT NULL REFERENCES workout_library(local_id),
+        workout_id INTEGER NOT NULL, day TEXT NOT NULL, request_id TEXT NOT NULL
+        REFERENCES workout_requests(id), state TEXT NOT NULL, verified REAL, definition TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS workout_occurrences_day ON workout_occurrences(day, state);
+    CREATE TABLE IF NOT EXISTS workout_calendar_attempts (
+        workout_id INTEGER NOT NULL, day TEXT NOT NULL, request_id TEXT NOT NULL,
+        state TEXT NOT NULL, PRIMARY KEY(workout_id, day)
+    );
+    """,
 )
 
 SUMMARY_ONLY = (

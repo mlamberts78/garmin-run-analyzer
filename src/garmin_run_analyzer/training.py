@@ -183,12 +183,14 @@ def workout_steps(raw: object) -> list[dict[str, Any]]:
             }
         if selected:
             sport = workout.get("sport")
-            workouts.append(
-                {
-                    "sport": sport if sport in tuple(ZONE_SPORTS) else None,
-                    "steps": [selected[index] for index in sorted(selected)],
-                }
-            )
+            entry = {
+                "sport": sport if sport in tuple(ZONE_SPORTS) else None,
+                "steps": [selected[index] for index in sorted(selected)],
+            }
+            name = workout.get("workoutName")
+            if isinstance(name, str) and 1 <= len(name) <= 80 and name.isprintable():
+                entry["name"] = name
+            workouts.append(entry)
     return workouts
 
 

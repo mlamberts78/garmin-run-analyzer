@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 from conftest import START, synthetic_fit
 
 from garmin_run_analyzer.cli import dashboard_requests, read_status
-from garmin_run_analyzer.config import Config
+from garmin_run_analyzer.config import Config, WorkoutConfig
 from garmin_run_analyzer.dashboard import Dashboard, Handler
 from garmin_run_analyzer.fit import decode
 from garmin_run_analyzer.garmin import Activity, Run
@@ -71,14 +71,67 @@ def request(server, path, *, password=True, host="127.0.0.1:2000", body=None, or
     return int(headers.split()[1]), headers, content
 
 
-def configure(tmp_path, monkeypatch, *, calendar_url=""):
+def configure(tmp_path, monkeypatch, *, calendar_url="", workouts=False):
     monkeypatch.setattr(Dashboard, "server_bind", lambda _: None)
     monkeypatch.setattr(Dashboard, "server_activate", lambda _: None)
     secret = tmp_path / "dashboard_password"
     secret.write_text("synthetic-dashboard-password")
     secret.chmod(0o600)
-    config = Config(data=tmp_path, secrets=tmp_path, calendar_url=calendar_url)
+    config = Config(
+        data=tmp_path,
+        secrets=tmp_path,
+        calendar_url=calendar_url,
+        workouts=WorkoutConfig(enabled=workouts),
+    )
     return Dashboard(("127.0.0.1", 0), config, lambda: {**read_status(config), "worker": "healthy"})
+
+
+def test_training_planner_requires_dashboard_authorization_and_exact_approval(
+    tmp_path, monkeypatch
+):
+    from test_workouts import DAY, setup, threshold
+
+    manager, fake = setup(tmp_path)
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = manager
+        assert request(server, "/planner", password=False)[0] == 401
+        assert request(server, "/planner?period=month")[0] == 200
+        assert "data-workout-builder" in request(server, "/planner/builder")[2]
+        assert "/planner" in request(server, "/summary")[2]
+        valid = {"csrf": server.csrf, "workout": threshold(DAY).model_dump_json()}
+        assert (
+            request(server, "/planner/preview", body=valid, origin="https://outside.invalid")[0]
+            == 403
+        )
+        assert request(server, "/planner/preview", body=valid | {"csrf": "invalid"})[0] == 403
+        assert request(server, "/planner/preview", body=valid | {"workout": "{}"})[0] == 400
+        code, headers, _ = request(server, "/planner/preview", body=valid)
+        assert code == 303
+        path = re.search(r"Location: (\S+)", headers)[1]
+        identifier = path.rsplit("=", 1)[-1]
+        assert "49:00" in request(server, path)[2]
+        assert "wacht op goedkeuring".lower() in request(server, path)[2].lower()
+        assert (
+            request(server, "/planner/publish", body={"id": identifier, "csrf": server.csrf})[0]
+            == 400
+        )
+        assert not fake.calls
+        assert (
+            request(
+                server,
+                "/planner/approve",
+                body={"id": identifier, "csrf": server.csrf, "confirm": "approve"},
+            )[0]
+            == 303
+        )
+        assert not fake.calls
+        assert (
+            request(server, "/planner/publish", body={"id": identifier, "csrf": server.csrf})[0]
+            == 303
+        )
+        assert "Gepland in Garmin" in request(server, "/planner")[2]
+        assert request(server, "/planner/workout?id=100")[0] == 200
+        assert fake.calls == ["create", "schedule"]
 
 
 def test_training_shows_upcoming_calendar_entries_to_authenticated_users(tmp_path, monkeypatch):

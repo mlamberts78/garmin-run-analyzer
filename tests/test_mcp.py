@@ -247,8 +247,11 @@ def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, mo
                     "get_recovery_status",
                     "get_training_context",
                     "list_planned_workouts",
+                    "get_workout_management_status",
                 }
                 assert all(tool.annotations and tool.annotations.readOnlyHint for tool in tools)
+                status = await session.call_tool("get_workout_management_status", {})
+                assert status.structuredContent["enabled"] is False
                 assert (await session.call_tool("list_planned_workouts", {"days": 31})).isError
                 plan = (
                     await session.call_tool("list_planned_workouts", {"days": 7})

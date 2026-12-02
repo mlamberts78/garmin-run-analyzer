@@ -408,7 +408,7 @@ def test_body_composition_refreshes_legacy_weight_cache_without_losing_saved_wei
 def test_upgrade_discards_cached_weight_misses_and_keeps_saved_measurements(tmp_path):
     day, before = TODAY.isoformat(), (TODAY - timedelta(days=1)).isoformat()
     payload = json.dumps({"values": {"weight_kg": 74.2}, "timestamps": {}, "series": {}})
-    previous_version = len(MIGRATIONS) - 1
+    previous_version = 8  # First health-cache schema before the cached weight cleanup.
     with closing(sqlite3.connect(tmp_path / "analyzer.sqlite3")) as db, db:
         db.executescript("\n".join(MIGRATIONS[:previous_version]))
         db.execute(f"PRAGMA user_version={previous_version}")

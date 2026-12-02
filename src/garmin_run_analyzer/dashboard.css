@@ -163,6 +163,40 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .zone-verdict { margin-block: .35rem; }
 .zone-distribution { margin-block: .65rem; }
 .health-groups { margin-block: .5rem 1rem; }
+.planner-calendar { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: .55rem; margin-top: 1rem; }
+.planner-day { border: 1px solid var(--border); border-radius: .5rem; min-height: 7rem; padding: .5rem; }
+.planner-day h3 { margin: 0 0 .35rem; font-size: .88rem; color: var(--muted); }
+.planner-day ul { list-style: none; padding: 0; margin: 0; }
+.workout-entry { background: #14202a; border-inline-start: .22rem solid var(--workout-color, var(--border)); border-radius: .2rem; padding: .35rem; margin-bottom: .3rem; overflow-wrap: anywhere; }
+.workout-entry small { display: block; color: var(--muted); }
+.workout-recovery, .step-recovery, .step-rest { --workout-color: #9dcaff; }
+.workout-easy, .workout-long, .step-warmup, .step-cooldown { --workout-color: var(--accent); }
+.workout-tempo, .workout-threshold { --workout-color: #ffd78b; }
+.workout-interval, .workout-race, .step-run { --workout-color: #ffa2ad; }
+.workout-diagram { display: grid; grid-template-columns: repeat(auto-fit, minmax(6rem, 1fr)); gap: .5rem; }
+.workout-diagram meter { width: 100%; }
+.workout-diagram meter::-webkit-meter-optimum-value { background: var(--workout-color); }
+.workout-diagram meter::-moz-meter-bar { background: var(--workout-color); }
+.workout-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.workout-builder input:not([type="checkbox"]), .workout-builder textarea,
+#approval input:not([type="hidden"]) { background: #101b24; color: inherit; border: 1px solid var(--border); padding: .45rem; border-radius: .4rem; width: 100%; font: inherit; }
+.builder-meta, .builder-step { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); gap: .6rem; }
+.builder-step, .builder-repeat { min-width: 0; border: 1px solid var(--border); border-radius: .45rem; padding: .65rem; }
+.builder-steps { display: grid; gap: .65rem; margin-block: .65rem; }
+.builder-step select, .builder-meta select { display: block; width: 100%; margin: 0; }
+.builder-repeat > .controls input[type="number"] { width: 5rem; }
+.builder-step input { display: block; }
+.workout-builder :disabled { opacity: .6; }
+.builder-step .controls { grid-column: 1 / -1; }
+#approval input { width: auto; }
+@media (max-width: 50rem) {
+  .planner-calendar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .planner-skip { display: none; }
+}
+@media (max-width: 31rem) {
+  .planner-calendar { grid-template-columns: minmax(0, 1fr); }
+  .planner-day { min-height: 0; }
+}
 .compare-zones { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 1.1rem; }
 @media (max-width: 54rem) {
   .athlete-grid { grid-template-columns: minmax(0, 1fr); grid-template-areas: "recovery" "training" "latest"; }

@@ -17,6 +17,15 @@ x-athlete: &athlete
   GRA_LTHR_BPM: ${GRA_LTHR_BPM:-0}
   GRA_LTHR_FROM: ${GRA_LTHR_FROM:-}
 
+x-workouts: &workouts
+  GRA_WORKOUTS_ENABLED: ${GRA_WORKOUTS_ENABLED:-0}
+  GRA_WORKOUTS_TOKEN_DIR: ${GRA_WORKOUTS_TOKEN_DIR:-/data/garmin-connect-tokens}
+  GRA_WORKOUTS_TZ: ${GRA_WORKOUTS_TZ:-}
+  GRA_WORKOUTS_DASHBOARD_URL: ${GRA_WORKOUTS_DASHBOARD_URL:-}
+  GRA_WORKOUTS_TIMEOUT: ${GRA_WORKOUTS_TIMEOUT:-15}
+  GRA_WORKOUTS_COOLDOWN: ${GRA_WORKOUTS_COOLDOWN:-300}
+  GRA_WORKOUTS_BATCH: ${GRA_WORKOUTS_BATCH:-30}
+
 x-service: &service
   image: garmin-run-analyzer:local
   pull_policy: never
@@ -40,7 +49,7 @@ services:
     build: .
     command: [watch, --bootstrap-if-needed]
     environment:
-      <<: [*settings, *athlete]
+      <<: [*settings, *athlete, *workouts]
       GARMIN_API_KEY: &garmin-api-key ""
       HISTORY_DAYS: "42"
     pids_limit: 64
@@ -60,7 +69,7 @@ services:
     depends_on: [analyzer]
     command: [dashboard, --container]
     environment:
-      <<: [*settings, *athlete]
+      <<: [*settings, *athlete, *workouts]
       DASHBOARD_PASSWORD: ""
       GARMIN_CALENDAR_URL: ${GARMIN_CALENDAR_URL:-}
     ports:
@@ -73,7 +82,7 @@ services:
     depends_on: [analyzer]
     command: [mcp, --container]
     environment:
-      <<: *settings
+      <<: [*settings, *workouts]
       GARMIN_API_KEY: *garmin-api-key
       MCP_ACCESS_TOKEN: ${MCP_ACCESS_TOKEN:-}
       GARMIN_CALENDAR_URL: ${GARMIN_CALENDAR_URL:-}

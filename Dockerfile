@@ -5,7 +5,7 @@ WORKDIR /build
 ENV UV_PROJECT_ENVIRONMENT=/opt/analyzer UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
-RUN uv sync --locked --no-dev --no-editable
+RUN uv sync --locked --no-dev --no-editable --extra workouts
 
 FROM python:3.12-slim-bookworm
 ENV PATH=/opt/analyzer/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1

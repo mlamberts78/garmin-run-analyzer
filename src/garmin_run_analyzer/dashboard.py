@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
+from . import workout_web
 from .calendar_feed import CalendarFeed
 from .config import AppError, AthleteProfile, Config
 from .health import Cache, calendar_days, needs_health_check, previous_date, read_health_cache
@@ -101,6 +102,8 @@ from .web_components import (
     table,
     text,
 )
+from .workout_completion import compare_period
+from .workout_service import WorkoutManager
 
 LOG = logging.getLogger(__name__)
 PAGE_SIZES = (15, 30, 60)
@@ -439,7 +442,9 @@ def retry_time(timestamp: float, zone: ZoneInfo) -> str:
     return clock_time(datetime.fromtimestamp(timestamp, UTC).isoformat(), zone)
 
 
-def system_status(config: Config, status: dict[str, Any], csrf: str, feedback: str) -> str:
+def system_status(
+    config: Config, status: dict[str, Any], csrf: str, feedback: str, workouts: str = ""
+) -> str:
     zone = ZoneInfo(config.timezone)
     summary_count = 0
     activity_summary_count = 0
@@ -509,7 +514,7 @@ def system_status(config: Config, status: dict[str, Any], csrf: str, feedback: s
     return layout(
         "Status",
         '<div class="heading"><h1>Status en imports</h1><a class="button secondary" href="/status">Vernieuwen</a></div>'
-        f'{message}<section class="cards" aria-label="Status van de verwerking">{summary}</section>{sync_panel(status, csrf, zone)}{problems}'
+        f'{message}<section class="cards" aria-label="Status van de verwerking">{summary}</section>{sync_panel(status, csrf, zone)}{workouts}{problems}'
         f"{history_panel(status, csrf, zone, action)}",
     )
 
@@ -3150,7 +3155,7 @@ def period_detail(
     )
     return layout(
         "Trainingsoverzicht",
-        f'<h1>Training</h1><p class="muted">{text(period_label)}{" · Lopende periode" if partial else ""}</p>{controls}'
+        f'<div class="heading"><div><h1>Training</h1><p class="muted">{text(period_label)}{" · Lopende periode" if partial else ""}</p></div><a href="/planner">Trainingsplanner</a></div>{controls}'
         f'<section class="panel"><h2>Hardloopvolume</h2>{volume_change}{volume_summary(activities, profile, selected_days, partial=partial)}{volume_reference}</section>'
         f"{zone_summary(activities, pending, csrf, period, start, backoff, initialized, profile, partial, selected)}"
         f'{load_view}{workload}<section class="panel"><h2>Volume en regelmaat</h2>{development}</section>'
@@ -3795,6 +3800,7 @@ class Dashboard(ThreadingHTTPServer):
         self.config = config
         self.status = status
         self.calendar = CalendarFeed(config, utcnow)
+        self.workouts = WorkoutManager(config, lambda: utcnow())
         password = config.secret("dashboard_password")
         self.auth = b"Basic " + base64.b64encode(f"analyzer:{password}".encode())
         self.csrf = secrets.token_hex(32)
@@ -3937,6 +3943,20 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply("Kies een geldige datum en periode.", status=HTTPStatus.BAD_REQUEST)
                     return
                 self.reply(view)
+            elif route.path in {
+                "/planner",
+                "/planner/request",
+                "/planner/workout",
+                "/planner/builder",
+            }:
+                try:
+                    self.reply(
+                        workout_web.handle_get(
+                            self.server.workouts, route.path, route.query, self.server.csrf
+                        )
+                    )
+                except (AppError, ValueError) as exc:
+                    self.planner_error(exc)
             elif route.path == "/status":
                 query = parse_qs(route.query)
                 feedback = ""
@@ -3946,7 +3966,11 @@ class Handler(BaseHTTPRequestHandler):
                     feedback = "Import van geschiedenis aangevraagd. Vernieuw de pagina om de voortgang te zien."
                 self.reply(
                     system_status(
-                        self.server.config, self.server.status(), self.server.csrf, feedback
+                        self.server.config,
+                        self.server.status(),
+                        self.server.csrf,
+                        feedback,
+                        workout_web.status_panel(self.server.workouts.status()),
                     )
                 )
             elif route.path in {"/", "/activities"}:
@@ -4011,6 +4035,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         with open_store(data) as store:
             run = store.run_state(activity_id)
+            planned_match = ""
+            if run is not None and not download and self.server.config.workouts.enabled:
+                coach = self.server.workouts
+                day = datetime.fromtimestamp(run["started"], coach.zone).date()
+                planned_match = workout_web.comparisons(
+                    compare_period(store, coach.zone, day, day, utcnow()),
+                    activity_id=activity_id,
+                )
             listing_error = store.meta("listing_error")
             garmin_retry_at = store.garmin_retry_at()
             analyses = (
@@ -4099,7 +4131,7 @@ class Handler(BaseHTTPRequestHandler):
                         zone,
                         status,
                         similar_runs(payload, previous, zone, classification),
-                        training,
+                        planned_match + training,
                         load_summary,
                         classification,
                         analyses,
@@ -4154,6 +4186,7 @@ class Handler(BaseHTTPRequestHandler):
         sync_result = None
         initialized = False
         weeks = ""
+        planned_match = ""
         development_rows: list[sqlite3.Row] = []
         loads: list[sqlite3.Row] = []
         history_start: date | None = None
@@ -4171,6 +4204,11 @@ class Handler(BaseHTTPRequestHandler):
                     current_window.start.timestamp(),
                     current_window.end.timestamp(),
                 )
+                if config.workouts.enabled and period in {"week", "month"}:
+                    coach = self.server.workouts
+                    planned_match = workout_web.comparisons(
+                        compare_period(store, coach.zone, start, end - timedelta(days=1), now)
+                    )
                 if recovery_cache is None:
                     cache = read_health_cache(store, config.timezone, start, last_day)
                 else:
@@ -4206,6 +4244,7 @@ class Handler(BaseHTTPRequestHandler):
             if config.calendar_url and start <= today < end
             else ""
         )
+        planned += planned_match
         self.reply(
             period_detail(
                 period,
@@ -4301,6 +4340,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         retry = RETRY_PATH.fullmatch(self.path)
         analysis = ANALYSIS_PATH.fullmatch(self.path)
+        planner = self.path in {
+            "/planner/preview",
+            "/planner/change",
+            "/planner/approve",
+            "/planner/publish",
+            "/planner/retry",
+            "/planner/continue",
+        }
         if (
             self.path
             not in {
@@ -4315,6 +4362,7 @@ class Handler(BaseHTTPRequestHandler):
             }
             and retry is None
             and analysis is None
+            and not planner
         ):
             self.not_found()
             return
@@ -4333,7 +4381,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= FORM_BYTES:
+            if not 0 < length <= (80 * 1024 if planner else FORM_BYTES):
                 self.reply(
                     "Het formulier is te groot of leeg.",
                     status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
@@ -4342,7 +4390,9 @@ class Handler(BaseHTTPRequestHandler):
             form = parse_qs(
                 self.rfile.read(length).decode("ascii"),
                 strict_parsing=True,
-                max_num_fields=4
+                max_num_fields=8
+                if planner
+                else 4
                 if self.path == "/health/sync"
                 else 3
                 if self.path.startswith("/summary/")
@@ -4357,6 +4407,14 @@ class Handler(BaseHTTPRequestHandler):
                     "Vernieuw de pagina voordat je het formulier verstuurt.",
                     status=HTTPStatus.FORBIDDEN,
                 )
+                return
+            if planner:
+                try:
+                    destination = workout_web.handle_post(self.server.workouts, self.path, form)
+                except (AppError, ValueError) as exc:
+                    self.planner_error(exc)
+                else:
+                    self.reply("", status=HTTPStatus.SEE_OTHER, headers={"Location": destination})
                 return
             if self.path == "/enrich":
                 self.enrich()
@@ -4396,6 +4454,15 @@ class Handler(BaseHTTPRequestHandler):
             self.reply("Ongeldig formulier.", status=HTTPStatus.BAD_REQUEST)
         except (AppError, OSError, sqlite3.Error) as exc:
             self.unavailable(exc)
+
+    def planner_error(self, error: Exception) -> None:
+        code = error.code if isinstance(error, AppError) else "invalid_workout_definition"
+        self.reply(
+            workout_web.page(
+                f'<h1>Trainingsplanner</h1><p class="message" role="alert">{text(code)}</p><a href="/planner">Terug naar de agenda</a>'
+            ),
+            status=HTTPStatus.BAD_REQUEST,
+        )
 
     def enrich(self) -> None:
         data = self.server.config.data
