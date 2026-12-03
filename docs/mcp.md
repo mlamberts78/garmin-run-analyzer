@@ -41,19 +41,27 @@ Start a new Work conversation, select the Garmin plugin with `@`, and ask it to 
 
 | Tool | Result |
 | --- | --- |
-| `get_latest_run` | Checks Garmin for the last seven days and returns the newest run by start time. Missing details or FIT data produce a partial report and a reason. If the live check fails, a cached result shows the last stored run with a warning. Requests within 30 seconds can reuse the latest check. |
+| `get_latest_run` | Checks Garmin for the last seven days and returns the newest run by start time. Missing details or FIT data produce a partial report and a reason. If the live check fails, a cached result shows the last stored run with a warning. Requests within 30 seconds can reuse the latest check. The response indicates whether a ChatGPT analysis is available. |
 | `list_recent_runs` | Lists up to 20 stored runs with activity ID, local start time, distance, timer time, pace and data quality. The default is five. |
-| `get_run` | Retrieves a report by activity ID, including a recent live snapshot while it is waiting for the normal import. |
+| `get_run` | Retrieves a report by activity ID, including a recent live snapshot while it is waiting for the normal import. The response indicates whether a ChatGPT analysis is available. |
 | `list_recent_activities` | Returns up to 20 stored activities across sports with available timer time, distance, average heart rate, power and rowing stroke rate. Filter by an exact Garmin activity type such as `walking` or `indoor_rowing`. Use **Nu synchroniseren** to check for new summaries before the next poll. |
 | `get_daily_health` | Reads Garmin health for `date` in `YYYY-MM-DD` format. The default is today in the configured timezone. Includes timestamped heart rate and Body Battery when available. |
 | `get_health_history` | Reads an inclusive range from `start_date` to `end_date`, up to 90 days. Returns summaries and local statistics with sample counts. |
 | `get_recovery_status` | Reads health for `date` (default today), with personal comparisons over `baseline_days` previous calendar days (default 28, up to 90). Includes the latest available sleep, Body Battery and stress values and the preceding seven calendar days of recorded training volume. |
-| `get_training_context` | Uses `activity_id` from a stored activity or a recent live run report. Returns `lookback_days` preceding calendar days (default 7, up to 90) and timestamped health observations on the activity's start date. |
+| `get_training_context` | Uses `activity_id` from a stored activity or a recent live run report. Returns `lookback_days` preceding calendar days (default 7, up to 90), timestamped health observations on the activity's start date, and an analysis availability flag. |
+| `save_activity_analysis` | Saves `markdown` (up to 4,000 characters) against an imported `activity_id` and returns persistence status and ISO timestamps. A new analysis replaces the existing text and keeps its original creation timestamp. |
+| `get_activity_analysis` | Returns the stored Markdown, activity ID, creation and update timestamps, and source. Distinguishes an imported activity with no saved analysis from an unknown activity ID. |
 | `list_planned_workouts` | Reads Garmin Connect calendar titles and dates for `days` local calendar days starting today (default 7, up to 30). Returns the last successful fetch time and calendar status. Requires `GARMIN_CALENDAR_URL`. [Calendar setup](runbook.md#upcoming-garmin-workouts) |
 
 With the calendar configured, ask “What has Garmin planned for the next seven days? How do those workouts fit my recovery?” The tool returns the published schedule, including any other published events. Plans can change as Garmin updates its calendar. An empty date can mean Garmin has not published an entry.
 
 Ask your question in ChatGPT with the plugin enabled. The server includes guidance on run identity, cached results, data gaps and follow-up questions. The dashboard's **MCP-tunnel** card shows when the MCP service last returned a run report, including a cached report. The readiness check and report timestamp measure separate events. [Optional Dutch coaching example](coaching-prompt-nl.txt)
+
+## Saved activity analyses
+
+After updating, refresh the existing Garmin connection as described above so ChatGPT discovers both activity analysis tools. Ask ChatGPT to analyze a run or another imported activity. After presenting its analysis, ChatGPT can save it to the same activity in Run Analyzer. If the activity is only available as a live report, wait for the local import or use **Nu synchroniseren** before saving.
+
+Open the activity from the calendar or activity list to read or remove its saved analysis. The calendar indicates availability without showing the analysis itself. The text is stored in the local SQLite database and expires with the activity under the existing retention policy. The activity page renders the supported Markdown formatting and treats raw HTML, links, and images as text.
 
 ## Daily health and recovery
 

@@ -172,6 +172,15 @@ MIGRATIONS = (
         previous_day TEXT NOT NULL, observed_day TEXT, decision TEXT NOT NULL, changed REAL NOT NULL
     );
     """,
+    """
+    CREATE TABLE IF NOT EXISTS activity_analyses (
+        activity_id INTEGER PRIMARY KEY,
+        markdown TEXT NOT NULL CHECK(length(trim(markdown)) > 0),
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        source TEXT NOT NULL
+    );
+    """,
 )
 
 SUMMARY_ONLY = (
@@ -371,6 +380,48 @@ class Store:
             "INSERT OR REPLACE INTO training_analysis VALUES (?,?,?)",
             (activity_id, now, compact(report)),
         )
+
+    def activity_exists(self, activity_id: int) -> bool:
+        return (
+            self.db.execute(
+                """SELECT 1 FROM activities WHERE id=? AND kind!='pruned'
+               UNION ALL SELECT 1 FROM other_activities WHERE id=? LIMIT 1""",
+                (activity_id, activity_id),
+            ).fetchone()
+            is not None
+        )
+
+    def activity_analysis(self, activity_id: int) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = self.db.execute(
+            "SELECT * FROM activity_analyses WHERE activity_id=?", (activity_id,)
+        ).fetchone()
+        return row
+
+    def activity_analysis_ids(self, activity_ids: set[int]) -> set[int]:
+        if not activity_ids:
+            return set()
+        parameters = ",".join("?" for _ in activity_ids)
+        return {
+            row[0]
+            for row in self.db.execute(
+                f"SELECT activity_id FROM activity_analyses WHERE activity_id IN ({parameters})",
+                tuple(activity_ids),
+            )
+        }
+
+    def save_activity_analysis(self, activity_id: int, markdown: str, now: float) -> sqlite3.Row:
+        row: sqlite3.Row = self.db.execute(
+            """INSERT INTO activity_analyses(activity_id,markdown,created_at,updated_at,source)
+               VALUES (?,?,?,?,'ChatGPT')
+               ON CONFLICT(activity_id) DO UPDATE SET
+               markdown=excluded.markdown, updated_at=max(activity_analyses.updated_at,excluded.updated_at)
+               RETURNING *""",
+            (activity_id, markdown, now, now),
+        ).fetchone()
+        return row
+
+    def remove_activity_analysis(self, activity_id: int) -> None:
+        self.db.execute("DELETE FROM activity_analyses WHERE activity_id=?", (activity_id,))
 
     def activity_summary(self, activity_id: int) -> sqlite3.Row | None:
         row: sqlite3.Row | None = self.db.execute(
@@ -665,6 +716,12 @@ class Store:
         with self.db:
             self.db.execute("DELETE FROM health_cache WHERE fetched<?", (before,))
             self.db.execute("DELETE FROM training_analysis WHERE fetched<?", (before,))
+            self.db.execute(
+                """DELETE FROM activity_analyses WHERE activity_id IN (
+                       SELECT id FROM other_activities WHERE discovered<?
+                   )""",
+                (before,),
+            )
             self.db.execute("DELETE FROM other_activities WHERE discovered<?", (before,))
         for row in self.db.execute(
             """SELECT id FROM activities WHERE completed<? AND payload IS NOT NULL AND exported=1""",
@@ -676,6 +733,7 @@ class Store:
                     "UPDATE activities SET payload=NULL,metrics=NULL,started=0,kind='pruned' WHERE id=?",
                     (row[0],),
                 )
+                self.remove_activity_analysis(row[0])
 
     def status(self, now: float) -> dict[str, Any]:
         def iso(value: str | None) -> str | None:

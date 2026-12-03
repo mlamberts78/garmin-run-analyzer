@@ -1,5 +1,11 @@
 "use strict";
 
+for (const button of document.querySelectorAll("button[data-confirm]")) {
+  button.form.addEventListener("submit", (event) => {
+    if (event.submitter === button && !window.confirm(button.dataset.confirm)) event.preventDefault();
+  });
+}
+
 for (const form of document.querySelectorAll("[data-workout-builder]")) {
   const definition = JSON.parse(form.dataset.workoutBuilder);
   const fields = form.querySelectorAll("[data-field]");

@@ -118,6 +118,7 @@ jobs:
                           assert {tool.name for tool in tools.tools} == {
                               "get_latest_run", "list_recent_runs", "list_recent_activities", "get_run",
                               "get_daily_health", "get_health_history", "get_recovery_status", "get_training_context",
+                              "save_activity_analysis", "get_activity_analysis",
                               "list_planned_workouts", "get_workout_management_status",
                           }
                           result = await session.call_tool("list_recent_runs", {"limit": 1})

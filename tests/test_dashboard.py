@@ -18,6 +18,7 @@ from garmin_run_analyzer.dashboard import Dashboard, Handler
 from garmin_run_analyzer.fit import decode
 from garmin_run_analyzer.garmin import Activity, Run
 from garmin_run_analyzer.health_data import DATASETS
+from garmin_run_analyzer.mcp_server import RunReports
 from garmin_run_analyzer.payload import build_activity
 from garmin_run_analyzer.store import open_store
 from garmin_run_analyzer.tunnel_status import LAST_REPORT_FILE, STATUS_FILE
@@ -182,6 +183,65 @@ def test_training_planner_requires_local_access_and_exact_website_approval(tmp_p
         assert "Gepland in Garmin" in request(server, "/planner")[2]
         assert request(server, "/planner/workout?id=100")[0] == 200
         assert fake.calls == ["create", "schedule"]
+
+
+def test_activity_detail_renders_safe_markdown_and_removes_only_the_analysis(tmp_path, monkeypatch):
+    markdown = """### Training review
+
+The pacing stayed **steady** and *controlled*.
+
+- Easy start
+- Even finish
+
+| Metric | Value |
+| ------ | ----- |
+| Pace | 6:00 |
+
+<script>unsafe()</script>
+
+<img src=x onerror=unsafe()>
+
+[unsafe link](javascript:unsafe()) ![remote image](https://example.invalid/photo)
+"""
+    sample = json.loads(Path("docs/examples/run.json").read_text())
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        with open_store(tmp_path, write=True) as store:
+            with store.db:
+                store.discover(Run(100, "running", START, {}), START.timestamp())
+                store.finish(100, START.timestamp(), sample | {"activity_id": 100})
+                for ident in range(101, 118):
+                    started = START + timedelta(minutes=ident - 100)
+                    store.discover_activity(
+                        Activity(ident, "walking", started, {}), START.timestamp()
+                    )
+            store.export_pending()
+        reports = RunReports(server.config, clock=lambda: START)
+        for ident in (100, 101):
+            reports.save_activity_analysis(ident, markdown)
+        calendar = request(server, "/planner?date=2026-10-25")[2]
+        assert 'href="/runs/100#chatgpt-analysis"' in calendar
+        assert 'href="/activities/101#chatgpt-analysis"' in calendar
+        assert "Training review" not in calendar
+        assert "ChatGPT-analyse" not in request(server, "/activities/102")[2]
+
+        for detail, ident in (("/runs/100", 100), ("/activities/101", 101)):
+            _, _, page = request(server, detail)
+            analysis = page.split('id="chatgpt-analysis"', 1)[1].split("</section>", 1)[0]
+            assert "<h3>Training review</h3>" in analysis
+            assert (
+                "<p>The pacing stayed <strong>steady</strong> and <em>controlled</em>." in analysis
+            )
+            assert "<li>Easy start</li>" in analysis and "<td>6:00</td>" in analysis
+            assert f'<time datetime="{START.isoformat()}">' in analysis
+            assert "<script>" not in analysis and "&lt;script&gt;" in analysis
+            assert "<img" not in analysis and "href=" not in analysis
+            url = f"{detail}/chatgpt-analysis/remove"
+            assert request(server, url, body={"csrf": "invalid"})[0] == 403
+            status, headers, _ = request(server, url, body={"csrf": server.csrf})
+            assert status == 303 and f"Location: {detail}" in headers
+            assert reports.get_activity_analysis(ident)["status"] == "not_saved"
+            assert "ChatGPT-analyse" not in request(server, detail)[2]
+        assert "#chatgpt-analysis" not in request(server, "/planner?date=2026-10-25")[2]
 
 
 def test_training_shows_upcoming_calendar_entries_on_the_local_network(tmp_path, monkeypatch):

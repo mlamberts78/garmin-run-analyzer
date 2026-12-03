@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import socket
+import sqlite3
 from asyncio import new_event_loop
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -18,7 +19,7 @@ from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Activity, Run
 from garmin_run_analyzer.health import calendar_days
 from garmin_run_analyzer.mcp_server import TOKEN_HEADER, RunReports, create_mcp_app
-from garmin_run_analyzer.store import open_store
+from garmin_run_analyzer.store import MIGRATIONS, Store, open_store
 from garmin_run_analyzer.tunnel_status import last_mcp_report, probe_tunnel
 from garmin_run_analyzer.util import process_lock
 from garmin_run_analyzer.worker import Worker
@@ -186,7 +187,56 @@ def test_concurrent_latest_calls_share_the_live_result(tmp_path, monkeypatch):
     assert len(source.listings) == 1 and source.downloads == [123]
 
 
-def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, monkeypatch):
+def test_activity_analysis_migrates_existing_database_and_persists_across_restarts(tmp_path):
+    with sqlite3.connect(tmp_path / "analyzer.sqlite3") as db:
+        for version, migration in enumerate(MIGRATIONS[:-1], 1):
+            db.executescript(migration)
+            db.execute(f"PRAGMA user_version={version}")
+        old_store = Store(db, tmp_path / "exports")
+        old_store.discover(Run(123, "running", START, {"distance_m": 5000}), NOW.timestamp())
+        old_store.set_meta("initialized", str(NOW.timestamp()))
+    db.close()
+    config = Config(data=tmp_path)
+    reports = RunReports(config, clock=lambda: NOW)
+    first = reports.save_activity_analysis(123, "## Steady run")
+    assert first == {
+        "status": "saved",
+        "activity_id": 123,
+        "source": "ChatGPT",
+        "created_at": NOW.isoformat(),
+        "updated_at": NOW.isoformat(),
+    }
+
+    later = NOW + timedelta(hours=1)
+    restarted = RunReports(config, clock=lambda: later)
+    assert restarted.get_activity_analysis(123) == first | {
+        "status": "available",
+        "markdown": "## Steady run",
+    }
+    updated = restarted.save_activity_analysis(123, "**Updated** analysis.")
+    assert updated["created_at"] == NOW.isoformat()
+    assert updated["updated_at"] == later.isoformat()
+    with open_store(tmp_path) as store:
+        assert store.db.execute("SELECT COUNT(*) FROM activity_analyses").fetchone()[0] == 1
+        assert store.meta("initialized") == str(NOW.timestamp())
+        assert store.run_state(123)["kind"] == "running"
+    assert restarted.get_activity_analysis(123)["markdown"] == "**Updated** analysis."
+
+
+def test_saved_chatgpt_analysis_expires_with_its_activity(tmp_path):
+    config = Config(data=tmp_path)
+    source = FakeGarmin()
+    source.runs.append(Activity(234, "walking", START, {}))
+    bootstrap(config, source)
+    reports = RunReports(config, clock=lambda: NOW)
+    for ident in (123, 234):
+        assert reports.save_activity_analysis(ident, "Synthetic analysis")["status"] == "saved"
+    with open_store(tmp_path, write=True) as store:
+        store.prune(NOW.timestamp() + 1)
+        assert store.activity_analysis_ids({123, 234}) == set()
+
+
+def test_streamable_http_requires_token_and_exposes_activity_analysis_tools(tmp_path, monkeypatch):
     calendar_url = "https://connect.garmin.com/modern/calendar/export/synthetic-calendar-token"
     config = Config(data=tmp_path, calendar_url=calendar_url)
     upcoming = (NOW + timedelta(days=1)).strftime("%Y%m%d")
@@ -242,6 +292,8 @@ def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, mo
                     "list_recent_runs",
                     "list_recent_activities",
                     "get_run",
+                    "save_activity_analysis",
+                    "get_activity_analysis",
                     "get_daily_health",
                     "get_health_history",
                     "get_recovery_status",
@@ -249,7 +301,9 @@ def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, mo
                     "list_planned_workouts",
                     "get_workout_management_status",
                 }
-                assert all(tool.annotations and tool.annotations.readOnlyHint for tool in tools)
+                for tool in tools:
+                    assert tool.annotations is not None
+                    assert tool.annotations.readOnlyHint is (tool.name != "save_activity_analysis")
                 status = await session.call_tool("get_workout_management_status", {})
                 assert status.structuredContent["enabled"] is False
                 assert (await session.call_tool("list_planned_workouts", {"days": 31})).isError
@@ -288,8 +342,35 @@ def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, mo
                 assert not result.isError
                 assert last_mcp_report(tmp_path) is not None
                 assert result.structuredContent["report"]["activity_id"] == 123
+                assert result.structuredContent["activity_analysis_available"] is False
+                absent = await session.call_tool("get_activity_analysis", {"activity_id": 123})
+                assert absent.structuredContent == {"status": "not_saved", "activity_id": 123}
+                unknown = {"activity_id": 999}
+                for tool, args in (
+                    ("get_activity_analysis", unknown),
+                    ("save_activity_analysis", unknown | {"markdown": "Unknown activity"}),
+                ):
+                    response = await session.call_tool(tool, args)
+                    assert response.structuredContent == unknown | {"status": "activity_not_found"}
+                blank = await session.call_tool(
+                    "save_activity_analysis", {"activity_id": 123, "markdown": " \n "}
+                )
+                assert blank.structuredContent["warnings"] == ["invalid_activity_analysis"]
+                for ident in (123, 988):
+                    saved = await session.call_tool(
+                        "save_activity_analysis",
+                        {"activity_id": ident, "markdown": "## Synthetic analysis"},
+                    )
+                    assert saved.structuredContent["status"] == "saved"
+                    fetched = await session.call_tool(
+                        "get_activity_analysis", {"activity_id": ident}
+                    )
+                    assert fetched.structuredContent["markdown"] == "## Synthetic analysis"
+                    assert fetched.structuredContent["source"] == "ChatGPT"
                 result = await session.call_tool("get_run", {"activity_id": 123})
                 assert result.structuredContent["source"] == "live_snapshot"
+                assert result.structuredContent["activity_analysis_available"] is True
+                assert "Synthetic analysis" not in json.dumps(result.structuredContent)
                 assert "position_lat" not in json.dumps(result.structuredContent)
                 invalid = await session.call_tool("get_daily_health", {"date": "today"})
                 assert invalid.isError
@@ -312,6 +393,8 @@ def test_streamable_http_requires_token_and_exposes_read_only_tools(tmp_path, mo
                 )
                 context = await session.call_tool("get_training_context", {"activity_id": 988})
                 assert context.structuredContent["activity"]["activity_type"] == "walking"
+                assert context.structuredContent["activity"]["activity_analysis_available"] is True
+                assert "Synthetic analysis" not in json.dumps(context.structuredContent)
                 assert len(context.structuredContent["prior_days"]) == 7
 
     def loop_factory():

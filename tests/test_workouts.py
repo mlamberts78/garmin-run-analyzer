@@ -329,7 +329,7 @@ def test_legacy_migration_and_config_isolation(tmp_path, monkeypatch, capsys):
     import sqlite3
 
     with sqlite3.connect(tmp_path / "analyzer.sqlite3") as db:
-        for number, migration in enumerate(MIGRATIONS[:-1], 1):
+        for number, migration in enumerate(MIGRATIONS[:-2], 1):
             db.executescript(migration)
             db.execute(f"PRAGMA user_version={number}")
         db.execute("INSERT INTO meta VALUES ('kept','yes')")

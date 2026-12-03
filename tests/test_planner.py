@@ -9,7 +9,8 @@ from test_workouts import DAY, NOW, setup, step, threshold
 
 from garmin_run_analyzer.cli import main
 from garmin_run_analyzer.config import AppError
-from garmin_run_analyzer.garmin import Run
+from garmin_run_analyzer.garmin import Activity, Run
+from garmin_run_analyzer.mcp_server import RunReports
 from garmin_run_analyzer.planner_events import event_context, normalize_event, refresh_events
 from garmin_run_analyzer.planner_preferences import (
     AvailabilityException,
@@ -188,6 +189,122 @@ def test_local_substitution_requires_explicit_choice_and_preserves_original_temp
         original["occurrence_id"], indoor("rowing"), allow_local_only=True
     )
     assert repeat["local_id"] == result["local_id"] and fake.calls.count("unschedule") == 1
+
+
+def remove_occurrence(server, identifier):
+    return request(
+        server,
+        "/planner/remove-occurrence",
+        body={
+            "csrf": server.csrf,
+            "id": identifier,
+            "date": DAY,
+            "view_date": DAY,
+            "period": "month",
+        },
+    )
+
+
+@pytest.mark.parametrize("sport", ["running", "cycling", "rowing"])
+def test_calendar_removal_preserves_workout_definitions_and_publication_history(
+    tmp_path, monkeypatch, sport
+):
+    service, fake = setup(tmp_path, authenticate=sport != "rowing")
+    workout = threshold(DAY) if sport == "running" else indoor(sport)
+    created = service.submit_workout("create_schedule", workout)
+    published = sport != "rowing"
+    identifier = created["occurrence_id" if published else "local_id"]
+    path = f"/planner?date={DAY}&period=month"
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        assert 'data-confirm="Deze workout uit de agenda verwijderen?"' in request(server, path)[2]
+        status, headers, _ = remove_occurrence(server, identifier)
+        assert status == 303 and f"Location: {path}" in headers
+        calendar = request(server, path)[2]
+        assert 'action="/planner/remove-occurrence"' not in calendar
+        grid = calendar.split('<div class="planner-calendar">', 1)[1].split("</div></section>", 1)[
+            0
+        ]
+        assert workout.name not in grid
+    assert service.inspect_request(created["operation_id"])["state"] == "succeeded"
+    if published:
+        assert not fake.calendar and list(fake.library) == [created["workout_id"]]
+        assert service.owned(created["workout_id"])["state"] != "deleted"
+        assert fake.calls.count("unschedule") == 1 and "delete" not in fake.calls
+        operation = service.rows("SELECT id FROM workout_requests WHERE operation='unschedule'")[0]
+        assert service.inspect_request(operation["id"])["result"]["verified"] is True
+        assert (
+            service.rows("SELECT state FROM workout_occurrences WHERE id=?", identifier)[0][0]
+            == "cancelled"
+        )
+    else:
+        row = service.rows(
+            "SELECT state,definition FROM local_training_sessions WHERE id=?", identifier
+        )[0]
+        assert row["state"] == "cancelled"
+        assert json.loads(row["definition"]) == workout.definition()
+        assert service.local_structured(DAY, DAY) == [] and not fake.calls
+
+
+@pytest.mark.parametrize("remote_error", [None, 503])
+def test_calendar_keeps_managed_workout_when_removal_is_not_verified(
+    tmp_path, monkeypatch, remote_error
+):
+    service, fake = setup(tmp_path)
+    created = service.submit_workout("create_schedule", threshold(DAY))
+    identifier = created["occurrence_id"]
+
+    def unschedule(_):
+        if remote_error:
+            raise AppError("workout_garmin_http_503", status=remote_error)
+
+    monkeypatch.setattr(fake, "unschedule_workout", unschedule)
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        status, _, page = remove_occurrence(server, identifier)
+        assert status == 400 and "kon niet worden bevestigd" in page
+        assert 'action="/planner/remove-occurrence"' in request(server, f"/planner?date={DAY}")[2]
+    assert identifier in fake.calendar
+    assert (
+        service.rows("SELECT state FROM workout_occurrences WHERE id=?", identifier)[0][0]
+        == "published"
+    )
+
+
+def test_calendar_protects_external_workouts_events_and_linked_activities(tmp_path, monkeypatch):
+    service, fake = setup(tmp_path)
+    created = service.submit_workout("create_schedule", threshold(DAY))
+    identifier = created["occurrence_id"]
+    local = service.submit_workout("create_schedule", indoor("rowing"))["local_id"]
+    fake.calendar[999] = dict(fake.calendar[identifier], workoutScheduleId=999)
+    with open_store(tmp_path, write=True) as store, store.db:
+        store.discover(Run(4321, "running", NOW, {}), NOW.timestamp())
+        store.discover_activity(Activity(4322, "indoor_rowing", NOW, {}), NOW.timestamp())
+        event = normalize_event(garmin_event(998, DAY))
+        store.db.execute(
+            "INSERT INTO garmin_events VALUES (998,?,'observed',?,?)",
+            (DAY, NOW.timestamp(), compact(event)),
+        )
+        store.set_meta("workouts_event_snapshot", compact({"end_date": DAY}))
+    service.associate(identifier, 4321)
+    service.associate(local, 4322)
+    reports = RunReports(service.cfg, clock=lambda: NOW)
+    reports.save_activity_analysis(4321, "Synthetic running analysis")
+    reports.save_activity_analysis(4322, "Synthetic rowing analysis")
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        for item in (identifier, local, 999, 998, 4321, 4322):
+            assert remove_occurrence(server, item)[0] == 400
+        page = request(server, f"/planner?date={DAY}&live=1")[2]
+        assert 'href="/runs/4321#chatgpt-analysis"' in page
+        assert 'href="/activities/4322#chatgpt-analysis"' in page
+        assert 'action="/planner/remove-occurrence"' not in page
+        assert "Synthetic 10 Miles" in page and "Externe Garmin-workout" in page
+        assert "Synthetic running analysis" not in page and "Synthetic rowing analysis" not in page
+    assert "unschedule" not in fake.calls and set(fake.calendar) == {identifier, 999}
+    with open_store(tmp_path) as store:
+        assert store.activity_exists(4321) and store.activity_exists(4322)
+        assert store.db.execute("SELECT id FROM garmin_events").fetchone()[0] == 998
 
 
 def garmin_event(identifier, day, *, name="Synthetic 10 Miles", goal=4500):

@@ -484,8 +484,7 @@ class WorkoutManager:
         *,
         substitution: bool = False,
     ) -> dict[str, Any]:
-        self.enabled()
-        with open_store(self.cfg.data, write=True) as store, store.db:
+        with self.exclusive(), open_store(self.cfg.data, write=True) as store, store.db:
             store.db.execute("BEGIN IMMEDIATE")
             return save_association(
                 store, occurrence_id, activity_id, reason, self.now(), substitution=substitution
@@ -712,7 +711,7 @@ class WorkoutManager:
                        AND a.alternative_group=s.alternative_group)
                    ) THEN 'unselected' ELSE s.state END AS state
                    FROM local_training_sessions s LEFT JOIN training_local_associations l ON l.session_id=s.id
-                   WHERE s.day BETWEEN ? AND ? ORDER BY s.day,s.created,s.id""",
+                   WHERE s.day BETWEEN ? AND ? AND s.state!='cancelled' ORDER BY s.day,s.created,s.id""",
                 start,
                 end,
             )
@@ -950,6 +949,30 @@ class WorkoutManager:
                 identifier,
             )
         return {"preview_id": identifier, "state": "approved"}
+
+    def remove_calendar_workout(self, occurrence_id: int | str, day: str) -> None:
+        self.enabled()
+        local_day(day)
+        if isinstance(occurrence_id, str):
+            with self.exclusive(), open_store(self.cfg.data, write=True) as store, store.db:
+                updated = store.db.execute(
+                    """UPDATE local_training_sessions SET state='cancelled'
+                       WHERE id=? AND day=? AND state='planned' AND NOT EXISTS (
+                           SELECT 1 FROM training_local_associations WHERE session_id=?
+                       )""",
+                    (occurrence_id, day, occurrence_id),
+                )
+                if updated.rowcount != 1:
+                    raise AppError("workout_occurrence_not_removable")
+            return
+        preview = self.preview_mutation("unschedule", "website", occurrence_id=occurrence_id)
+        if preview["original_date"] != day:
+            raise AppError("workout_occurrence_changed")
+        identifier = preview["preview_id"]
+        self.approve(identifier, self.confirmation({"operation": "unschedule", "body": preview}))
+        result = self.publish(identifier, "unschedule")
+        if result["status"] != "succeeded" or not result.get("verified"):
+            raise AppError(result.get("error", AMBIGUOUS))
 
     @staticmethod
     def confirmation(item: dict[str, Any]) -> str:
@@ -1371,6 +1394,25 @@ class WorkoutManager:
         self, client, operation: str, body: dict[str, Any], request_id: str
     ) -> dict[str, Any]:
         ident = body["workout_id"]
+        if operation == "unschedule":
+            day_to_remove = local_day(body["original_date"])
+            with open_store(self.cfg.data) as store:
+                occurrence = next(
+                    (
+                        entry
+                        for entry in compare_period(
+                            store, self.zone, day_to_remove, day_to_remove, self.clock()
+                        )
+                        if entry["occurrence_id"] == body["occurrence_id"]
+                    ),
+                    None,
+                )
+            if occurrence is None or occurrence["status"] in {
+                "cancelled",
+                "completed",
+                "partially_completed",
+            }:
+                raise AppError("workout_occurrence_not_removable")
         owned = self.assert_owned(client, ident, body["previous_fingerprint"])
         day = body["date"]
         if operation == "schedule":

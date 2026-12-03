@@ -528,6 +528,7 @@ class HealthReports:
             activities = (
                 store.training_activities(earliest.timestamp(), cutoff.timestamp()) if store else []
             )
+            has_analysis = bool(store and store.activity_analysis_ids({activity_id}))
         result.update(
             {
                 "activity": {
@@ -537,6 +538,7 @@ class HealthReports:
                     "start_time": start.isoformat(),
                     "end_time": ended.astimezone(self.zone).isoformat() if ended else None,
                     "outcome_metrics": metrics,
+                    "activity_analysis_available": has_analysis,
                     "average_pace_s_per_km": pace(metrics.get("speed_mps")) if running else None,
                 },
                 "lookback_days": lookback_days,

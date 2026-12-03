@@ -272,8 +272,45 @@ def calendar_html(
     )
     days = 7 if period == "week" else monthrange(start.year, start.month)[1]
     end = start + timedelta(days=days - 1)
-    report = review_period(service, start, end)
+    report = review_period(service, start, end, activity_limit=None)
     entries = report["workouts"]
+    local_workouts = report["local_workouts"]
+    activities = report["actual"]["recent_activities"]
+    linked_ids = {
+        item["activity_id"]
+        for item in [*entries, *local_workouts]
+        if item["activity_id"] is not None
+    }
+    period_ids = {item["activity_id"] for item in activities}
+    run_ids = {item["activity_id"] for item in activities if item["sport"] == "running"}
+    activity_ids = linked_ids | period_ids
+    analysis_ids: set[int] = set()
+    if activity_ids and (service.cfg.data / "analyzer.sqlite3").is_file():
+        with open_store(service.cfg.data) as store:
+            analysis_ids = store.activity_analysis_ids(activity_ids)
+            run_ids.update(
+                activity_id
+                for activity_id in linked_ids - period_ids
+                if store.run_state(activity_id) is not None
+            )
+
+    def completion_link(activity_id: int, label: str) -> str:
+        path = f"/{'runs' if activity_id in run_ids else 'activities'}/{activity_id}"
+        link = f'<a href="{path}">{label}</a>'
+        if activity_id in analysis_ids:
+            link += f' · <a href="{path}#chatgpt-analysis">ChatGPT-analyse</a>'
+        return link
+
+    def removal_form(identifier: int | str, day: str) -> str:
+        return (
+            control(
+                csrf,
+                {"id": identifier, "date": day, "view_date": selected, "period": period},
+                "remove-occurrence",
+            )
+            + '<button class="secondary" data-confirm="Deze workout uit de agenda verwijderen?">Verwijderen</button></form>'
+        )
+
     preferences = service.preferences(start.isoformat(), end.isoformat())
     events = event_context(service, limit=30)
     observation = reconciliation_status(service, include_calendar=True)
@@ -315,20 +352,26 @@ def calendar_html(
     discrepancies = {item["occurrence_id"]: item for item in observation.get("discrepancies", ())}
     scheduled_sports: dict[str, set[str]] = {}
     for entry in entries:
+        if entry["status"] == "cancelled":
+            continue
         day = entry["date"]
         classification = entry["classification"]
-        if entry["status"] != "cancelled":
-            scheduled_sports.setdefault(day, set()).add(entry["sport"])
+        scheduled_sports.setdefault(day, set()).add(entry["sport"])
         status = (
             "Gepland · Garmin controleren"
             if entry["occurrence_id"] in discrepancies and entry["status"] == "published"
             else STATES[entry["status"]]
         )
+        action = (
+            f"<small>{completion_link(entry['activity_id'], 'Activiteit bekijken')}</small>"
+            if entry["activity_id"] is not None
+            else removal_form(entry["occurrence_id"], day)
+        )
         card_items.setdefault(day, []).append(
             f'<li class="workout-entry workout-{classification}"><a href="{href("/planner/workout", id=entry["workout_id"])}">{text(entry["name"])}</a>'
-            f"<small>{SPORT_LABELS[entry['sport']]} · {CLASSIFICATIONS[classification]} · {status}</small><small>{planned_volume(entry['planned'])}</small></li>"
+            f"<small>{SPORT_LABELS[entry['sport']]} · {CLASSIFICATIONS[classification]} · {status}</small><small>{planned_volume(entry['planned'])}</small>{action}</li>"
         )
-    for item in report["local_workouts"]:
+    for item in local_workouts:
         if item["state"] == "unselected":
             continue
         workout = StructuredWorkout.model_validate(item["workout"])
@@ -341,23 +384,26 @@ def calendar_html(
             if item["role"] == "optional"
             else "Alleen lokaal"
         )
+        action = ""
         if item["activity_id"] is not None:
             marker += " · Uitgevoerd"
+            action = f"<small>{completion_link(item['activity_id'], 'Activiteit bekijken')}</small>"
+        elif item["state"] == "planned":
+            action = removal_form(item["id"], item["day"])
         card_items.setdefault(item["day"], []).append(
             f'<li class="workout-entry"><a href="{href("/planner/local-workout", id=item["id"])}">{text(workout.name)}</a>'
-            f"<small>{SPORT_LABELS[workout.sport_type]} · {marker}</small><small>{planned_volume(workout_summary(workout))}</small></li>"
+            f"<small>{SPORT_LABELS[workout.sport_type]} · {marker}</small><small>{planned_volume(workout_summary(workout))}</small>{action}</li>"
         )
     for event in events["upcoming_events"]:
         card_items.setdefault(event["date"], []).append(
             f'<li class="workout-entry planner-event"><a href="{href("/planner/events", id=event["event_id"])}">{text(event["name"])}</a>'
             f"<small>{'Primair Garmin-evenement' if event.get('primary') else 'Garmin-evenement'}</small></li>"
         )
-    linked_ids = {item["activity_id"] for item in [*entries, *report["local_workouts"]]}
-    for activity in report["actual"]["recent_activities"]:
+    for activity in activities:
         if activity["activity_id"] not in linked_ids:
-            link = "/runs/" if activity["sport"] == "running" else "/activities/"
+            link = completion_link(activity["activity_id"], SPORT_LABELS[activity["sport"]])
             card_items.setdefault(activity["started_at"][:10], []).append(
-                f'<li class="workout-entry"><a href="{link}{activity["activity_id"]}">{SPORT_LABELS[activity["sport"]]}</a><small>Uitgevoerd · Geen gekoppelde workout</small></li>'
+                f'<li class="workout-entry">{link}<small>Uitgevoerd · Geen gekoppelde workout</small></li>'
             )
     for entry in external:
         difference = discrepancies.get(entry["occurrence_id"], {}).get("kind")
@@ -950,11 +996,10 @@ def handle_get(service: WorkoutManager, path: str, raw_query: str, csrf: str) ->
         if not local_rows:
             raise AppError("workout_not_found")
         workout = StructuredWorkout.model_validate_json(local_rows[0]["definition"])
-        label = (
-            "Alternatieve training"
-            if local_rows[0]["state"] == "choice"
-            else "Lokaal geplande training"
-        )
+        label = {
+            "choice": "Alternatieve training",
+            "cancelled": "Workout verwijderd uit agenda",
+        }.get(local_rows[0]["state"], "Lokaal geplande training")
         link = (
             f'<p><a href="{href("/planner/execution", id=query["id"][0])}">Uitvoering en koppeling bekijken</a></p>'
             if local_rows[0]["state"] == "planned"
@@ -1014,6 +1059,20 @@ def handle_post(service: WorkoutManager, path: str, form: dict[str, list[str]]) 
 
     service.enabled()
     ident = field("id")
+    if path == "/planner/remove-occurrence":
+        selected = local_day(field("view_date"))
+        period = field("period")
+        if period not in {"week", "month"}:
+            raise AppError("invalid_workout_calendar_range")
+        occurrence_id: int | str | None = (
+            ident
+            if len(ident) == 32 and all(char in "0123456789abcdef" for char in ident)
+            else positive_id(int(ident))
+        )
+        if occurrence_id is None:
+            raise AppError("workout_occurrence_not_removable")
+        service.remove_calendar_workout(occurrence_id, field("date"))
+        return f"/planner?date={selected.isoformat()}&period={period}"
     if path == "/planner/preview":
         workout = parse_model(StructuredWorkout, json.loads(field("workout")))
         edit = positive_id(int(field("edit") or "0"))

@@ -19,6 +19,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
+from markdown_it import MarkdownIt
+
 from . import workout_web
 from .calendar_feed import CalendarFeed
 from .config import AppError, AthleteProfile, Config
@@ -130,6 +132,10 @@ RUN_PATH = re.compile(r"/runs/([1-9][0-9]{0,18})(\.json)?")
 ACTIVITY_PATH = re.compile(r"/activities/([1-9][0-9]{0,18})")
 RETRY_PATH = re.compile(r"/(runs|activities)/([1-9][0-9]{0,18})/retry")
 ANALYSIS_PATH = re.compile(r"/(runs|activities)/([1-9][0-9]{0,18})/analysis")
+REMOVE_CHATGPT_ANALYSIS_PATH = re.compile(
+    r"/(runs|activities)/([1-9][0-9]{0,18})/chatgpt-analysis/remove"
+)
+ANALYSIS_MARKDOWN = MarkdownIt("js-default").disable(["link", "autolink", "image"])
 WEEK_PATH = re.compile(r"/weeks/([0-9]{4}-[0-9]{2}-[0-9]{2})")
 CALENDAR_PERIODS = ("day", "week", "month")
 ROLLING_PERIODS = {"rolling7": 7, "rolling28": 28, "weeks12": 84}
@@ -3459,6 +3465,21 @@ def training_panel(
     return f'<section class="panel" id="training-analysis">{header}{body}</section>'
 
 
+def chatgpt_analysis_panel(
+    analysis: sqlite3.Row | None, zone: ZoneInfo, csrf: str, *, running: bool
+) -> str:
+    if analysis is None:
+        return ""
+    saved_at = datetime.fromtimestamp(analysis["updated_at"], UTC).isoformat()
+    path = f"/{'runs' if running else 'activities'}/{analysis['activity_id']}"
+    return f"""<section class="panel" id="chatgpt-analysis"><h2>ChatGPT-analyse</h2>
+<p class="muted">Laatst opgeslagen <time datetime="{saved_at}">{text(clock_time(saved_at, zone))}</time></p>
+<div class="chatgpt-analysis-content">{ANALYSIS_MARKDOWN.render(analysis["markdown"])}</div>
+<form method="post" action="{path}/chatgpt-analysis/remove">
+<input type="hidden" name="csrf" value="{text(csrf)}">
+<button class="secondary" data-confirm="Deze ChatGPT-analyse verwijderen?">Analyse verwijderen</button></form></section>"""
+
+
 def activity_detail(
     activity: sqlite3.Row,
     zone: ZoneInfo,
@@ -4064,6 +4085,9 @@ class Handler(BaseHTTPRequestHandler):
             analyses = (
                 store.training_analysis(activity_id) if run is not None and not download else None
             )
+            chatgpt_analysis = (
+                store.activity_analysis(activity_id) if run is not None and not download else None
+            )
             previous = (
                 store.activities_between(run["started"] - 42 * 86400, run["started"])
                 if run is not None and not download
@@ -4113,7 +4137,10 @@ class Handler(BaseHTTPRequestHandler):
                     f'<span class="summary-note"><a href="{text(summary_url("week", now))}#hersteladvies">'
                     "Bekijk je weekbelasting en hersteladvies</a></span>"
                 )
-            training = training_panel(
+            training = chatgpt_analysis_panel(
+                chatgpt_analysis, zone, self.server.csrf, running=True
+            )
+            training += training_panel(
                 activity_id,
                 analyses,
                 training_request_path(data, activity_id).is_file()
@@ -4317,6 +4344,9 @@ class Handler(BaseHTTPRequestHandler):
             listing_error = store.meta("listing_error")
             garmin_retry_at = store.garmin_retry_at()
             analyses = store.training_analysis(activity_id) if activity is not None else None
+            chatgpt_analysis = (
+                store.activity_analysis(activity_id) if activity is not None else None
+            )
             scores = (
                 activity_scores(
                     store.training_activities(
@@ -4339,7 +4369,8 @@ class Handler(BaseHTTPRequestHandler):
             listing_error=listing_error,
             running=False,
         )
-        training = training_panel(
+        training = chatgpt_analysis_panel(chatgpt_analysis, zone, self.server.csrf, running=False)
+        training += training_panel(
             activity_id,
             analyses,
             training_request_path(config.data, activity_id).is_file()
@@ -4356,6 +4387,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         retry = RETRY_PATH.fullmatch(self.path)
         analysis = ANALYSIS_PATH.fullmatch(self.path)
+        remove_analysis = REMOVE_CHATGPT_ANALYSIS_PATH.fullmatch(self.path)
         planner = self.path in {
             "/planner/preview",
             "/planner/change",
@@ -4371,6 +4403,7 @@ class Handler(BaseHTTPRequestHandler):
             "/planner/calendar-reconcile",
             "/planner/calendar-accept",
             "/planner/association",
+            "/planner/remove-occurrence",
         }
         if (
             self.path
@@ -4386,6 +4419,7 @@ class Handler(BaseHTTPRequestHandler):
             }
             and retry is None
             and analysis is None
+            and remove_analysis is None
             and not planner
         ):
             self.not_found()
@@ -4472,6 +4506,11 @@ class Handler(BaseHTTPRequestHandler):
             if analysis:
                 self.request_analysis(int(analysis[2]), running=analysis[1] == "runs")
                 return
+            if remove_analysis:
+                self.remove_chatgpt_analysis(
+                    int(remove_analysis[2]), running=remove_analysis[1] == "runs"
+                )
+                return
             if retry:
                 self.request_retry(int(retry[2]), running=retry[1] == "runs")
             else:
@@ -4483,11 +4522,37 @@ class Handler(BaseHTTPRequestHandler):
 
     def planner_error(self, error: Exception) -> None:
         code = error.code if isinstance(error, AppError) else "invalid_workout_definition"
+        message = text(code)
+        if self.path == "/planner/remove-occurrence":
+            message = (
+                "Deze geplande workout kan niet worden verwijderd."
+                if code in {"workout_occurrence_not_managed", "workout_occurrence_not_removable"}
+                else f"Verwijderen uit de agenda kon niet worden bevestigd ({text(code)})."
+            )
         self.reply(
             workout_web.page(
-                f'<h1>Trainingsplanner</h1><p class="message" role="alert">{text(code)}</p><a href="/planner">Terug naar de agenda</a>'
+                f'<h1>Trainingsplanner</h1><p class="message" role="alert">{message}</p><a href="/planner">Terug naar de agenda</a>'
             ),
             status=HTTPStatus.BAD_REQUEST,
+        )
+
+    def remove_chatgpt_analysis(self, activity_id: int, *, running: bool) -> None:
+        data = self.server.config.data
+        if activity_id >= 2**63 or not (data / "analyzer.sqlite3").is_file():
+            self.not_found()
+            return
+        with open_store(data, write=True) as store, store.db:
+            activity = (
+                store.run_state(activity_id) if running else store.activity_summary(activity_id)
+            )
+            if activity is None:
+                self.not_found()
+                return
+            store.remove_activity_analysis(activity_id)
+        self.reply(
+            "",
+            status=HTTPStatus.SEE_OTHER,
+            headers={"Location": f"/{'runs' if running else 'activities'}/{activity_id}"},
         )
 
     def enrich(self) -> None:

@@ -126,7 +126,12 @@ def review_recovery(store: Store, timezone: str, end: date) -> dict[str, Any]:
 
 
 def activity_review(
-    service: WorkoutManager, start: date, end: date, *, performance: bool = False
+    service: WorkoutManager,
+    start: date,
+    end: date,
+    *,
+    performance: bool = False,
+    activity_limit: int | None = 15,
 ) -> dict[str, Any]:
     first = datetime.combine(start, time.min, service.zone).timestamp()
     last = datetime.combine(end + timedelta(days=1), time.min, service.zone).timestamp()
@@ -191,7 +196,7 @@ def activity_review(
             ),
             "training_load": summarize(activities, "training_load"),
             "running_friel_zones": asdict(distribution(intensity)),
-            "recent_activities": activities[:15],
+            "recent_activities": activities[:activity_limit],
             "recovery": recovery,
             **(
                 {"performance": performance_summary(service, store, records, start, recovery_day)}
@@ -285,7 +290,12 @@ def performance_summary(
 
 
 def review_period(
-    service: WorkoutManager, start: date, end: date, *, detailed: bool = True
+    service: WorkoutManager,
+    start: date,
+    end: date,
+    *,
+    detailed: bool = True,
+    activity_limit: int | None = 15,
 ) -> dict[str, Any]:
     if not 0 <= (end - start).days < 90:
         raise AppError("invalid_workout_calendar_range")
@@ -320,7 +330,7 @@ def review_period(
         for item in local
         if item["state"] in {"choice", "planned", "unselected"}
     )
-    actual = activity_review(service, start, end)
+    actual = activity_review(service, start, end, activity_limit=activity_limit)
     review = {
         "start_date": first,
         "end_date": last,
