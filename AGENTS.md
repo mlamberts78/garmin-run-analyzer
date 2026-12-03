@@ -1,4 +1,4 @@
-# Garmin Run Analyzer development
+# Garmin Training Hub development
 
 Communicate with the user in Dutch. Write new repository artifacts in English, including source code, identifiers, comments, docstrings, logs, errors, test names, documentation, generated output, and commit messages. Preserve existing text in other languages unless asked to change it.
 
@@ -24,7 +24,7 @@ Keep the application private and single-user. Use only Garmin's official Persona
 ## Coaching responsibilities
 
 - ChatGPT handles training recommendations, progression, periodization, race preparation, tapering, recovery, and workout selection.
-- Garmin Run Analyzer supplies reliable data, analytics, preferences, synchronized events, and concrete workout management. Implement independent coaching decisions only when explicitly requested.
+- Garmin Training Hub supplies reliable data, analytics, preferences, synchronized events, and concrete workout management. Implement independent coaching decisions only when explicitly requested.
 - Garmin Connect is authoritative for events and race goals. Use that information before considering separate local strategy or event management.
 
 Before adding functionality, check whether existing data or code can achieve the same result more simply.

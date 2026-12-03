@@ -237,9 +237,9 @@ def layout(title: str, body: str, *, section: str = "") -> str:
     )
     return f"""<!doctype html>
 <html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{text(title)} · Garmin Run Analyzer</title><link rel="stylesheet" href="/dashboard.css"></head>
+<title>{text(title)} · Garmin Training Hub</title><link rel="stylesheet" href="/dashboard.css"></head>
 <body><a class="skip" href="#main">Naar de inhoud</a><header class="top"><div class="shell">
-<a class="brand" href="/"><span class="mark" aria-hidden="true">G</span> Garmin Run Analyzer</a>
+<a class="brand" href="/"><span class="mark" aria-hidden="true">G</span> Garmin Training Hub</a>
 <nav aria-label="Hoofdnavigatie">{links}</nav>
 </div></header>
 <main id="main" class="shell">{body}</main><footer class="shell">Gegevens van Garmin. Afgeleide waarden worden lokaal berekend.</footer>

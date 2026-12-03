@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Garmin Run Analyzer payload v1",
+  "title": "Garmin Training Hub payload v1",
   "type": "object",
   "properties": {
     "schema_version": {

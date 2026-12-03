@@ -1,6 +1,6 @@
-# Garmin Run Analyzer
+# Garmin Training Hub
 
-Garmin Run Analyzer is a private, single-user training dashboard and MCP server for interactive coaching in ChatGPT Work. It polls the official Garmin Connect Personal API, stores activity summaries, enriches runs with FIT data, and saves privacy-filtered run reports as JSON. SQLite keeps the history, retry state, and deduplication records.
+Garmin Training Hub is a private, single-user training dashboard and MCP server for interactive coaching in ChatGPT Work. It polls the official Garmin Connect Personal API, stores activity summaries, enriches runs with FIT data, and saves privacy-filtered run reports as JSON. SQLite keeps the history, retry state, and deduplication records.
 
 ## First run
 

@@ -305,7 +305,7 @@ def create_mcp_app(
     reports: RunReports, token: str, port: int = 8765, *, monitor: bool = False
 ) -> Starlette:
     server = FastMCP(
-        "Garmin Run Analyzer",
+        "Garmin Training Hub",
         instructions=(
             "Use get_latest_run for the latest run, get_run with the same activity ID for follow-ups, "
             "and list_recent_runs for run comparisons. Use list_recent_activities for all training, "
