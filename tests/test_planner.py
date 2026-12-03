@@ -1,5 +1,5 @@
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from html import escape
 from pathlib import Path
 
@@ -786,3 +786,174 @@ def test_planner_pages_use_the_same_saved_preferences_and_events(tmp_path, monke
         assert coach["preferences"]["preferences"]["weekly_days"]["monday"]["alternatives"] == [
             "rowing"
         ]
+
+
+def test_dashboard_shows_todays_workouts_and_distinct_garmin_events(tmp_path, monkeypatch):
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: NOW)
+    service, fake = setup(tmp_path)
+    today = service.today().isoformat()
+    remote = service.submit_workout("create_schedule", threshold(today))
+    local = service.submit_workout("create_schedule", indoor("rowing", today))["local_id"]
+    _, primary = fake_events(fake)
+    refresh_events(service)
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        page = request(server, "/")[2]
+        top = page.split('<div class="today-grid">', 1)[1].split('class="athlete-grid"', 1)[0]
+        assert "<h2>Vandaag</h2>" in top and "2 trainingen vandaag" in top
+        assert "Threshold 3 × 6" in top and "Gepland in Garmin" in top
+        assert "Hardlopen · Drempel" in top and "Doel 4:35–4:45 /km" in top
+        assert escape(f"/planner/workout?id={remote['workout_id']}") in top
+        assert "Indoor rowing" in top and "Alleen lokaal" in top and "Doel 2:00 /500 m" in top
+        assert escape(f"/planner/local-workout?id={local}") in top
+        assert "Eerstvolgend · Primair in Garmin" in top
+        assert top.count("Synthetic 10 Miles") == 1 and "Synthetic Marathon" not in top
+        assert "2 januari 2027 · Hardlopen · 16,09 km · over 31 dagen · 4 wk" in top
+        assert "Doel 1:15:00 · 4:40 /km" in top
+        primary[0] = 2
+        refresh_events(service)
+        top = request(server, "/")[2].split('<div class="today-grid">', 1)[1]
+        assert top.count("Synthetic 10 Miles") == 1 and top.count("Synthetic Marathon") == 1
+        assert '<p class="label">Eerstvolgend</p>' in top and "Primair in Garmin" in top
+        assert "Geen doeltijd ingesteld" in top
+        assert top.index("Vandaag") < top.index("Trainingsperiode")
+
+
+@pytest.mark.parametrize(
+    ("preferences", "expected"),
+    [
+        ({"mandatory_rest_days": ["wednesday"]}, "Rustdag"),
+        ({"weekly_days": {"wednesday": {"sport": "running"}}}, "Geen workout gepland"),
+    ],
+)
+def test_dashboard_reports_rest_and_empty_days_without_recommendations(
+    tmp_path, monkeypatch, preferences, expected
+):
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: NOW)
+    service, _ = setup(tmp_path)
+    service.save_preferences(PlanningPreferences.model_validate(preferences))
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        top = request(server, "/")[2].split('<div class="today-grid">', 1)[1]
+        assert f'<p class="today-state">{expected}</p>' in top
+        assert "Geen aankomende Garmin-evenementen" in top or "nog niet gesynchroniseerd" in top
+        if expected == "Geen workout gepland":
+            assert "Weekindeling · Hardlopen" in top
+
+
+def test_calendar_shows_stored_metrics_status_and_compact_month_entries(tmp_path, monkeypatch):
+    service, _ = setup(tmp_path)
+    created = service.submit_workout("create_schedule", threshold(DAY))
+    started = datetime.fromisoformat(f"{DAY}T07:00:00+01:00")
+    run = {"distance_m": 10000, "timer_s": 3000, "speed_mps": 10 / 3, "heart_rate_bpm": 150}
+    rowing = {"distance_m": 6000, "timer_s": 1500, "heart_rate_bpm": 0}
+    with open_store(tmp_path, write=True) as store, store.db:
+        store.discover(Run(4321, "running", started, run), NOW.timestamp())
+        store.discover_activity(Activity(4322, "indoor_rowing", started, rowing), NOW.timestamp())
+        store.discover_activity(Activity(4323, "walking", started, {}), NOW.timestamp())
+    service.associate(created["occurrence_id"], 4321)
+    RunReports(service.cfg, clock=lambda: NOW).save_activity_analysis(4322, "Synthetic analysis")
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        week = request(server, f"/planner?date={DAY}")[2]
+        grid = week.split('<div class="planner-calendar">', 1)[1]
+        linked = grid.split("entry-completed workout-threshold", 1)[1].split("</li>", 1)[0]
+        assert "✓</span> Uitgevoerd" in linked and "Hardlopen · Drempel" in linked
+        assert "10,00 km · 50:00 · 5:00 /km · 150 bpm" in linked
+        assert 'href="/runs/4321">Activiteit bekijken</a>' in linked
+        assert "49:00" not in linked
+        row = grid.split('href="/activities/4322">Binnen roeien</a>', 1)[1].split("</li>", 1)[0]
+        assert "25:00 · 6,00 km · 2:05 /500 m" in row and "bpm" not in row
+        assert 'href="/activities/4322#chatgpt-analysis"' in row
+        walk = grid.split('href="/activities/4323">Wandelen</a>', 1)[1].split("</li>", 1)[0]
+        assert "0,00 km" not in walk and "0:00" not in walk and "Geen gekoppelde workout" in walk
+        assert "<strong>Week 49</strong>" in week and "30 november 2026 t/m 6 december 2026" in week
+        progress = week.split('class="panel planner-progress"', 1)[1].split("</section>", 1)[0]
+        assert "10,00 km / ca." in progress and "1 van 1 sessies" in progress
+        assert "25:00 / —" in progress and "niet verplicht gepland" in progress
+        assert "Duurtraining totaal" in progress
+        assert week.index("planner-progress") < week.index('<div class="planner-calendar">')
+        assert "<summary>Trainingsoverzicht per sport en intensiteit</summary>" in week
+        month = request(server, f"/planner?date={DAY}&period=month")[2]
+        grid = month.split('<div class="planner-calendar">', 1)[1]
+        assert 'class="panel planner-month"' in month and "<strong>December 2026</strong>" in month
+        linked = grid.split("entry-completed workout-threshold", 1)[1].split("</li>", 1)[0]
+        assert 'title="Threshold 3 × 6"' in linked and "<small>10,00 km</small>" in linked
+        assert "Hardlopen · Drempel" not in linked and "150 bpm" not in linked
+        assert 'href="/runs/4321">Activiteit</a>' in linked
+        assert 'action="/planner/remove-occurrence"' not in month
+
+
+def test_calendar_marks_missed_optional_and_problem_entries(tmp_path, monkeypatch):
+    service, fake = setup(tmp_path)
+    created = service.submit_workout("create_schedule", threshold(DAY))
+    fake.calendar[created["occurrence_id"]]["calendarDate"] = "2026-12-04"
+    reconcile(service)
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        grid = request(server, f"/planner?date={DAY}")[2]
+        assert "entry-problem" in grid and "!</span> Gepland · Garmin controleren" in grid
+    with open_store(tmp_path, write=True) as store, store.db:
+        store.db.execute(
+            "UPDATE workout_occurrences SET day='2026-11-30', role='optional' WHERE id=?",
+            (created["occurrence_id"],),
+        )
+    entries = service.completed("2026-11-30", "2026-11-30")["workouts"]
+    assert entries[0]["status"] in {"unmatched", "missed"}
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        grid = request(server, f"/planner?date={DAY}")[2]
+        assert "Optioneel · " in grid
+
+
+def test_preferences_page_summarizes_weekdays_and_keeps_saved_values(tmp_path, monkeypatch):
+    service, _ = setup(tmp_path, authenticate=False)
+    service.save_preferences(
+        PlanningPreferences.model_validate(
+            {
+                "mandatory_rest_days": ["friday"],
+                "max_sessions_per_day": 2,
+                "weekly_days": {
+                    "monday": {
+                        "sport": "running",
+                        "strength": "preferred",
+                        "alternatives": ["rowing"],
+                        "optional_sports": ["cycling"],
+                    }
+                },
+            }
+        )
+    )
+    service.save_availability(
+        AvailabilityException(
+            start_date=DAY, end_date=DAY, availability="unavailable", reason="Synthetic trip"
+        )
+    )
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        page = request(server, "/planner/preferences")[2]
+    monday = page.split('class="weekday-rule weekday-planned"', 1)[1].split("</summary>", 1)[0]
+    assert "Hardlopen (voorkeur) · of Roeien · optioneel Fietsen" in monday
+    friday = page.split('<span class="weekday-name">Vrijdag</span>', 1)[1].split("</summary>")[0]
+    assert "Verplichte rust" in friday
+    assert page.index("Vaste trainingsweek") < page.index("<h2>Algemeen</h2>")
+    advanced = page.split('<details class="settings-more"><summary>Meer instellingen', 1)[1]
+    assert 'name="max_sessions_per_day" type="number" value="2"' in advanced.split("</details>")[0]
+    assert '<option value="rowing" selected>' not in monday
+    assert 'name="alternatives" value="rowing" checked' in page
+    assert "3 december 2026" in page and "Niet beschikbaar" in page and ">unavailable<" not in page
+
+
+def test_dashboard_keeps_rendering_when_todays_training_cannot_be_loaded(tmp_path, monkeypatch):
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: NOW)
+    service, _ = setup(tmp_path)
+
+    def unavailable(*_):
+        raise AppError("workout_status_unavailable")
+
+    monkeypatch.setattr(service, "completed", unavailable)
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        status, _, page = request(server, "/")
+    assert status == 200 and "kan nu niet worden geladen" in page
+    assert "<h2>Herstel</h2>" in page and "<h2>Evenementen</h2>" in page

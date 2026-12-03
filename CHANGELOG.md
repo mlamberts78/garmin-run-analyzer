@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Show today's training and the next Garmin event on the dashboard, add calendar statuses, metrics and weekly progress, and surface stored analyses.
 - Move the training calendar to a top-level Agenda menu item and highlight today.
 - Add on-demand sync, weekly totals, run charts, import retries and MCP report activity to the dashboard.
 - Remove the dashboard prompt editor and clarify MCP guidance for cached or incomplete reports.

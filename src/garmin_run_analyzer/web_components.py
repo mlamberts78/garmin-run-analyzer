@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from datetime import date
+from datetime import date, datetime
 from html import escape
 from itertools import pairwise
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .config import AthleteProfile
 from .intelligence import Distribution, assess_distribution
@@ -86,6 +87,128 @@ def distance(value: float | None) -> str:
 
 def per_km(value: float | None) -> str:
     return "—" if value is None else f"{duration(value)} /km"
+
+
+RUN_NAMES = {
+    "running": "Hardlopen",
+    "road_running": "Hardlopen op de weg",
+    "trail_running": "Trailrun",
+    "treadmill_running": "Hardlopen op de loopband",
+    "track_running": "Hardlopen op de atletiekbaan",
+    "virtual_run": "Virtueel hardlopen",
+}
+ACTIVITY_NAMES = {
+    "walking": "Wandelen",
+    "indoor_walking": "Binnen wandelen",
+    "hiking": "Trektocht",
+    "cycling": "Fietsen",
+    "road_biking": "Wielrennen",
+    "mountain_biking": "Mountainbiken",
+    "indoor_cycling": "Binnen fietsen",
+    "virtual_ride": "Virtueel fietsen",
+    "swimming": "Zwemmen",
+    "lap_swimming": "Zwembadzwemmen",
+    "open_water_swimming": "Openwaterzwemmen",
+    "rowing": "Roeien",
+    "indoor_rowing": "Binnen roeien",
+    "strength_training": "Krachttraining",
+    "fitness_equipment": "Fitness",
+    "indoor_cardio": "Cardiotraining",
+    "yoga": "Yoga",
+    "pilates": "Pilates",
+    "elliptical": "Crosstrainer",
+    "stair_climbing": "Traplopen",
+    "hiit": "Intervaltraining",
+    "training": "Training",
+    "multisport": "Multisport",
+    "triathlon": "Triatlon",
+    "skiing": "Skiën",
+    "resort_skiing": "Skiën op de piste",
+    "snowboarding": "Snowboarden",
+    "golf": "Golf",
+    "tennis": "Tennis",
+    "paddling": "Peddelen",
+    "kayaking": "Kajakken",
+    "stand_up_paddleboarding": "Suppen",
+    "other": "Overige activiteit",
+}
+
+
+def activity_name(kind: str) -> str:
+    return RUN_NAMES.get(kind) or ACTIVITY_NAMES.get(kind) or f"Overige activiteit ({kind})"
+
+
+MONTHS = (
+    "januari",
+    "februari",
+    "maart",
+    "april",
+    "mei",
+    "juni",
+    "juli",
+    "augustus",
+    "september",
+    "oktober",
+    "november",
+    "december",
+)
+WEEKDAYS = ("maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag")
+
+
+def display_date(day: date) -> str:
+    return f"{day.day} {MONTHS[day.month - 1]} {day.year}"
+
+
+def display_month(day: date) -> str:
+    return f"{MONTHS[day.month - 1].capitalize()} {day.year}"
+
+
+def clock_time(value: str | None, zone: ZoneInfo) -> str:
+    if not value:
+        return "—"
+    when = datetime.fromisoformat(value).astimezone(zone)
+    return f"{display_date(when.date())}, {when:%H:%M %Z}"
+
+
+def days_until(days: int) -> str:
+    if days == 0:
+        return "vandaag"
+    if days == 1:
+        return "morgen"
+    weeks = f" · {days // 7} wk" if days >= 14 else ""
+    return f"over {days} dagen{weeks}"
+
+
+def activity_metrics(sport: str, metrics: dict[str, Any]) -> list[str]:
+    """Return the available summary values for one stored activity, by sport."""
+    seconds = metrics.get("timer_s")
+    metres = metrics.get("distance_m")
+    speed = metrics.get("speed_mps")
+    if speed is None and seconds and metres:
+        speed = metres / seconds
+    rate = ""
+    if speed is not None and speed >= 0.1:
+        if sport == "running":
+            rate = per_km(1000 / speed)
+        elif sport == "cycling":
+            rate = measure(speed * 3.6, "km/u", 1)
+        elif sport == "rowing":
+            rate = f"{duration(500 / speed)} /500 m"
+    values = (
+        [duration(seconds) if seconds else "", distance(metres) if metres else ""]
+        if sport == "rowing"
+        else [distance(metres) if metres else "", duration(seconds) if seconds else ""]
+    )
+    heart = metrics.get("heart_rate_bpm")
+    values += [rate, measure(heart, "bpm") if heart else ""]
+    return [value for value in values if value]
+
+
+def analysis_link(path: str) -> str:
+    return (
+        f' <a class="analysis-link" href="{path}#chatgpt-analysis" '
+        'title="Opgeslagen ChatGPT-analyse openen">Analyse</a>'
+    )
 
 
 def layout(title: str, body: str, *, section: str = "") -> str:

@@ -8,7 +8,18 @@ from .config import AppError
 from .planner_events import event_context, refresh_events
 from .planner_preferences import WEEKDAYS, AvailabilityException, PlanningPreferences, rule_for_day
 from .planner_reconciliation import accept_calendar_change, reconcile, reconciliation_status
-from .web_components import distance, duration, layout, per_km, table, text
+from .web_components import (
+    clock_time,
+    days_until,
+    display_date,
+    distance,
+    duration,
+    layout,
+    measure,
+    per_km,
+    table,
+    text,
+)
 from .workout_model import StructuredWorkout, local_day, parse_model, workout_summary
 from .workout_service import WorkoutManager, positive_id
 
@@ -77,74 +88,102 @@ def options(
     return f'<label>{label} <select name="{name}">{choices}</select></label>'
 
 
+CLASSIFICATION_LABELS = {
+    "": "Vrij",
+    "easy": "Rustig",
+    "long": "Lange duur",
+    "tempo": "Tempo",
+    "threshold": "Drempel",
+    "interval": "Intervallen",
+    "recovery": "Herstel",
+    "race": "Wedstrijd",
+    "other": "Overig",
+}
+STRENGTH_LABELS = {
+    "flexible": "Flexibel",
+    "preferred": "Voorkeur",
+    "required": "Verplicht",
+    "rest": "Verplichte rust",
+}
+EXCEPTION_LABELS = {
+    "unavailable": "Niet beschikbaar",
+    "rest": "Rust",
+    "available": "Beschikbaar",
+    "modified": "Andere training",
+}
+
+
+def weekday_summary(day: str, rule: dict[str, Any], rest_days: list[str]) -> tuple[str, str]:
+    """Return a short status class and readable summary of one weekly routine day."""
+    if rule.get("strength") == "rest" or day in rest_days:
+        return "rest", "Verplichte rust"
+    if rule.get("availability") == "unavailable":
+        return "rest", "Niet beschikbaar"
+    parts = []
+    if sport := rule.get("sport"):
+        main = SPORT_LABELS[sport]
+        if rule.get("strength") in {"preferred", "required"}:
+            main += f" ({STRENGTH_LABELS[rule['strength']].lower()})"
+        parts.append(main)
+    if rule.get("alternatives"):
+        parts.append("of " + " / ".join(SPORT_LABELS[item] for item in rule["alternatives"]))
+    if rule.get("classification"):
+        parts.append(CLASSIFICATION_LABELS[rule["classification"]])
+    if rule.get("duration_minutes"):
+        parts.append(f"{rule['duration_minutes']} min")
+    if rule.get("optional_sports"):
+        parts.append(
+            "optioneel " + " / ".join(SPORT_LABELS[item] for item in rule["optional_sports"])
+        )
+    return ("planned" if sport else "free"), " · ".join(parts) or "Geen vaste invulling"
+
+
 def preferences_page(service: WorkoutManager, csrf: str, exception_id: str = "") -> str:
     profile = service.preferences()
     configured = profile["configured"]
     defaults = profile["preferences"]
     legacy = profile["legacy_routine"]
+    rest_days = configured.get("mandatory_rest_days") or []
     sport_options = {
         "": "Geen voorkeur",
         **{key: SPORT_LABELS[key] for key in ("running", "cycling", "rowing")},
     }
-    strength = {
-        "flexible": "Flexibel",
-        "preferred": "Voorkeur",
-        "required": "Verplicht",
-        "rest": "Verplichte rust",
-    }
+    sports = {key: value for key, value in sport_options.items() if key}
     daily = []
     for day, label in DAY_LABELS.items():
         rule = configured.get("weekly_days", {}).get(day, {})
         current = (
             f'<p class="muted">Eerder opgeslagen · {text(legacy[day])}</p>' if day in legacy else ""
         )
+        status, summary = weekday_summary(day, rule, rest_days)
         daily.append(
-            f'<section class="panel"><h2>{label}</h2>{current}'
+            f'<details class="weekday-rule weekday-{status}"><summary><span class="weekday-name">{label}</span>'
+            f'<span class="weekday-summary">{text(summary)}</span></summary>{current}'
             + control(csrf, {"weekday": day}, "weekday")
-            + options("strength", "Indeling", strength, rule.get("strength", "flexible"))
+            + options("strength", "Dagtype", STRENGTH_LABELS, rule.get("strength", "flexible"))
             + options(
                 "availability",
                 "Beschikbaarheid",
                 {"available": "Beschikbaar", "unavailable": "Niet beschikbaar"},
                 rule.get("availability", "available"),
             )
-            + options("sport", "Hoofdsport", sport_options, rule.get("sport"))
+            + options("sport", "Voorkeursactiviteit", sport_options, rule.get("sport"))
             + options(
                 "alternatives",
                 "Alternatieve sporten",
-                {key: value for key, value in sport_options.items() if key},
+                sports,
                 rule.get("alternatives"),
                 multiple=True,
             )
             + options(
                 "optional_sports",
-                "Extra sporten (optioneel)",
-                {key: value for key, value in sport_options.items() if key},
+                "Optionele tweede training",
+                sports,
                 rule.get("optional_sports"),
                 multiple=True,
             )
             + options(
-                "classification",
-                "Trainingstype",
-                {
-                    "": "Vrij",
-                    "easy": "Rustig",
-                    "long": "Lange duur",
-                    "tempo": "Tempo",
-                    "threshold": "Drempel",
-                    "interval": "Intervallen",
-                    "recovery": "Herstel",
-                    "race": "Wedstrijd",
-                    "other": "Overig",
-                },
-                rule.get("classification"),
-            )
-            + input_field(
-                "max_sessions",
-                "Max. sessies",
-                rule.get("max_sessions"),
-                kind="number",
-                attributes='min="0" max="5"',
+                "classification", "Trainingstype", CLASSIFICATION_LABELS, rule.get("classification")
             )
             + input_field(
                 "duration_minutes",
@@ -153,6 +192,13 @@ def preferences_page(service: WorkoutManager, csrf: str, exception_id: str = "")
                 kind="number",
                 attributes='min="1" max="1440"',
             )
+            + input_field(
+                "max_sessions",
+                "Max. sessies",
+                rule.get("max_sessions"),
+                kind="number",
+                attributes='min="0" max="5"',
+            )
             + options(
                 "intensity",
                 "Intensiteit",
@@ -160,81 +206,18 @@ def preferences_page(service: WorkoutManager, csrf: str, exception_id: str = "")
                 rule.get("intensity"),
             )
             + input_field("notes", "Notitie", rule.get("notes"), attributes='maxlength="400"')
-            + "<button>Dag opslaan</button></form></section>"
+            + f"<button>{label} opslaan</button></form></details>"
         )
     km = configured.get("running_distance_km") or [None, None]
     easy = configured.get("easy_time_percent") or [None, None]
-    general = (
-        control(csrf, {}, "preferences")
-        + options("primary_sport", "Hoofdsport", sport_options, defaults.get("primary_sport"))
-        + options(
-            "secondary_sports",
-            "Andere sporten",
-            {key: value for key, value in sport_options.items() if key},
-            configured.get("secondary_sports"),
-            multiple=True,
-        )
-        + input_field(
-            "km_low",
-            "Weekafstand vanaf (km)",
-            km[0],
-            kind="number",
-            attributes='min="0" max="500" step="0.1"',
-        )
-        + input_field(
-            "km_high",
-            "Weekafstand tot (km)",
-            km[1],
-            kind="number",
-            attributes='min="0" max="500" step="0.1"',
-        )
-        + input_field(
-            "running_sessions",
-            "Loopsessies per week",
-            configured.get("running_sessions"),
-            kind="number",
-            attributes='min="0" max="21"',
-        )
-        + input_field(
-            "total_sessions",
-            "Alle sessies per week",
-            configured.get("total_sessions"),
-            kind="number",
-            attributes='min="0" max="21"',
-        )
+    advanced = (
+        '<details class="settings-more"><summary>Meer instellingen</summary><div class="controls">'
         + input_field(
             "max_sessions_per_day",
             "Max. sessies per dag",
             configured.get("max_sessions_per_day"),
             kind="number",
             attributes='min="1" max="5"',
-        )
-        + options(
-            "long_run_day",
-            "Lange duurloop",
-            {"": "Vrij", **DAY_LABELS},
-            configured.get("long_run_day"),
-        )
-        + options(
-            "preferred_days",
-            "Voorkeursdagen",
-            DAY_LABELS,
-            configured.get("preferred_days"),
-            multiple=True,
-        )
-        + options(
-            "quality_days",
-            "Dagen voor intensieve training",
-            DAY_LABELS,
-            configured.get("quality_days"),
-            multiple=True,
-        )
-        + options(
-            "mandatory_rest_days",
-            "Verplichte rustdagen",
-            DAY_LABELS,
-            configured.get("mandatory_rest_days"),
-            multiple=True,
         )
         + input_field(
             "easy_low",
@@ -274,16 +257,88 @@ def preferences_page(service: WorkoutManager, csrf: str, exception_id: str = "")
             configured.get("availability_notes"),
             attributes='maxlength="400"',
         )
-        + "<button>Voorkeuren opslaan</button></form>"
+        + "</div></details>"
     )
+    general = (
+        control(csrf, {}, "preferences")
+        + options("primary_sport", "Hoofdsport", sport_options, defaults.get("primary_sport"))
+        + options(
+            "secondary_sports",
+            "Andere sporten",
+            sports,
+            configured.get("secondary_sports"),
+            multiple=True,
+        )
+        + input_field(
+            "km_low",
+            "Weekafstand vanaf (km)",
+            km[0],
+            kind="number",
+            attributes='min="0" max="500" step="0.1"',
+        )
+        + input_field(
+            "km_high",
+            "Weekafstand tot (km)",
+            km[1],
+            kind="number",
+            attributes='min="0" max="500" step="0.1"',
+        )
+        + input_field(
+            "running_sessions",
+            "Loopsessies per week",
+            configured.get("running_sessions"),
+            kind="number",
+            attributes='min="0" max="21"',
+        )
+        + input_field(
+            "total_sessions",
+            "Alle sessies per week",
+            configured.get("total_sessions"),
+            kind="number",
+            attributes='min="0" max="21"',
+        )
+        + options(
+            "long_run_day",
+            "Lange duurloop",
+            {"": "Vrij", **DAY_LABELS},
+            configured.get("long_run_day"),
+        )
+        + options(
+            "mandatory_rest_days",
+            "Verplichte rustdagen",
+            DAY_LABELS,
+            rest_days,
+            multiple=True,
+        )
+        + options(
+            "preferred_days",
+            "Voorkeursdagen",
+            DAY_LABELS,
+            configured.get("preferred_days"),
+            multiple=True,
+        )
+        + options(
+            "quality_days",
+            "Dagen voor intensieve training",
+            DAY_LABELS,
+            configured.get("quality_days"),
+            multiple=True,
+        )
+        + advanced
+        + "<button>Algemene voorkeuren opslaan</button></form>"
+    )
+
+    def readable_day(value: str | None) -> str:
+        return display_date(local_day(value)) if value else "—"
+
     exceptions = (
         table(
             ("Van", "Tot", "Afspraak", "Reden", "Actie"),
             [
                 (
-                    text(item["start_date"]),
-                    text(item["end_date"]),
-                    text(item["availability"]),
+                    readable_day(item["start_date"]),
+                    readable_day(item["end_date"]),
+                    text(EXCEPTION_LABELS.get(item["availability"], item["availability"])),
                     text(item["reason"]),
                     f'<a href="{href("/planner/preferences", exception=item["id"])}#beschikbaarheid">Bewerken</a>',
                 )
@@ -297,7 +352,9 @@ def preferences_page(service: WorkoutManager, csrf: str, exception_id: str = "")
         (item for item in profile["exceptions"] if item["id"] == exception_id), {}
     )
     exception_form = (
-        control(csrf, {"id": exception["id"]} if exception else {}, "availability")
+        f'<details class="settings-more"{" open" if exception else ""}><summary>'
+        f"{'Uitzondering bewerken' if exception else 'Uitzondering toevoegen'}</summary>"
+        + control(csrf, {"id": exception["id"]} if exception else {}, "availability")
         + input_field(
             "start_date",
             "Van",
@@ -309,12 +366,7 @@ def preferences_page(service: WorkoutManager, csrf: str, exception_id: str = "")
         + options(
             "availability",
             "Afspraak",
-            {
-                "unavailable": "Niet beschikbaar",
-                "rest": "Rust",
-                "available": "Beschikbaar",
-                "modified": "Andere training",
-            },
+            EXCEPTION_LABELS,
             exception.get("availability", "unavailable"),
         )
         + options(
@@ -325,7 +377,7 @@ def preferences_page(service: WorkoutManager, csrf: str, exception_id: str = "")
         )
         + input_field("expires_on", "Vervalt op", exception.get("expires_on"), kind="date")
         + input_field("reason", "Reden", exception.get("reason"), attributes='maxlength="400"')
-        + "<button>Uitzondering opslaan</button></form>"
+        + "<button>Uitzondering opslaan</button></form></details>"
     )
     conflicts = (
         '<p class="message">Sommige voorkeuren overlappen met een rustdag of beschikbare sessies. Controleer je weekindeling.</p>'
@@ -333,8 +385,11 @@ def preferences_page(service: WorkoutManager, csrf: str, exception_id: str = "")
         else ""
     )
     return page(
-        f'<div class="planner-settings"><h1>Trainingsvoorkeuren</h1>{conflicts}<section class="panel"><h2>Algemeen</h2>{general}</section>'
-        f"<h2>Vaste trainingsweek</h2>{''.join(daily)}"
+        f'<div class="planner-settings"><h1>Trainingsvoorkeuren</h1>{conflicts}'
+        '<section class="panel"><h2>Vaste trainingsweek</h2>'
+        '<p class="muted">Open een dag om rust, voorkeursactiviteit, alternatieven of een optionele tweede training aan te passen.</p>'
+        f'<div class="weekday-rules">{"".join(daily)}</div></section>'
+        f'<section class="panel"><h2>Algemeen</h2>{general}</section>'
         f'<section class="panel" id="beschikbaarheid"><h2>Tijdelijke uitzonderingen</h2>{exceptions}{exception_form}</section></div>',
         "Trainingsvoorkeuren",
         active="/planner/preferences",
@@ -352,10 +407,21 @@ def event_goal_label(event: dict[str, Any]) -> str:
     if event["target_pace_s_per_km"] is not None:
         target += f" · {per_km(event['target_pace_s_per_km'])}"
     elif event["target_speed_mps"] is not None:
-        target += f" · {event['target_speed_mps'] * 3.6:.1f} km/u"
+        target += f" · {measure(event['target_speed_mps'] * 3.6, 'km/u', 1)}"
     if event.get("target_time_stale"):
         target += " · Laatst bekende doeltijd"
     return target
+
+
+def event_facts(event: dict[str, Any], *, sport: bool = True) -> str:
+    facts = [display_date(local_day(event["date"]))]
+    if sport and event.get("sport") in SPORT_LABELS:
+        facts.append(SPORT_LABELS[event["sport"]])
+    if event.get("distance_m") is not None:
+        facts.append(distance(event["distance_m"]))
+    if event["days_remaining"] >= 0:
+        facts.append(days_until(event["days_remaining"]))
+    return " · ".join(facts)
 
 
 def event_card(event: dict[str, Any], service: WorkoutManager) -> str:
@@ -363,20 +429,9 @@ def event_card(event: dict[str, Any], service: WorkoutManager) -> str:
     rule = rule_for_day(service.preferences(day, day), local_day(day))
     conflict = '<span class="pill">Botst met beschikbaarheid</span>' if rule["blocked"] else ""
     primary = '<span class="pill">Primair in Garmin</span>' if event.get("primary") else ""
-    section = [text(day)]
-    if event["sport"]:
-        section.append(SPORT_LABELS[event["sport"]])
-    if event["distance_m"] is not None:
-        section.append(distance(event["distance_m"]))
-    if event["days_remaining"] >= 0:
-        section.append(
-            f"over {event['days_remaining']} dagen" if event["days_remaining"] else "vandaag"
-        )
-    if event["weeks_remaining"] > 0:
-        section.append(f"{event['weeks_remaining']} wk")
     return (
         f'<article class="planner-event-detail"><h2><a href="{href("/planner/events", id=event["event_id"])}">{text(event["name"])}</a></h2>'
-        f'<p class="muted">{" · ".join(section)}</p><p>{event_goal_label(event)}</p>{primary}{conflict}</article>'
+        f'<p class="muted">{event_facts(event)}</p><p>{event_goal_label(event)}</p>{primary}{conflict}</article>'
     )
 
 
@@ -386,7 +441,7 @@ def events_page(service: WorkoutManager, query: dict[str, list[str]], csrf: str)
     fresher = (
         "Nog niet gesynchroniseerd"
         if data["last_successful_sync"] is None
-        else "Laatst gesynchroniseerd " + data["last_successful_sync"][:10]
+        else "Laatst gesynchroniseerd " + clock_time(data["last_successful_sync"], service.zone)
     )
     warning = (
         '<p class="message">Garmin kon de agenda momenteel niet bijwerken. Laatst opgeslagen gegevens worden getoond.</p>'

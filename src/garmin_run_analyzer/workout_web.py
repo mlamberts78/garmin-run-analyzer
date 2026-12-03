@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 from calendar import monthrange
-from datetime import date, timedelta
+from collections.abc import Callable
+from datetime import date, datetime, time, timedelta
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -14,6 +15,7 @@ from .planner_review import review_period
 from .planner_web import (
     SPORT_LABELS,
     control,
+    event_facts,
     event_goal_label,
     events_page,
     handle_planner_form,
@@ -26,8 +28,20 @@ from .planner_web import (
 )
 from .store import open_store
 from .util import compact
-from .web_components import distance, duration, per_km, table, text
-from .workout_completion import compare_period
+from .web_components import (
+    activity_metrics,
+    activity_name,
+    analysis_link,
+    display_date,
+    display_month,
+    distance,
+    duration,
+    kpi_strip,
+    per_km,
+    table,
+    text,
+)
+from .workout_completion import activity_sport, compare_period
 from .workout_model import Repeat, Step, StructuredWorkout, local_day, parse_model, workout_summary
 from .workout_service import WorkoutManager, positive_id
 
@@ -55,7 +69,7 @@ STATES = {
     "published": "Gepland in Garmin",
     "completed": "Uitgevoerd",
     "partially_completed": "Deels uitgevoerd",
-    "missed": "Geen run geregistreerd",
+    "missed": "Niet uitgevoerd",
     "unmatched": "Geen betrouwbare match",
     "cancelled": "Verwijderd uit agenda",
     "succeeded": "Geverifieerd",
@@ -102,33 +116,187 @@ def next_event_panel(service: WorkoutManager) -> str:
     if not service.cfg.workouts.enabled or service.cfg.workouts.error:
         return ""
     snapshot = event_context(service, limit=1)
-    upcoming = snapshot["upcoming_events"]
+    next_event = next(iter(snapshot["upcoming_events"]), None)
     primary = snapshot["primary_event"]
-    if not upcoming and not primary:
-        return ""
-    next_event = upcoming[0] if upcoming else None
-    labels = []
-    for label, item in (("Eerstvolgend", next_event), ("Primair in Garmin", primary)):
-        if item and (
-            label == "Eerstvolgend"
-            or next_event is None
-            or item["event_id"] != next_event["event_id"]
-        ):
-            display_label = (
-                "Eerstvolgend · Primair in Garmin"
-                if label == "Eerstvolgend" and item.get("primary")
-                else label
-            )
-            labels.append(
-                f'<p><strong>{display_label}</strong> · <a href="{href("/planner/events", id=item["event_id"])}">{text(item["name"])}</a> · {text(item["date"])}'
-                f"{' · ' + distance(item['distance_m']) if item['distance_m'] is not None else ''}<br>{event_goal_label(item)}</p>"
-            )
+    items = []
+    if next_event:
+        label = "Eerstvolgend · Primair in Garmin" if next_event.get("primary") else "Eerstvolgend"
+        items.append((label, next_event))
+    if primary and (next_event is None or primary["event_id"] != next_event["event_id"]):
+        items.append(("Primair in Garmin", primary))
+    content = "".join(
+        f'<div class="event-summary"><p class="label">{label}</p>'
+        f'<p class="event-name"><a href="{href("/planner/events", id=item["event_id"])}">{text(item["name"])}</a></p>'
+        f'<p class="muted">{event_facts(item)}</p><p>{event_goal_label(item)}</p></div>'
+        for label, item in items
+    )
+    if not content:
+        content = (
+            '<p class="muted">Evenementen zijn nog niet gesynchroniseerd met Garmin Connect.</p>'
+            if snapshot["status"] == "unavailable"
+            else '<p class="muted">Geen aankomende Garmin-evenementen.</p>'
+        )
     stale = (
-        '<p class="muted">Laatst opgeslagen Garmin-gegevens</p>'
+        '<p class="muted chart-note">Laatst opgeslagen Garmin-gegevens</p>'
         if snapshot["status"] == "stale"
         else ""
     )
-    return f'<section class="panel"><h2>Evenementen</h2>{"".join(labels)}{stale}</section>'
+    return (
+        '<section class="panel today-event"><div class="heading"><h2>Evenementen</h2>'
+        f'<a href="/planner/events">Alle evenementen</a></div>{content}{stale}</section>'
+    )
+
+
+def workout_targets(workout: StructuredWorkout) -> str:
+    labels = list(
+        dict.fromkeys(
+            target_label(step)
+            for item in workout.steps
+            for step in (item.steps if isinstance(item, Repeat) else [item])
+            if step.kind == "run" and step.target is not None
+        )
+    )
+    return " · ".join(labels[:2]) + (" …" if len(labels) > 2 else "")
+
+
+def today_item(
+    name: str,
+    details: str,
+    workout: StructuredWorkout,
+    status: str,
+    label: str,
+    activity: str = "",
+) -> str:
+    facts = [SPORT_LABELS[workout.sport_type], CLASSIFICATIONS[workout.classification]]
+    facts.append(planned_volume(workout_summary(workout)))
+    targets = workout_targets(workout)
+    return (
+        f'<li class="today-item workout-{workout.classification} entry-{status}">'
+        f'<a class="today-name" href="{details}">{text(name)}</a>{status_label(status, label)}'
+        f'<p class="muted">{" · ".join(facts)}</p>'
+        + (f"<p>Doel {targets}</p>" if targets else "")
+        + (f"<p>{activity}</p>" if activity else "")
+        + "</li>"
+    )
+
+
+def today_panel(service: WorkoutManager) -> str:
+    """Summarize today's planned training from stored workouts and preferences."""
+    if not service.cfg.workouts.enabled or service.cfg.workouts.error:
+        return ""
+    today = service.today()
+    key = today.isoformat()
+    entries = service.completed(key, key)["workouts"]
+    locals_ = service.local_structured(key, key)
+    run_ids, analysis_ids = stored_activities(
+        service, {item["activity_id"] for item in [*entries, *locals_]} - {None}
+    )
+
+    def completion(activity_id: int | None) -> str:
+        if activity_id is None:
+            return ""
+        return activity_links(activity_id, activity_id in run_ids, activity_id in analysis_ids)
+
+    items = []
+    for entry in entries:
+        if entry["status"] == "cancelled":
+            continue
+        rows = service.rows(
+            "SELECT definition FROM workout_occurrences WHERE id=?", entry["occurrence_id"]
+        )
+        if not rows:
+            continue
+        workout = StructuredWorkout.model_validate_json(rows[0]["definition"])
+        status, label = remote_status(entry, problem=False)
+        activity = completion(entry["activity_id"])
+        details = href(
+            "/planner/workout", id=entry["workout_id"], occurrence=entry["occurrence_id"]
+        )
+        items.append(today_item(entry["name"], details, workout, status, label, activity))
+    for local in locals_:
+        if local["state"] == "unselected":
+            continue
+        workout = StructuredWorkout.model_validate(local["workout"])
+        status, label = local_status(local)
+        activity = completion(local["activity_id"])
+        details = href("/planner/local-workout", id=local["id"])
+        items.append(today_item(workout.name, details, workout, status, label, activity))
+    rule = rule_for_day(service.preferences(key, key), today)
+    rest_day = any(day["activity"] == "rest" for day in service.local_plan_days(key, key))
+    if items:
+        count = f'<p class="muted">{len(items)} trainingen vandaag</p>' if len(items) > 1 else ""
+        content = f'{count}<ul class="today-list">{"".join(items)}</ul>'
+    elif rest_day or rule["blocked"] and rule["reason"] == "rest":
+        content = '<p class="today-state">Rustdag</p><p class="muted">Er staat vandaag geen training gepland.</p>'
+    elif rule["blocked"] and rule["reason"] == "unavailable":
+        content = '<p class="today-state">Verhinderd</p><p class="muted">Je bent vandaag niet beschikbaar volgens je trainingsvoorkeuren.</p>'
+    else:
+        preference = ""
+        if not rule["blocked"] and (sport := rule.get("sport")):
+            choices = " of ".join(
+                SPORT_LABELS[item] for item in [sport, *rule.get("alternatives", [])]
+            )
+            preference = f'<p class="muted">Weekindeling · {choices}</p>'
+        content = f'<p class="today-state">Geen workout gepland</p>{preference}'
+    return (
+        '<section class="panel today-training"><div class="heading"><h2>Vandaag</h2>'
+        f'<a href="{href("/planner", date=key, period="week")}">Naar agenda</a></div>'
+        f"{content}</section>"
+    )
+
+
+STATUS_MARKS = {"completed": "✓", "partial": "◐", "missed": "✕", "problem": "!", "event": "⚑"}
+
+
+def status_label(status: str, label: str) -> str:
+    mark = STATUS_MARKS.get(status)
+    prefix = f'<span aria-hidden="true">{mark}</span> ' if mark else ""
+    return f'<small class="entry-status">{prefix}{label}</small>'
+
+
+def remote_status(entry: dict[str, Any], *, problem: bool) -> tuple[str, str]:
+    state = entry["status"]
+    optional = entry.get("role") == "optional"
+    if state == "published" and problem:
+        return "problem", "Gepland · Garmin controleren"
+    status = {
+        "completed": "completed",
+        "partially_completed": "partial",
+        "missed": "missed",
+        "unmatched": "open",
+        "cancelled": "cancelled",
+    }.get(state, "optional" if optional else "scheduled")
+    label = STATES[state]
+    if optional and state not in {"completed", "partially_completed"}:
+        label = f"Optioneel · {label}"
+    return status, label
+
+
+def local_status(item: dict[str, Any]) -> tuple[str, str]:
+    if item["activity_id"] is not None:
+        return "completed", "Uitgevoerd · Alleen lokaal"
+    if item["state"] == "choice":
+        return "optional", "Keuze · Alleen lokaal"
+    if item["role"] == "optional":
+        return "optional", "Optioneel · Alleen lokaal"
+    return "local", "Alleen lokaal"
+
+
+def activity_links(
+    activity_id: int, running: bool, analysis: bool, *, compact: bool = False
+) -> str:
+    path = f"/{'runs' if running else 'activities'}/{activity_id}"
+    link = f'<a href="{path}">{"Activiteit" if compact else "Activiteit bekijken"}</a>'
+    return link + (analysis_link(path) if analysis else "")
+
+
+def stored_activities(service: WorkoutManager, activity_ids: set[int]) -> tuple[set[int], set[int]]:
+    """Return which stored activities are runs and which have a saved ChatGPT analysis."""
+    if not activity_ids or not (service.cfg.data / "analyzer.sqlite3").is_file():
+        return set(), set()
+    with open_store(service.cfg.data) as store:
+        runs = {ident for ident in activity_ids if store.run_state(ident) is not None}
+        return runs, store.activity_analysis_ids(activity_ids)
 
 
 def planned_volume(totals: dict[str, Any]) -> str:
@@ -161,7 +329,9 @@ def target_label(step: Step) -> str:
     if step.target.type == "pace":
         return per_km(low) if low == high else f"{duration(low)}–{per_km(high)}"
     if step.target.type == "rowing_pace":
-        return f"{duration(low)}–{duration(high)} /500 m"
+        return (
+            f"{duration(low)} /500 m" if low == high else f"{duration(low)}–{duration(high)} /500 m"
+        )
     unit = {
         "heart_rate": "bpm",
         "power": "W",
@@ -256,6 +426,29 @@ def comparisons(entries: list[dict[str, Any]], *, activity_id: int | None = None
     )
 
 
+def calendar_entry(
+    status: str,
+    name: str,
+    label: str,
+    summary: str = "",
+    context: str = "",
+    links: str = "",
+    *,
+    compact: bool,
+    classes: str = "",
+    title: str = "",
+) -> str:
+    lines = [summary] if compact else [context, summary]
+    body = "".join(f"<small>{line}</small>" for line in lines if line)
+    if links:
+        body += f'<small class="entry-links">{links}</small>'
+    title_attr = f' title="{text(title)}"' if title and compact else ""
+    return (
+        f'<li class="workout-entry entry-{status}{" " + classes if classes else ""}"{title_attr}>'
+        f"{name}{status_label(status, label)}{body}</li>"
+    )
+
+
 def calendar_html(
     service: WorkoutManager,
     selected: date,
@@ -265,6 +458,7 @@ def calendar_html(
 ) -> str:
     if period not in {"week", "month"}:
         raise AppError("invalid_workout_calendar_range")
+    compact = period == "month"
     start = (
         selected - timedelta(days=selected.weekday())
         if period == "week"
@@ -281,25 +475,45 @@ def calendar_html(
         for item in [*entries, *local_workouts]
         if item["activity_id"] is not None
     }
-    period_ids = {item["activity_id"] for item in activities}
-    run_ids = {item["activity_id"] for item in activities if item["sport"] == "running"}
-    activity_ids = linked_ids | period_ids
+    activity_ids = linked_ids | {item["activity_id"] for item in activities}
     analysis_ids: set[int] = set()
+    run_ids: set[int] = set()
+    measured: dict[int, tuple[str, dict[str, Any]]] = {}
     if activity_ids and (service.cfg.data / "analyzer.sqlite3").is_file():
         with open_store(service.cfg.data) as store:
             analysis_ids = store.activity_analysis_ids(activity_ids)
-            run_ids.update(
-                activity_id
-                for activity_id in linked_ids - period_ids
-                if store.run_state(activity_id) is not None
-            )
+            first = datetime.combine(start, time.min, service.zone).timestamp()
+            last = datetime.combine(end + timedelta(days=1), time.min, service.zone).timestamp()
+            for row in store.activities_between(first, last):
+                measured[row["id"]] = (
+                    activity_sport(row["kind"], bool(row["is_run"])),
+                    json.loads(row["metrics"] or "{}"),
+                )
+                if row["is_run"]:
+                    run_ids.add(row["id"])
+            for activity_id in activity_ids - set(measured):
+                if (run := store.run_state(activity_id)) is not None:
+                    run_ids.add(activity_id)
+                    measured[activity_id] = ("running", json.loads(run["metrics"] or "{}"))
+                elif (other := store.activity_summary(activity_id)) is not None:
+                    measured[activity_id] = (
+                        activity_sport(other["kind"], False),
+                        json.loads(other["metrics"] or "{}"),
+                    )
 
-    def completion_link(activity_id: int, label: str) -> str:
-        path = f"/{'runs' if activity_id in run_ids else 'activities'}/{activity_id}"
-        link = f'<a href="{path}">{label}</a>'
-        if activity_id in analysis_ids:
-            link += f' · <a href="{path}#chatgpt-analysis">ChatGPT-analyse</a>'
-        return link
+    def completion_links(activity_id: int) -> str:
+        return activity_links(
+            activity_id, activity_id in run_ids, activity_id in analysis_ids, compact=compact
+        )
+
+    def actual_summary(activity_id: int) -> str:
+        sport, metrics = measured.get(activity_id, ("other", {}))
+        values = activity_metrics(sport, metrics)
+        return (values[0] if compact else " · ".join(values)) if values else ""
+
+    def planned_summary(totals: dict[str, Any]) -> str:
+        volume = planned_volume(totals)
+        return volume.split(" · ")[0] if compact else volume
 
     preferences = service.preferences(start.isoformat(), end.isoformat())
     events = event_context(service, limit=30)
@@ -347,16 +561,8 @@ def calendar_html(
         day = entry["date"]
         classification = entry["classification"]
         scheduled_sports.setdefault(day, set()).add(entry["sport"])
-        status = (
-            "Gepland · Garmin controleren"
-            if entry["occurrence_id"] in discrepancies and entry["status"] == "published"
-            else STATES[entry["status"]]
-        )
-        action = (
-            f"<small>{completion_link(entry['activity_id'], 'Activiteit bekijken')}</small>"
-            if entry["activity_id"] is not None
-            else ""
-        )
+        status, label = remote_status(entry, problem=entry["occurrence_id"] in discrepancies)
+        activity_id = entry["activity_id"]
         details = href(
             "/planner/workout",
             id=entry["workout_id"],
@@ -365,8 +571,18 @@ def calendar_html(
             period=period,
         )
         card_items.setdefault(day, []).append(
-            f'<li class="workout-entry workout-{classification}"><a href="{details}">{text(entry["name"])}</a>'
-            f"<small>{SPORT_LABELS[entry['sport']]} · {CLASSIFICATIONS[classification]} · {status}</small><small>{planned_volume(entry['planned'])}</small>{action}</li>"
+            calendar_entry(
+                status,
+                f'<a href="{details}">{text(entry["name"])}</a>',
+                label,
+                (actual_summary(activity_id) if activity_id is not None else "")
+                or planned_summary(entry["planned"]),
+                f"{SPORT_LABELS[entry['sport']]} · {CLASSIFICATIONS[classification]}",
+                completion_links(activity_id) if activity_id is not None else "",
+                compact=compact,
+                classes=f"workout-{classification}",
+                title=entry["name"],
+            )
         )
     for item in local_workouts:
         if item["state"] == "unselected":
@@ -374,40 +590,70 @@ def calendar_html(
         workout = StructuredWorkout.model_validate(item["workout"])
         if item["state"] == "planned":
             scheduled_sports.setdefault(item["day"], set()).add(workout.sport_type)
-        marker = (
-            "Keuze"
-            if item["state"] == "choice"
-            else "Optioneel · Alleen lokaal"
-            if item["role"] == "optional"
-            else "Alleen lokaal"
-        )
-        action = ""
-        if item["activity_id"] is not None:
-            marker += " · Uitgevoerd"
-            action = f"<small>{completion_link(item['activity_id'], 'Activiteit bekijken')}</small>"
+        status, label = local_status(item)
+        activity_id = item["activity_id"]
         details = href("/planner/local-workout", id=item["id"], date=selected, period=period)
         card_items.setdefault(item["day"], []).append(
-            f'<li class="workout-entry"><a href="{details}">{text(workout.name)}</a>'
-            f"<small>{SPORT_LABELS[workout.sport_type]} · {marker}</small><small>{planned_volume(workout_summary(workout))}</small>{action}</li>"
+            calendar_entry(
+                status,
+                f'<a href="{details}">{text(workout.name)}</a>',
+                label,
+                (actual_summary(activity_id) if activity_id is not None else "")
+                or planned_summary(workout_summary(workout)),
+                f"{SPORT_LABELS[workout.sport_type]} · {CLASSIFICATIONS[workout.classification]}",
+                completion_links(activity_id) if activity_id is not None else "",
+                compact=compact,
+                classes=f"workout-{workout.classification}",
+                title=workout.name,
+            )
         )
     for event in events["upcoming_events"]:
+        goal = "" if compact else event_goal_label(event)
         card_items.setdefault(event["date"], []).append(
-            f'<li class="workout-entry planner-event"><a href="{href("/planner/events", id=event["event_id"])}">{text(event["name"])}</a>'
-            f"<small>{'Primair Garmin-evenement' if event.get('primary') else 'Garmin-evenement'}</small></li>"
+            calendar_entry(
+                "event",
+                f'<a href="{href("/planner/events", id=event["event_id"])}">{text(event["name"])}</a>',
+                "Primair Garmin-evenement" if event.get("primary") else "Garmin-evenement",
+                " · ".join(
+                    part
+                    for part in (
+                        distance(event["distance_m"]) if event["distance_m"] is not None else "",
+                        goal,
+                    )
+                    if part
+                ),
+                compact=compact,
+                classes="planner-event",
+                title=event["name"],
+            )
         )
     for activity in activities:
-        if activity["activity_id"] not in linked_ids:
-            link = completion_link(activity["activity_id"], SPORT_LABELS[activity["sport"]])
-            card_items.setdefault(activity["started_at"][:10], []).append(
-                f'<li class="workout-entry">{link}<small>Uitgevoerd · Geen gekoppelde workout</small></li>'
+        activity_id = activity["activity_id"]
+        if activity_id in linked_ids:
+            continue
+        path = f"/{'runs' if activity_id in run_ids else 'activities'}/{activity_id}"
+        card_items.setdefault(activity["started_at"][:10], []).append(
+            calendar_entry(
+                "completed",
+                f'<a href="{path}">{text(activity_name(activity["type"]))}</a>',
+                "Uitgevoerd",
+                actual_summary(activity_id),
+                "Geen gekoppelde workout",
+                links=analysis_link(path).strip() if activity_id in analysis_ids else "",
+                compact=compact,
             )
+        )
     for entry in external:
         difference = discrepancies.get(entry["occurrence_id"], {}).get("kind")
-        label = (
-            "Verplaatst in Garmin" if difference == "moved_externally" else "Externe Garmin-workout"
-        )
+        moved = difference == "moved_externally"
         card_items.setdefault(entry["date"], []).append(
-            f'<li class="workout-entry"><strong>{text(entry["name"] or "Garmin-workout")}</strong><small>{label}</small></li>'
+            calendar_entry(
+                "problem" if moved else "scheduled",
+                f"<strong>{text(entry['name'] or 'Garmin-workout')}</strong>",
+                "Verplaatst in Garmin" if moved else "Externe Garmin-workout",
+                compact=compact,
+                title=entry["name"] or "Garmin-workout",
+            )
         )
     pending = []
     for request in requests:
@@ -430,8 +676,15 @@ def calendar_html(
         if request["state"] in {"approved", "pending"}:
             for item in planned:
                 if day := item.get("date"):
+                    entry_name = (item.get("workout") or {}).get("name") or name
                     card_items.setdefault(day, []).append(
-                        f'<li class="workout-entry"><a href="{href("/planner/request", id=request["id"])}">{text((item.get("workout") or {}).get("name") or name)}</a><small>{STATES[request["state"]]}</small></li>'
+                        calendar_entry(
+                            "pending",
+                            f'<a href="{href("/planner/request", id=request["id"])}">{text(entry_name)}</a>',
+                            STATES[request["state"]],
+                            compact=compact,
+                            title=entry_name,
+                        )
                     )
     active_days = []
     today = service.today()
@@ -443,14 +696,18 @@ def calendar_html(
         rule = rule_for_day(preferences, day)
         local_card = ""
         if local:
+            rest = local["activity"] == "rest"
             label = (
                 ("Verplichte rustdag" if rule["reason"] == "rest" else "Geplande rustdag")
-                if local["activity"] == "rest"
+                if rest
                 else text(local["activity"])
             )
-            local_card = (
-                f'<li class="workout-entry"><a href="{href("/planner/request", id=local["operation_id"])}">{label}</a>'
-                "<small>Alleen in de trainingsplanner</small></li>"
+            local_card = calendar_entry(
+                "rest" if rest else "local",
+                f'<a href="{href("/planner/request", id=local["operation_id"])}">{label}</a>',
+                "Rust" if rest else "Alleen in de trainingsplanner",
+                compact=compact,
+                classes="planner-rest" if rest else "",
             )
         if rule["blocked"] and not (local and local["activity"] == "rest"):
             label = {
@@ -459,22 +716,25 @@ def calendar_html(
                 "session_limit": "Geen sessies beschikbaar",
                 "conflicting_exceptions": "Beschikbaarheid controleren",
             }[rule["reason"]]
-            local_card += f'<li class="workout-entry planner-rest"><strong>{label}</strong></li>'
+            local_card += (
+                f'<li class="workout-entry entry-rest planner-rest"><strong>{label}</strong></li>'
+            )
         if not rule["blocked"] and not card_items.get(key) and (main_sport := rule.get("sport")):
             choices = [main_sport, *rule.get("alternatives", [])]
             label = " of ".join(SPORT_LABELS[sport] for sport in choices)
             status = "Verplicht" if rule.get("strength") == "required" else "Voorkeur"
-            local_card += (
-                f'<li class="workout-entry"><strong>{label}</strong><small>{status}</small></li>'
-            )
+            hint = "" if compact else f"<small>{status} · nog niet gepland</small>"
+            local_card += f'<li class="workout-entry entry-hint"><span>{label}</span>{hint}</li>'
         available_optional = [
             sport
             for sport in rule.get("optional_sports", ())
             if sport not in scheduled_sports.get(key, ())
         ]
-        if not rule["blocked"] and available_optional:
+        if not rule["blocked"] and available_optional and not compact:
             label = " / ".join(SPORT_LABELS[sport] for sport in available_optional)
-            local_card += f'<li class="workout-entry"><small>Optioneel · {label}</small></li>'
+            local_card += (
+                f'<li class="workout-entry entry-hint"><small>Optioneel · {label}</small></li>'
+            )
         content = "".join(card_items.get(key, ())) + local_card
         classes = "planner-day" + (" planner-today" if day == today else "")
         classes += "" if content else " planner-empty"
@@ -490,45 +750,110 @@ def calendar_html(
     if period == "month":
         active_days[:0] = ['<div class="planner-skip" aria-hidden="true"></div>'] * start.weekday()
     prev, following = start - timedelta(days=1), end + timedelta(days=1)
+    week_number = start.isocalendar().week
+    period_name = f"Week {week_number}" if period == "week" else display_month(start)
+    span = f"{display_date(start)} t/m {display_date(end)}"
     controls = f'''<div class="planner-toolbar"><nav class="tabs" aria-label="Agendaweergave">
 <a href="{href("/planner", date=selected, period="week")}"{" aria-current=page" if period == "week" else ""}>Week</a>
 <a href="{href("/planner", date=selected, period="month")}"{" aria-current=page" if period == "month" else ""}>Maand</a></nav>
-<nav class="tabs" aria-label="Agendaperiode"><a href="{href("/planner", date=prev, period=period)}">Vorige</a>
+<nav class="tabs" aria-label="Agendaperiode"><a href="{href("/planner", date=prev, period=period)}">Vorige<span class="visually-hidden"> {"week" if period == "week" else "maand"}</span></a>
 <a href="{href("/planner", period=period)}">Vandaag</a>
-<a href="{href("/planner", date=following, period=period)}">Volgende</a></nav>
+<a href="{href("/planner", date=following, period=period)}">Volgende<span class="visually-hidden"> {"week" if period == "week" else "maand"}</span></a></nav>
 <a class="button secondary" href="{href("/planner", date=selected, period=period, live=1)}">Garmin-agenda ophalen</a></div>'''
-    volume = period_progress(report)
     waiting = (
         table(("Workout of plan", "Actie", "Status", "Bron"), pending)
         if pending
         else '<p class="muted">Geen openstaande verzoeken.</p>'
     )
-    next_event = next(iter(events["upcoming_events"]), None)
+    next_event = next(
+        (item for item in events["upcoming_events"] if item["date"] > end.isoformat()), None
+    )
     event_link = (
-        f'<p>Volgend evenement · <a href="{href("/planner/events", id=next_event["event_id"])}">{text(next_event["name"])}</a> over {next_event["days_remaining"]} dagen.</p>'
+        f'<p class="planner-next-event">Volgend evenement · <a href="{href("/planner/events", id=next_event["event_id"])}">{text(next_event["name"])}</a> · {event_facts(next_event, sport=False)}</p>'
         if next_event
+        and not any(item["date"] <= end.isoformat() for item in events["upcoming_events"])
         else ""
     )
     if observation.get("discrepancies"):
         notice += '<p class="message">De Garmin-agenda wijkt af van de planning. <a href="/planner/reconcile">Bekijk de verschillen</a>.</p>'
-    week_label = f"Week {start.isocalendar().week} · " if period == "week" else ""
-    return page(f"""<div class="heading"><div><h1>Agenda</h1><p class="muted">{week_label}{start:%d-%m-%Y} t/m {end:%d-%m-%Y}</p></div>
-<a class="button" href="/planner/builder">Workout maken</a></div>{controls}{notice}
-<section class="panel" aria-label="Agenda">{event_link}<div class="planner-calendar">{"".join(active_days)}</div></section>{volume}{comparisons(entries)}
+    weekdays = "".join(
+        f"<span>{name}</span>" for name in ("Ma", "Di", "Wo", "Do", "Vr", "Za", "Zo")
+    )
+    header = f'<div class="planner-weekdays" aria-hidden="true">{weekdays}</div>' if compact else ""
+    return page(f"""<div class="heading"><div><h1>Agenda</h1><p class="planner-period"><strong>{period_name}</strong> <span class="muted">{span}</span></p></div>
+<a class="button" href="/planner/builder">Workout maken</a></div>{controls}{notice}{progress_summary(report, period)}
+<section class="panel{" planner-month" if compact else ""}" aria-label="Agenda {text(period_name)}">{event_link}{header}<div class="planner-calendar">{"".join(active_days)}</div></section>{period_progress(report)}{comparisons(entries)}
 <details class="panel"><summary>Publicatie en verzoeken</summary>{waiting}</details>""")
 
 
-def period_progress(report: dict[str, Any]) -> str:
-    def amount(value: dict[str, Any], formatter) -> str:
-        if value["quality"] in {"empty", "unavailable"}:
-            return "—"
-        if value["quality"] == "partial":
-            return f"{formatter(value['known_or_estimated_parts'])} (deels bepaald)"
-        if value["quality"] == "estimated":
-            return f"ca. {formatter(value['value'])}"
-        return formatter(value["value"])
+def planned_amount(value: dict[str, Any], formatter: Callable[[float | None], str]) -> str:
+    if value["quality"] in {"empty", "unavailable"}:
+        return "—"
+    if value["quality"] == "partial":
+        return f"{formatter(value['known_or_estimated_parts'])} (deels bepaald)"
+    if value["quality"] == "estimated":
+        return f"ca. {formatter(value['value'])}"
+    return formatter(value["value"])
 
+
+def progress_summary(report: dict[str, Any], period: str) -> str:
+    """Compact planned-versus-completed totals per sport, shown above the calendar."""
+    planned, actual, items = report["planned"], report["actual"], []
+    for sport in ("running", "cycling", "rowing"):
+        committed = planned["committed"]["by_sport"].get(sport)
+        optional = planned["optional"]["by_sport"].get(sport)
+        recorded = actual["by_sport"].get(sport)
+        if not (committed or optional or recorded):
+            continue
+        key, formatter = (
+            ("distance_m", distance) if sport == "running" else ("duration_s", duration)
+        )
+        done = recorded[key]["recorded_sum"] if recorded else None
+        done_sessions = recorded["sessions"] if recorded else 0
+        notes = [
+            f"{done_sessions} van {committed['sessions']} sessies"
+            if committed
+            else f"{done_sessions} uitgevoerd · niet verplicht gepland"
+        ]
+        if optional:
+            notes.append(f"optioneel {planned_amount(optional[key], formatter)}")
+        items.append(
+            (
+                SPORT_LABELS[sport],
+                (
+                    f"{formatter(done) if done is not None else '—'} / "
+                    f"{planned_amount(committed[key], formatter) if committed else '—'}"
+                ),
+                " · ".join(notes),
+            )
+        )
+    label = "deze week" if period == "week" else "deze maand"
+    if not items:
+        return (
+            '<section class="panel planner-progress"><h2>Voortgang</h2>'
+            f'<p class="muted">Nog geen geplande of uitgevoerde duurtraining {label}.</p></section>'
+        )
+    total = (actual.get("total_duration_s") or {}).get("recorded_sum")
+    items.append(
+        (
+            "Duurtraining totaal",
+            (
+                f"{duration(total) if total is not None else '—'} / "
+                f"{planned_amount(planned['committed']['total_duration_s'], duration)}"
+            ),
+            "Hardlopen, fietsen en roeien",
+        )
+    )
+    return (
+        '<section class="panel planner-progress"><div class="heading"><h2>Voortgang</h2>'
+        '<p class="muted">Uitgevoerd / gepland · verplichte workouts</p></div>'
+        f"{kpi_strip(items)}</section>"
+    )
+
+
+def period_progress(report: dict[str, Any]) -> str:
     planned, actual, rows = report["planned"], report["actual"], []
+    amount = planned_amount
     for sport in ("running", "cycling", "rowing"):
         prediction = planned["committed"]["by_sport"].get(sport)
         recorded = actual["by_sport"].get(sport)
@@ -547,7 +872,7 @@ def period_progress(report: dict[str, Any]) -> str:
                 )
             )
     if not rows:
-        return '<section class="panel"><h2>Trainingsoverzicht</h2><p class="muted">Er is nog geen berekenbare training voor deze periode.</p></section>'
+        return ""
     total = actual.get("total_duration_s") or {}
     total_text = f"<p>Totale duur · gepland {amount(planned['committed']['total_duration_s'], duration)} · uitgevoerd {duration(total.get('recorded_sum'))}</p>"
     intensities = []
@@ -563,7 +888,7 @@ def period_progress(report: dict[str, Any]) -> str:
         else ""
     )
     return (
-        '<section class="panel"><h2>Trainingsoverzicht</h2>'
+        '<details class="panel"><summary>Trainingsoverzicht per sport en intensiteit</summary>'
         + total_text
         + table(
             (
@@ -579,7 +904,7 @@ def period_progress(report: dict[str, Any]) -> str:
             rows,
         )
         + intensity_html
-        + "</section>"
+        + "</details>"
     )
 
 

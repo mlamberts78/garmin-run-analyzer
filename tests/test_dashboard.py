@@ -217,6 +217,7 @@ The pacing stayed **steady** and *controlled*.
     with configure(tmp_path, monkeypatch, workouts=True) as server:
         with open_store(tmp_path, write=True) as store:
             with store.db:
+                store.set_meta("initialized", str(START.timestamp()))
                 store.discover(Run(100, "running", START, {}), START.timestamp())
                 store.finish(100, START.timestamp(), sample | {"activity_id": 100})
                 for ident in range(101, 118):
@@ -233,9 +234,17 @@ The pacing stayed **steady** and *controlled*.
         assert 'href="/activities/101#chatgpt-analysis"' in calendar
         assert "Training review" not in calendar
         assert "ChatGPT-analyse" not in request(server, "/activities/102")[2]
+        listing = request(server, "/activities?size=30")[2]
+        assert 'class="analysis-link" href="/runs/100#chatgpt-analysis"' in listing
+        assert 'class="analysis-link" href="/activities/101#chatgpt-analysis"' in listing
+        assert "/activities/102#chatgpt-analysis" not in listing
 
         for detail, ident in (("/runs/100", 100), ("/activities/101", 101)):
             _, _, page = request(server, detail)
+            heading = page.split("<h1>", 1)[1].split("</div>", 1)[0]
+            assert '<a href="#chatgpt-analysis">ChatGPT-analyse lezen</a>' in heading
+            assert "opgeslagen 25 oktober 2026, 02:15 CET" in heading
+            assert page.index('id="chatgpt-analysis"') < page.index('id="training-analysis"')
             analysis = page.split('id="chatgpt-analysis"', 1)[1].split("</section>", 1)[0]
             assert "<h3>Training review</h3>" in analysis
             assert (
@@ -251,6 +260,7 @@ The pacing stayed **steady** and *controlled*.
             assert status == 303 and f"Location: {detail}" in headers
             assert reports.get_activity_analysis(ident)["status"] == "not_saved"
             assert "ChatGPT-analyse" not in request(server, detail)[2]
+            assert f"{detail}#chatgpt-analysis" not in request(server, "/activities?size=30")[2]
         assert "#chatgpt-analysis" not in request(server, "/planner?date=2026-10-25")[2]
 
 
@@ -1453,3 +1463,19 @@ def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):
             run_retry_path(tmp_path, 22).exists()
             and "Nieuwe poging aangevraagd" in request(server, "/runs/22")[2]
         )
+
+
+def test_activity_metrics_omit_unavailable_values_and_use_sport_units():
+    from garmin_run_analyzer.web_components import activity_metrics
+
+    run = {"distance_m": 10000, "timer_s": 3000, "heart_rate_bpm": 150}
+    assert activity_metrics("running", run) == ["10,00 km", "50:00", "5:00 /km", "150 bpm"]
+    ride = {"distance_m": 36000, "timer_s": 3600, "speed_mps": 10}
+    assert activity_metrics("cycling", ride) == ["36,00 km", "1:00:00", "36,0 km/u"]
+    assert activity_metrics("rowing", {"distance_m": 2000, "timer_s": 480}) == [
+        "8:00",
+        "2,00 km",
+        "2:00 /500 m",
+    ]
+    assert activity_metrics("other", {"distance_m": 0, "timer_s": None, "heart_rate_bpm": 0}) == []
+    assert activity_metrics("running", {}) == []

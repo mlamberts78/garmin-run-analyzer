@@ -90,7 +90,14 @@ from .util import (
     zone_request_path,
 )
 from .web_components import (
+    RUN_NAMES,
+    WEEKDAYS,
+    activity_name,
+    analysis_link,
     chart_series,
+    clock_time,
+    display_date,
+    display_month,
     distance,
     duration,
     format_number,
@@ -104,7 +111,7 @@ from .web_components import (
     table,
     text,
 )
-from .workout_completion import compare_period
+from .workout_completion import activity_sport, compare_period
 from .workout_service import WorkoutManager
 
 LOG = logging.getLogger(__name__)
@@ -183,49 +190,6 @@ CLASSIFICATIONS = {
     "tempo": "Tempoloop",
 }
 HOST = re.compile(r"(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::[0-9]{1,5})?", re.IGNORECASE)
-RUN_NAMES = {
-    "running": "Hardlopen",
-    "road_running": "Hardlopen op de weg",
-    "trail_running": "Trailrun",
-    "treadmill_running": "Hardlopen op de loopband",
-    "track_running": "Hardlopen op de atletiekbaan",
-    "virtual_run": "Virtueel hardlopen",
-}
-ACTIVITY_NAMES = {
-    "walking": "Wandelen",
-    "indoor_walking": "Binnen wandelen",
-    "hiking": "Trektocht",
-    "cycling": "Fietsen",
-    "road_biking": "Wielrennen",
-    "mountain_biking": "Mountainbiken",
-    "indoor_cycling": "Binnen fietsen",
-    "virtual_ride": "Virtueel fietsen",
-    "swimming": "Zwemmen",
-    "lap_swimming": "Zwembadzwemmen",
-    "open_water_swimming": "Openwaterzwemmen",
-    "rowing": "Roeien",
-    "indoor_rowing": "Binnen roeien",
-    "strength_training": "Krachttraining",
-    "fitness_equipment": "Fitness",
-    "indoor_cardio": "Cardiotraining",
-    "yoga": "Yoga",
-    "pilates": "Pilates",
-    "elliptical": "Crosstrainer",
-    "stair_climbing": "Traplopen",
-    "hiit": "Intervaltraining",
-    "training": "Training",
-    "multisport": "Multisport",
-    "triathlon": "Triatlon",
-    "skiing": "Skiën",
-    "resort_skiing": "Skiën op de piste",
-    "snowboarding": "Snowboarden",
-    "golf": "Golf",
-    "tennis": "Tennis",
-    "paddling": "Peddelen",
-    "kayaking": "Kajakken",
-    "stand_up_paddleboarding": "Suppen",
-    "other": "Overige activiteit",
-}
 SPORT_LABELS = {
     "DEFAULT": "Standaard",
     "RUNNING": "Hardlopen",
@@ -371,21 +335,6 @@ CONDITIONS = {
     "worker_stalled_or_stopped": "Verwerking gestopt of vastgelopen",
     "bootstrap_required": "Eerste import vereist",
 }
-MONTHS = (
-    "januari",
-    "februari",
-    "maart",
-    "april",
-    "mei",
-    "juni",
-    "juli",
-    "augustus",
-    "september",
-    "oktober",
-    "november",
-    "december",
-)
-WEEKDAYS = ("maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag")
 LOAD_LABELS = {
     "Low": ("Laag", "low"),
     "Typical": ("Gemiddeld", "typical"),
@@ -418,21 +367,6 @@ ADVICE_LABELS = {
         "Een rustige week kan goed passen bij herstel of taperen. Je hoeft de lagere belasting niet in te halen.",
     ),
 }
-
-
-def display_date(day: date) -> str:
-    return f"{day.day} {MONTHS[day.month - 1]} {day.year}"
-
-
-def display_month(day: date) -> str:
-    return f"{MONTHS[day.month - 1].capitalize()} {day.year}"
-
-
-def clock_time(value: str | None, zone: ZoneInfo) -> str:
-    if not value:
-        return "—"
-    when = datetime.fromisoformat(value).astimezone(zone)
-    return f"{display_date(when.date())}, {when:%H:%M %Z}"
 
 
 def same_dashboard_origin(host: str, origins: list[str]) -> bool:
@@ -551,11 +485,13 @@ def overview(
 ) -> str:
     zone = ZoneInfo(config.timezone)
     runs = []
+    analysis_ids: set[int] = set()
     if status["initialized"]:
         with open_store(config.data) as store:
             runs = store.recent_activities(
                 page_size + 1, (page - 1) * page_size, data_quality, include_other=True
             )
+            analysis_ids = store.activity_analysis_ids({run["id"] for run in runs[:page_size]})
     rows = []
     for run in runs[:page_size]:
         data = json.loads(run["metrics"])
@@ -572,7 +508,8 @@ def overview(
             quality = "Gedeeltelijk"
         rows.append(
             (
-                f'<a class="run-link" href="/{path}/{run["id"]}">{text(name)}</a>',
+                f'<a class="run-link" href="/{path}/{run["id"]}">{text(name)}</a>'
+                + (analysis_link(f"/{path}/{run['id']}") if run["id"] in analysis_ids else ""),
                 text(clock_time(start, zone)),
                 distance(data.get("distance_m")),
                 duration(data.get("timer_s")),
@@ -2551,7 +2488,9 @@ DASHBOARD_PERIODS = {
 }
 
 
-def athlete_dashboard(config: Config, selected: str, upcoming: str, queued: bool) -> str:
+def athlete_dashboard(
+    config: Config, selected: str, upcoming: str, queued: bool, today_view: str = ""
+) -> str:
     zone = ZoneInfo(config.timezone)
     now = utcnow().astimezone(zone)
     today = now.date()
@@ -2666,7 +2605,9 @@ def athlete_dashboard(config: Config, selected: str, upcoming: str, queued: bool
     return layout(
         "Dashboard",
         f'''<div class="heading page-intro"><div><h1>Dashboard</h1>
-<p class="muted">Je trainingen en herstel in één overzicht</p></div><nav class="tabs" aria-label="Dashboardperiode">{tabs}</nav></div>{feedback}
+<p class="muted">{text(WEEKDAYS[today.weekday()].capitalize())} {display_date(today)}</p></div></div>{feedback}
+{f'<div class="today-grid">{today_view}</div>' if today_view else ""}
+<div class="heading period-heading"><h2>Trainingsperiode</h2><nav class="tabs" aria-label="Dashboardperiode">{tabs}</nav></div>
 <div class="athlete-grid"><section class="panel athlete-training"><div class="heading"><h2>Training</h2><a href="{summary_url(period, anchor)}">Naar training</a></div>{volume}{targets}
 <h3>Trainingsintensiteit</h3>{intensity}</section>
 <section class="panel athlete-recovery"><div class="heading"><h2>Herstel</h2><a href="/health">Naar gezondheid</a></div>{recovery_overview(daily, today)}</section>
@@ -3231,10 +3172,6 @@ def similar_runs(
     return f'<section class="panel" id="similar-runs"><h2>Vergelijkbare hardlooptrainingen</h2>{current}{content}<p class="muted">Selectie op omgeving, herkend trainingstype, afstand, duur, hartslag en waar beschikbaar hoogtemeters.</p></section>'
 
 
-def activity_name(kind: str) -> str:
-    return RUN_NAMES.get(kind) or ACTIVITY_NAMES.get(kind) or f"Overige activiteit ({kind})"
-
-
 def planned_duration(step: dict[str, Any]) -> str:
     value = step["duration"]
     match step["duration_type"]:
@@ -3480,15 +3417,27 @@ def chatgpt_analysis_panel(
 <button class="secondary" data-confirm="Deze ChatGPT-analyse verwijderen?">Analyse verwijderen</button></form></section>"""
 
 
+def analysis_shortcut(analysis: sqlite3.Row | None, zone: ZoneInfo) -> str:
+    if analysis is None:
+        return ""
+    saved_at = datetime.fromtimestamp(analysis["updated_at"], UTC).isoformat()
+    return (
+        '<p class="analysis-shortcut"><a href="#chatgpt-analysis">ChatGPT-analyse lezen</a> '
+        f'<span class="muted">· opgeslagen {text(clock_time(saved_at, zone))}</span></p>'
+    )
+
+
 def activity_detail(
     activity: sqlite3.Row,
     zone: ZoneInfo,
     import_status: str,
     training: str,
     load_history: list[ActivityScore],
+    shortcut: str = "",
 ) -> str:
     activity_id = activity["id"]
     title = activity_name(activity["kind"])
+    sport = activity_sport(activity["kind"], False)
     start = datetime.fromtimestamp(activity["started"], UTC).isoformat()
     report = json.loads(activity["payload"]) if activity["payload"] else None
     metrics = (
@@ -3501,6 +3450,13 @@ def activity_detail(
         ("Timertijd", "timer_s", duration),
         ("Tijd in beweging", "moving_s", duration),
         ("Verstreken tijd", "elapsed_s", duration),
+        *(
+            (("Gemiddelde snelheid", "speed_mps", lambda n: measure(n * 3.6, "km/u", 1)),)
+            if sport == "cycling"
+            else (("Gemiddeld tempo", "speed_mps", lambda n: f"{duration(500 / n)} /500 m"),)
+            if sport == "rowing"
+            else ()
+        ),
         ("Gemiddelde hartslag", "heart_rate_bpm", lambda n: measure(n, "bpm")),
         ("Hoogste hartslag", "max_heart_rate_bpm", lambda n: measure(n, "bpm")),
         ("Gemiddeld vermogen", "power_w", lambda n: measure(n, "W")),
@@ -3520,7 +3476,7 @@ def activity_detail(
     summary = "".join(
         f"<div><dt>{text(label)}</dt><dd>{formatter(metrics[key])}</dd></div>"
         for label, key, formatter in fields
-        if key in metrics
+        if key in metrics and (key != "speed_mps" or (metrics[key] or 0) >= 0.1)
     )
     measurements = (
         f'<dl class="metrics">{summary}</dl>'
@@ -3539,13 +3495,22 @@ def activity_detail(
                 '<p class="message">Het FIT-bestand bevat geen bruikbare rondes of meetpunten.</p>'
                 + recordings
             )
+    technical = f'<p class="muted">Garmin-activiteit {activity_id}</p>'
+    top_status, bottom_status = (
+        (
+            "",
+            f'<details class="panel"><summary>Importstatus</summary>{import_status}{technical}</details>',
+        )
+        if report
+        else (import_status, technical)
+    )
     return layout(
         title,
         f"""<a class="back" href="/activities">Alle activiteiten</a><div class="heading"><div><h1>{text(title)}</h1>
-<p class="muted">{text(clock_time(start, zone))} · Activiteit {activity_id}</p></div>
+<p class="muted">{text(clock_time(start, zone))}</p>{shortcut}</div>
 <div class="form-actions"><a class="button secondary" href="/activities/{activity_id}">Vernieuwen</a>
-<a class="button secondary" href="/health?date={parse_time(start).astimezone(zone).date().isoformat()}">Gezondheid op deze dag</a></div></div>{import_status}
-<section class="panel"><h2>Metingen</h2>{measurements}</section>{training}{recordings}""",
+<a class="button secondary" href="/health?date={parse_time(start).astimezone(zone).date().isoformat()}">Gezondheid op deze dag</a></div></div>{top_status}
+<section class="panel"><h2>Metingen</h2>{measurements}</section>{training}{recordings}{bottom_status}""",
     )
 
 
@@ -3723,6 +3688,7 @@ def run_detail(
     load: str = "",
     classification: Classification | None = None,
     analysis: dict[str, Any] | None = None,
+    shortcut: str = "",
 ) -> str:
     run_id = payload["activity_id"]
     classification = classification or Classification()
@@ -3816,13 +3782,13 @@ def run_detail(
         title,
         f"""<a class="back" href="/activities">Alle activiteiten</a><div class="heading"><div><h1>{text(title)}</h1>
 <p class="insight">{CLASSIFICATIONS[classification.kind]} <span class="muted">· {confidence}</span></p>
-<p class="muted">{text(clock_time(payload["start_time"], zone))} · Activiteit {text(run_id)}</p></div>
+<p class="muted">{text(clock_time(payload["start_time"], zone))}</p>{shortcut}</div>
 <div class="form-actions"><a class="button secondary" href="/runs/{run_id}">Vernieuwen</a>
 <a class="button secondary" href="/health?date={parse_time(payload["start_time"]).astimezone(zone).date().isoformat()}">Gezondheid op deze dag</a>
 <a class="button secondary" href="/runs/{run_id}.json">JSON downloaden</a></div></div>
 <section class="panel"><h2>Metingen</h2><dl class="metrics">{summary}</dl></section>
-{training}{timeline(payload, payload["start_time"], zone, analysis=analysis)}{dynamics_panel}{trend_view}{comparisons}{lap_panel(payload)}{recording_table(payload)}
-<details class="panel"><summary>Importstatus en eerder trainingsvolume</summary>{warnings}{import_status}{table(("Dagen", "Hardlooptrainingen", "Afstand", "Tijd"), history)}{comparison_view}</details>""",
+{training}{timeline(payload, payload["start_time"], zone, analysis=analysis)}{trend_view}{lap_panel(payload)}{dynamics_panel}{comparisons}{recording_table(payload)}
+<details class="panel"><summary>Importstatus en eerder trainingsvolume</summary>{warnings}{import_status}{table(("Dagen", "Hardlooptrainingen", "Afstand", "Tijd"), history)}{comparison_view}<p class="muted">Garmin-activiteit {text(run_id)}</p></details>""",
     )
 
 
@@ -4020,12 +3986,25 @@ class Handler(BaseHTTPRequestHandler):
                         if config.calendar_url
                         else ""
                     )
+                    workouts = self.server.workouts
+                    try:
+                        today_view = workout_web.today_panel(workouts)
+                    except (AppError, OSError, sqlite3.Error, ValueError) as exc:
+                        LOG.warning(
+                            "dashboard today panel unavailable (%s)", operational_error_code(exc)
+                        )
+                        today_view = (
+                            '<section class="panel today-training"><h2>Vandaag</h2>'
+                            '<p class="muted">De training van vandaag kan nu niet worden geladen. '
+                            '<a href="/planner">Open de agenda</a>.</p></section>'
+                        )
                     self.reply(
                         athlete_dashboard(
                             config,
                             selected,
-                            workout_web.next_event_panel(self.server.workouts) + upcoming,
+                            upcoming,
                             query.get("sync") == ["queued"],
+                            today_view + workout_web.next_event_panel(workouts),
                         )
                     )
                     return
@@ -4137,10 +4116,10 @@ class Handler(BaseHTTPRequestHandler):
                     f'<span class="summary-note"><a href="{text(summary_url("week", now))}#hersteladvies">'
                     "Bekijk je weekbelasting en hersteladvies</a></span>"
                 )
-            training = chatgpt_analysis_panel(
+            stored_analysis = chatgpt_analysis_panel(
                 chatgpt_analysis, zone, self.server.csrf, running=True
             )
-            training += training_panel(
+            training = training_panel(
                 activity_id,
                 analyses,
                 training_request_path(data, activity_id).is_file()
@@ -4174,10 +4153,11 @@ class Handler(BaseHTTPRequestHandler):
                         zone,
                         status,
                         similar_runs(payload, previous, zone, classification),
-                        planned_match + training,
+                        stored_analysis + planned_match + training,
                         load_summary,
                         classification,
                         analyses,
+                        analysis_shortcut(chatgpt_analysis, zone),
                     )
                 )
             else:
@@ -4193,8 +4173,8 @@ class Handler(BaseHTTPRequestHandler):
                     layout(
                         title,
                         f"""<a class="back" href="/activities">Alle activiteiten</a><div class="heading">
-<div><h1>{text(title)}</h1><p class="muted">{text(clock_time(started, zone))} · Activiteit {activity_id}</p></div>
-<a class="button secondary" href="/runs/{activity_id}">Vernieuwen</a></div>{status}{load_view}{training}""",
+<div><h1>{text(title)}</h1><p class="muted">{text(clock_time(started, zone))} · Garmin-activiteit {activity_id}</p>{analysis_shortcut(chatgpt_analysis, zone)}</div>
+<a class="button secondary" href="/runs/{activity_id}">Vernieuwen</a></div>{status}{load_view}{stored_analysis}{training}""",
                     )
                 )
 
@@ -4380,7 +4360,11 @@ class Handler(BaseHTTPRequestHandler):
             running=False,
             retry_at=garmin_retry_at,
         )
-        self.reply(activity_detail(activity, zone, status, training, scores))
+        self.reply(
+            activity_detail(
+                activity, zone, status, training, scores, analysis_shortcut(chatgpt_analysis, zone)
+            )
+        )
 
     def do_POST(self) -> None:
         if not self.valid_request():

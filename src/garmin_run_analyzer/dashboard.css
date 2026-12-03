@@ -118,7 +118,7 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .page-intro p { margin-block: .25rem 0; }
 .top nav a[aria-current] { border-block-end: 2px solid currentColor; }
 .tabs { gap: .35rem; }
-.tabs a { padding: .35rem .65rem; border-radius: .4rem; }
+.tabs a { display: inline-flex; align-items: center; min-height: 2.5rem; padding: .35rem .7rem; border-radius: .4rem; }
 .tabs a[aria-current] { background: #203d39; }
 .athlete-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); grid-template-areas: "training recovery" "training latest"; gap: 1rem; margin-bottom: 1rem; }
 .athlete-grid .panel { min-width: 0; margin-bottom: 0; }
@@ -189,8 +189,21 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .planner-settings .controls > button { justify-self: start; grid-column: 1 / -1; }
 .workout-entry { background: #14202a; border-inline-start: .22rem solid var(--workout-color, var(--border)); border-radius: .2rem; padding: .35rem; margin-bottom: .3rem; overflow-wrap: anywhere; }
 .workout-entry small { display: block; color: var(--muted); }
-.chatgpt-analysis-content { overflow-x: auto; overflow-wrap: anywhere; }
+.chatgpt-analysis-content { max-width: 75ch; overflow-x: auto; overflow-wrap: anywhere; line-height: 1.6; }
+.chatgpt-analysis-content > * + * { margin-top: .75rem; }
+.chatgpt-analysis-content h1, .chatgpt-analysis-content h2, .chatgpt-analysis-content h3, .chatgpt-analysis-content h4 { margin-block: 1.3rem .35rem; font-size: 1.1rem; line-height: 1.3; }
 .chatgpt-analysis-content h1, .chatgpt-analysis-content h2 { font-size: 1.2rem; }
+.chatgpt-analysis-content > :first-child { margin-top: 0; }
+.chatgpt-analysis-content ul, .chatgpt-analysis-content ol { margin-bottom: 0; padding-inline-start: 1.4rem; }
+.chatgpt-analysis-content li + li { margin-top: .25rem; }
+.chatgpt-analysis-content table { display: block; width: max-content; max-width: 100%; overflow-x: auto; }
+.chatgpt-analysis-content th, .chatgpt-analysis-content td { padding: .45rem .7rem; white-space: normal; overflow-wrap: normal; }
+.chatgpt-analysis-content pre { overflow-x: auto; overflow-wrap: normal; padding: .6rem; background: #101b24; border-radius: .4rem; }
+.chatgpt-analysis-content blockquote { margin-inline: 0; padding-inline-start: .85rem; border-inline-start: 3px solid var(--border); color: var(--muted); }
+.analysis-shortcut { margin-top: .45rem; }
+#chatgpt-analysis .chatgpt-analysis-content { margin-block: .9rem 1.1rem; }
+.analysis-link { display: inline-block; margin-inline-start: .2rem; padding: 0 .4rem; border: 1px solid currentColor; border-radius: .3rem; font-size: .75rem; font-weight: 600; line-height: 1.5; text-decoration: none; vertical-align: middle; }
+.analysis-link:hover { background: #203d39; }
 .workout-recovery, .step-recovery, .step-rest { --workout-color: #9dcaff; }
 .workout-easy, .workout-long, .step-warmup, .step-cooldown { --workout-color: var(--accent); }
 .workout-tempo, .workout-threshold { --workout-color: #ffd78b; }
@@ -211,10 +224,68 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .workout-builder :disabled { opacity: .6; }
 .builder-step .controls { grid-column: 1 / -1; }
 #approval input { width: auto; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.today-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 1rem; margin-bottom: 1rem; }
+.today-grid .panel { min-width: 0; margin-bottom: 0; }
+.today-grid .heading { margin-bottom: .35rem; }
+.today-grid h2 { margin-bottom: 0; }
+.today-list { display: grid; gap: .5rem; margin: .6rem 0 0; padding: 0; list-style: none; }
+.today-item { padding: .55rem .75rem; border-inline-start: .25rem solid var(--workout-color, var(--border)); border-radius: .35rem; background: #13202a; overflow-wrap: anywhere; }
+.today-item p { margin-top: .2rem; }
+.today-name { margin-inline-end: .5rem; font-size: 1.15rem; font-weight: 650; }
+.today-item .entry-status { display: inline; font-size: .85rem; }
+.today-state { margin-block: .55rem .15rem; font-size: 1.25rem; font-weight: 650; }
+.event-summary + .event-summary { margin-top: .7rem; padding-top: .7rem; border-top: 1px solid var(--border); }
+.event-name { font-size: 1.15rem; font-weight: 650; overflow-wrap: anywhere; }
+.period-heading { margin-block: 1.4rem .8rem; }
+.period-heading h2 { margin: 0; }
+.planner-period { margin-top: .35rem; font-size: 1.1rem; }
+.planner-period .muted { margin-inline-start: .35rem; font-size: 1rem; }
+.planner-next-event { margin-bottom: .2rem; }
+.planner-progress .heading { margin-bottom: 0; }
+.planner-progress h2 { margin-bottom: 0; }
+.planner-progress .kpi-strip { margin-bottom: 0; }
+.planner-weekdays { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: .55rem; margin-top: 1rem; color: var(--muted); font-size: .8rem; font-weight: 600; }
+.planner-weekdays + .planner-calendar { margin-top: .3rem; }
+.entry-status { display: block; color: var(--muted); font-size: .8rem; }
+.workout-entry.entry-completed, .today-item.entry-completed { background: #163229; }
+.entry-completed .entry-status, .entry-partial .entry-status { color: var(--accent); font-weight: 650; }
+.entry-missed .entry-status { color: #ffaba2; font-weight: 650; }
+.entry-problem { box-shadow: inset 0 0 0 1px var(--warning); }
+.entry-problem .entry-status, .entry-pending .entry-status { color: var(--warning); font-weight: 650; }
+.workout-entry.entry-optional, .today-item.entry-optional { border-inline-start-style: dashed; }
+.entry-event .entry-status { color: #9ebdff; }
+.workout-entry.entry-hint { border: 1px dashed var(--border); background: transparent; color: var(--muted); }
+.entry-links a { display: inline-block; padding-block: .1rem; }
+.planner-month .planner-day { min-height: 5.5rem; padding: .35rem; }
+.planner-month .workout-entry { margin-bottom: .2rem; padding: .2rem .3rem; font-size: .82rem; line-height: 1.3; }
+.planner-month .workout-entry > a, .planner-month .workout-entry > strong, .planner-month .workout-entry > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.planner-month .entry-status, .planner-month .workout-entry small { font-size: .72rem; }
+.weekday-rules { display: grid; gap: .45rem; }
+.weekday-rule { padding: .35rem .75rem; border: 1px solid var(--border); border-radius: .45rem; }
+.weekday-rule > summary { display: flex; flex-wrap: wrap; align-items: center; gap: .15rem 1rem; min-height: 2.6rem; font-size: 1rem; }
+.weekday-rule > summary::after { content: "Wijzigen"; margin-inline-start: auto; color: var(--accent); font-size: .85rem; font-weight: 600; }
+.weekday-rule[open] > summary::after { content: "Sluiten"; }
+.weekday-rule[open] > summary { margin-bottom: .6rem; }
+.weekday-rules { margin-top: .8rem; }
+.weekday-name { min-width: 7rem; font-weight: 650; }
+.weekday-summary { color: var(--muted); font-weight: 400; }
+.weekday-planned .weekday-summary { color: inherit; }
+.weekday-rest { border-inline-start: .25rem solid var(--warning); }
+.weekday-rest .weekday-summary { color: var(--warning); }
+.weekday-rule form { margin-bottom: .5rem; }
+.settings-more { grid-column: 1 / -1; padding-top: .6rem; border-top: 1px solid var(--border); }
+.settings-more > summary { font-size: 1rem; }
+.planner-settings .settings-more > .controls { margin-top: .2rem; }
+#beschikbaarheid .settings-more { margin-top: 1rem; }
+@media (max-width: 54rem) {
+  .today-grid { grid-template-columns: minmax(0, 1fr); }
+}
 @media (max-width: 50rem) {
   .planner-calendar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .planner-skip { display: none; }
+  .planner-skip, .planner-weekdays { display: none; }
   .planner-toolbar .button { margin-inline-start: 0; }
+  .planner-day.planner-empty, .planner-month .planner-day.planner-empty { min-height: 0; }
 }
 @media (max-width: 31rem) {
   .planner-calendar { grid-template-columns: minmax(0, 1fr); }
@@ -280,5 +351,7 @@ button:disabled { opacity: 0.6; cursor: default; filter: none; }
   .top .shell { align-items: flex-start; flex-direction: column; padding-block: 0.8rem; gap: 0.6rem; }
   .cards { grid-template-columns: 1fr; gap: 0; }
   .import-tools { grid-template-columns: 1fr; }
+  .panel { padding: .95rem; }
+  .panel .planner-day { padding: .45rem; }
   main { padding-top: 1.6rem; }
 }
