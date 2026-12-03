@@ -3015,7 +3015,7 @@ def planned_workouts(report: dict[str, Any]) -> str:
     )
     dates = f"{first} t/m {last}"
     entries = table(("Datum", "Training of evenement"), rows) if rows else ""
-    return f'<section class="panel"><h2>Geplande Garmin-trainingen</h2><p class="muted">{text(dates)}</p>{entries}{note}</section>'
+    return f'<section class="panel"><div class="heading"><h2>Geplande Garmin-trainingen</h2><a href="/planner">Naar agenda</a></div><p class="muted">{text(dates)}</p>{entries}{note}</section>'
 
 
 def period_detail(
@@ -3175,7 +3175,7 @@ def period_detail(
     )
     return layout(
         "Trainingsoverzicht",
-        f'<div class="heading"><div><h1>Training</h1><p class="muted">{text(period_label)}{" · Lopende periode" if partial else ""}</p></div><a href="/planner">Trainingsplanner</a></div>{controls}'
+        f'<div class="heading"><div><h1>Training</h1><p class="muted">{text(period_label)}{" · Lopende periode" if partial else ""}</p></div><a href="/planner">Naar agenda</a></div>{controls}'
         f'<section class="panel"><h2>Hardloopvolume</h2>{volume_change}{volume_summary(activities, profile, selected_days, partial=partial)}{volume_reference}</section>'
         f"{zone_summary(activities, pending, csrf, period, start, backoff, initialized, profile, partial, selected)}"
         f'{load_view}{workload}<section class="panel"><h2>Volume en regelmaat</h2>{development}</section>'
@@ -4531,7 +4531,7 @@ class Handler(BaseHTTPRequestHandler):
             )
         self.reply(
             workout_web.page(
-                f'<h1>Trainingsplanner</h1><p class="message" role="alert">{message}</p><a href="/planner">Terug naar de agenda</a>'
+                f'<h1>Agenda</h1><p class="message" role="alert">{message}</p><a href="/planner">Terug naar de agenda</a>'
             ),
             status=HTTPStatus.BAD_REQUEST,
         )

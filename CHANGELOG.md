@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Move the training calendar to a top-level Agenda menu item and highlight today.
 - Add on-demand sync, weekly totals, run charts, import retries and MCP report activity to the dashboard.
 - Remove the dashboard prompt editor and clarify MCP guidance for cached or incomplete reports.
 - Retire SMTP and add tunnel readiness, history imports, and run filters to the dashboard.

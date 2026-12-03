@@ -147,6 +147,16 @@ def test_training_planner_requires_local_access_and_exact_website_approval(tmp_p
         server.workouts = manager
         assert request(server, "/planner", peer="8.8.8.8")[0] == 403
         assert request(server, "/planner?period=month")[0] == 200
+        calendar = request(server, "/planner?period=month&date=2026-12-15")[2]
+        today = manager.today().isoformat()
+        assert '<a href="/planner" aria-current=page>Agenda</a>' in calendar
+        assert '<a href="/summary">Training</a>' in calendar
+        assert calendar.count('class="planner-day planner-today') == 1
+        assert f'<time datetime="{today}" aria-current="date">' in calendar
+        assert '<span class="today-badge">Vandaag</span>' in calendar
+        assert 'href="/planner?period=month">Vandaag</a>' in calendar
+        other_month = request(server, "/planner?period=month&date=2027-02-15")[2]
+        assert "planner-today" not in other_month and "today-badge" not in other_month
         assert "data-workout-builder" in request(server, "/planner/builder")[2]
         assert "/planner" in request(server, "/summary")[2]
         valid = {"csrf": server.csrf, "workout": threshold(DAY).model_dump_json()}

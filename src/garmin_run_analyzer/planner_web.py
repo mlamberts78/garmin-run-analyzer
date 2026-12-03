@@ -26,7 +26,7 @@ def href(path: str, **values: Any) -> str:
     return text(f"{path}?{urlencode(values)}")
 
 
-def page(body: str, title: str = "Trainingsplanner", *, active: str = "/planner") -> str:
+def page(body: str, title: str = "Agenda", *, active: str = "/planner") -> str:
     links = (
         ("/planner", "Agenda"),
         ("/planner/events", "Evenementen"),
@@ -39,8 +39,8 @@ def page(body: str, title: str = "Trainingsplanner", *, active: str = "/planner"
     )
     return layout(
         title,
-        f'<nav class="tabs planner-nav" aria-label="Trainingsplanner">{nav}</nav>{body}',
-        section="/summary",
+        f'<nav class="tabs planner-nav" aria-label="Agenda en planning">{nav}</nav>{body}',
+        section="/planner",
     )
 
 

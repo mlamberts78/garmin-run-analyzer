@@ -95,7 +95,7 @@ def status_panel(summary: dict[str, Any]) -> str:
         if not enabled
         else "<p>Controleer de configuratie van workoutbeheer.</p>"
     )
-    return f'<section class="panel" id="workout-management"><div class="heading"><h2>Workoutbeheer</h2><a href="/planner">Trainingsplanner</a></div>{details}{versions}<a href="/planner/reconcile">Garmin-agendacontrole</a> · <a href="/planner/events">Evenementensynchronisatie</a></section>'
+    return f'<section class="panel" id="workout-management"><div class="heading"><h2>Workoutbeheer</h2><a href="/planner">Naar agenda</a></div>{details}{versions}<a href="/planner/reconcile">Garmin-agendacontrole</a> · <a href="/planner/events">Evenementensynchronisatie</a></section>'
 
 
 def next_event_panel(service: WorkoutManager) -> str:
@@ -476,18 +476,27 @@ def calendar_html(
             label = " / ".join(SPORT_LABELS[sport] for sport in available_optional)
             local_card += f'<li class="workout-entry"><small>Optioneel · {label}</small></li>'
         content = "".join(card_items.get(key, ())) + local_card
-        day_label = f"{weekday} {day.day} · Vandaag" if day == today else f"{weekday} {day.day}"
+        classes = "planner-day" + (" planner-today" if day == today else "")
+        classes += "" if content else " planner-empty"
+        heading = (
+            f'<time datetime="{key}" aria-current="date">{weekday} {day.day}</time> '
+            '<span class="today-badge">Vandaag</span>'
+            if day == today
+            else f'<time datetime="{key}">{weekday} {day.day}</time>'
+        )
         active_days.append(
-            f'<section class="planner-day{" planner-empty" if not content else ""}"><h3><time datetime="{key}"{" aria-current=date" if day == today else ""}>{day_label}</time></h3><ul>{content}</ul></section>'
+            f'<section class="{classes}"><h3>{heading}</h3><ul>{content}</ul></section>'
         )
     if period == "month":
         active_days[:0] = ['<div class="planner-skip" aria-hidden="true"></div>'] * start.weekday()
     prev, following = start - timedelta(days=1), end + timedelta(days=1)
-    controls = f'''<nav class="tabs" aria-label="Agendaweergave">
+    controls = f'''<div class="planner-toolbar"><nav class="tabs" aria-label="Agendaweergave">
 <a href="{href("/planner", date=selected, period="week")}"{" aria-current=page" if period == "week" else ""}>Week</a>
-<a href="{href("/planner", date=selected, period="month")}"{" aria-current=page" if period == "month" else ""}>Maand</a>
-<a href="{href("/planner", date=prev, period=period)}">Vorige</a><a href="{href("/planner", date=following, period=period)}">Volgende</a>
-<a href="/planner">Vandaag</a><a href="{href("/planner", date=selected, period=period, live=1)}">Garmin-agenda ophalen</a></nav>'''
+<a href="{href("/planner", date=selected, period="month")}"{" aria-current=page" if period == "month" else ""}>Maand</a></nav>
+<nav class="tabs" aria-label="Agendaperiode"><a href="{href("/planner", date=prev, period=period)}">Vorige</a>
+<a href="{href("/planner", period=period)}">Vandaag</a>
+<a href="{href("/planner", date=following, period=period)}">Volgende</a></nav>
+<a class="button secondary" href="{href("/planner", date=selected, period=period, live=1)}">Garmin-agenda ophalen</a></div>'''
     volume = period_progress(report)
     waiting = (
         table(("Workout of plan", "Actie", "Status", "Bron"), pending)
@@ -503,7 +512,7 @@ def calendar_html(
     if observation.get("discrepancies"):
         notice += '<p class="message">De Garmin-agenda wijkt af van de planning. <a href="/planner/reconcile">Bekijk de verschillen</a>.</p>'
     week_label = f"Week {start.isocalendar().week} · " if period == "week" else ""
-    return page(f"""<div class="heading"><div><h1>Trainingsplanner</h1><p class="muted">{week_label}{start:%d-%m-%Y} t/m {end:%d-%m-%Y}</p></div>
+    return page(f"""<div class="heading"><div><h1>Agenda</h1><p class="muted">{week_label}{start:%d-%m-%Y} t/m {end:%d-%m-%Y}</p></div>
 <a class="button" href="/planner/builder">Workout maken</a></div>{controls}{notice}
 <section class="panel" aria-label="Agenda">{event_link}<div class="planner-calendar">{"".join(active_days)}</div></section>{volume}{comparisons(entries)}
 <details class="panel"><summary>Publicatie en verzoeken</summary>{waiting}</details>""")
@@ -995,7 +1004,7 @@ def execution_page(service: WorkoutManager, occurrence_id: int | str, csrf: str)
 
 def handle_get(service: WorkoutManager, path: str, raw_query: str, csrf: str) -> str:
     if not service.cfg.workouts.enabled or service.cfg.workouts.error:
-        return page(f"<h1>Trainingsplanner</h1>{status_panel(service.status())}")
+        return page(f"<h1>Agenda</h1>{status_panel(service.status())}")
     query = parse_qs(raw_query, max_num_fields=12)
     if path == "/planner/preferences":
         return preferences_page(service, csrf, query.get("exception", [""])[0])

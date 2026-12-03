@@ -91,6 +91,7 @@ def per_km(value: float | None) -> str:
 def layout(title: str, body: str, *, section: str = "") -> str:
     navigation = (
         ("/", "Dashboard"),
+        ("/planner", "Agenda"),
         ("/summary", "Training"),
         ("/activities", "Activiteiten"),
         ("/performance", "Prestaties"),
