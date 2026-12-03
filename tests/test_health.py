@@ -275,6 +275,7 @@ def test_training_context_separates_measurement_and_cache_time(tmp_path):
     assert context["activity"]["start_time"] == "2026-11-30T10:00:00+01:00"
     assert context["activity"]["end_time"] == "2026-11-30T10:30:00+01:00"
     assert context["activity"]["average_pace_s_per_km"] is None
+    assert context["activity"]["heart_rate_zones"] is None
     assert len(context["prior_days"]) == 7
     day = context["activity_day"]
     assert any(item["values"].get("heart_rate") == 132 for item in day["before_start"])
@@ -332,7 +333,18 @@ def test_activity_tools_expose_cycling_measurements_and_recording(tmp_path):
             (None, None),
         )
         store.save_training_analysis(
-            ride.id, NOW.timestamp(), {"matched_laps": [{"step": 0, "cycling_cadence_rpm": 94}]}
+            ride.id,
+            NOW.timestamp(),
+            {
+                "matched_laps": [{"step": 0, "cycling_cadence_rpm": 94}],
+                "zones": {
+                    "sport": "CYCLING",
+                    "fetched": NOW.timestamp(),
+                    "floors": [95, 110, 125, 145, 165],
+                    "seconds": [0, 0, 0, 50, 10, 0],
+                    "timer_s": 90,
+                },
+            },
         )
     listed = RunReports(Config(data=tmp_path)).list_recent_activities(10, "virtual_ride")[
         "activities"
@@ -344,6 +356,13 @@ def test_activity_tools_expose_cycling_measurements_and_recording(tmp_path):
     assert result["recording"]["laps"][0]["metrics"]["cycling_cadence_rpm"] == 94
     assert result["recording"]["time_series"]["bins"][0]["values"]["cycling_cadence_rpm"] == 92
     assert result["workout_execution"]["matched_laps"][0]["cycling_cadence_rpm"] == 94
+    assert result["heart_rate_zones"] == {
+        "profile": "CYCLING",
+        "profile_checked_at": NOW.isoformat(),
+        "zone_floors_bpm": [95, 110, 125, 145, 165],
+        "recorded_seconds": [0, 0, 0, 50, 10, 0],
+        "timer_s": 90,
+    }
 
 
 def test_backoff_and_failed_refresh_keep_stale_values_and_share_the_worker_lock(tmp_path):

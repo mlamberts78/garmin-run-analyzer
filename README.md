@@ -1,81 +1,95 @@
 # Garmin Training Hub
 
-Garmin Training Hub is a private, single-user training dashboard and MCP server for interactive coaching in ChatGPT Work. It polls the official Garmin Connect Personal API, stores activity summaries, enriches runs with FIT data, and saves privacy-filtered run reports as JSON. SQLite keeps the history, retry state, and deduplication records.
+Garmin Training Hub brings your Garmin Connect activities, health trends, and training calendar together in a private dashboard you run on your own server. Use it to compare training weeks, inspect an individual session, or ask ChatGPT Work to analyze a workout alongside recent recovery data.
 
-## First run
+![Garmin Training Hub dashboard showing weekly training, recovery, and the latest run](docs/screenshots/dashboard.png)
 
-Clone the repository and work from that directory. Create your local Compose file from the example once.
+The screenshots use synthetic data. The dashboard labels below match the Dutch interface.
 
-```sh
-install -m 600 docker-compose.yml.example docker-compose.yml
-sudo install -d -o 10001 -g 10001 -m 0700 data
-```
+## What you can do
 
-Fill in `GARMIN_API_KEY` in `docker-compose.yml`. Configure the tunnel credentials in `.env`, then start the analyzer, dashboard, MCP server, and tunnel together. [Tunnel setup](docs/mcp.md#start-on-rocky)
-
-```sh
-docker compose up -d --build
-docker compose logs -f analyzer
-```
-
-On the first start, the analyzer loads 42 days of summaries. The database, exports, and Garmin session files live in the checkout's `data/` directory. Git and the Docker build context exclude that directory. If you already use a Docker named volume, copy its data before switching your local Compose file. [Migrate the named volume](docs/runbook.md#migrate-from-the-docker-named-volume)
-
-Open `http://<server-private-ip>:2000` from your local network or use your Cloudflare Access hostname. On the Docker host, use [127.0.0.1:2000](http://127.0.0.1:2000). [Private dashboard](docs/runbook.md#private-dashboard)
-
-## What happens after a run
-
-For on-demand coaching, ask ChatGPT Work for your latest run. The MCP tool checks Garmin after your watch syncs, including between scheduled polls. [Connect ChatGPT Work to Garmin via MCP](docs/mcp.md)
-
-The same plugin can retrieve daily health, 90-day history, personal recovery baselines, and health measurements around a stored activity. After upgrading, refresh the existing plugin's tools in ChatGPT. [Health tools and availability](docs/mcp.md#daily-health-and-recovery)
-
-Use **Systeem → Geschiedenis importeren → 3 jaar importeren** once to fill the local archive with activity summaries and available daily health data. Open **Gezondheid** for recovery, sleep, and body composition. **Nu bijwerken** refreshes recent health. Open **Prestaties** for steady-run comparisons, VO₂max, and recorded threshold history. [Dashboard guide](docs/runbook.md#private-dashboard)
-
-The **Dashboard** starts with today's planned workouts and the next Garmin event. It compares weekly distance with your personal range from recent running weeks and combines recovery, five Friel running zones, recent trends, the latest run, and the Garmin calendar. **Training** adds extended periods, historical comparisons, and Garmin load. **Activiteiten** contains the complete activity history. **Systeem** shows synchronization, imports, and tunnel diagnostics. [Athlete settings](docs/runbook.md#athlete-settings)
-
-The optional **Agenda** (training planner) supports reusable running and cycling workouts, local rowing sessions, saved athlete preferences, and Garmin events with race goals. ChatGPT can read the coaching context and preview or publish a batch of dated workouts. [Workout setup](docs/workouts.md) · [Multisport planner](docs/workout-planner-v2.md)
-
-An optional Garmin Connect calendar export adds upcoming workouts to **Training** and the **list_planned_workouts** MCP tool. [Set up the Garmin calendar](docs/runbook.md#upcoming-garmin-workouts)
-
-1. **Garmin Connect** receives the activity when your watch syncs. The analyzer checks Garmin every 15 minutes by default. It imports each new run and calculates the available measurements, trends, and training comparisons locally. Garmin can take longer to make the FIT file available. The analyzer retries delayed data and can publish a partial report if data is still missing.
-2. **Activiteiten** shows the newest discovered run and lets you choose **Nu synchroniseren** after your watch syncs. **Recente activiteiten** shows runs, walks, rowing sessions and other Garmin activities. Open an activity for its import status and available measurements, laps, and recording charts. Runs also offer pace analysis and JSON download. Virtual runs and treadmill runs are labeled by their Garmin activity type. Training analyses are completed automatically, also for historical activities. Open **Status → Garmin-imports** to follow their progress or import more history.
-
-## Commands
-
-For commands against an active service, use `docker compose exec analyzer garmin-run-analyzer <command>`. With the service stopped, use `docker compose run --rm analyzer <command>`.
-
-| Command | Behavior |
+| Open | Use it to |
 | --- | --- |
-| `doctor` | Checks configuration, private directories, key readability, and the local database. |
-| `doctor --online` | Also checks Garmin authentication and a read-only activity list request. |
-| `preview --latest` | Fetches the latest qualifying run inside the lookback and prints one sanitized JSON document. |
-| `diagnose-weight --date YYYY-MM-DD` | Checks Garmin weigh-in responses for one date and prints shapes, counts, field presence and safe error codes. |
-| `bootstrap --days 42` | Initializes or extends local summary history and preserves the existing listing watermark. |
-| `once` | Runs listing, import and export. |
-| `watch` | Repeats the cycle on the configured interval. The Compose file uses `watch --bootstrap-if-needed` to initialize an empty database. |
-| `status` | Shows the poll watermark, worker condition, dashboard requests, recent operational errors, and tunnel readiness. |
-| `health` | Checks worker liveness, listing freshness, and upstream degradation locally. |
-| `dashboard` | Serves the dashboard at port 2000 for local or authenticated proxy access. |
-| `mcp` | Serves authenticated, read-only run tools for the private OpenAI tunnel. |
+| **Dashboard** | Review today's plans, running volume against your recent weeks, recovery signals, and the latest run. |
+| **Activiteiten** (Activities) | Filter by sport and open a run, ride, row, walk, or hike. Inspect recorded laps, charts, and sport-specific measurements such as cycling cadence or rowing pace per 500 m. Running reports can also be downloaded as JSON. |
+| **Training** and **Prestaties** (Training and Performance) | Compare days, weeks, and months by volume, duration, Garmin training load and training effect. Review available heart-rate zone time and running performance trends. |
+| **Gezondheid** (Health) | Browse daily, weekly, monthly, and archived measurements. Open a metric to see its history, including available sleep, HRV, resting heart rate, and body composition. |
+| **Agenda** (Calendar) | With the workout integration enabled, see completed activities, plan sessions, view Garmin events, and open saved analyses. |
+| **Systeem** (System) | See what has synced, check import progress and tunnel status, and request a historical import. |
 
-Exit codes are 0 for success, 1 for operational failure, 2 for invalid CLI usage, 3 when a requested run is absent, and 130 on interrupted one-shot commands. Operational errors go to stderr. `once` can return 1 after committing independent successful work.
+## Install on your server
 
-## Development and reference
+You need a Linux host with Docker Engine and Docker Compose v2, a Garmin Connect Personal API key, and an OpenAI Secure MCP Tunnel associated with your ChatGPT workspace for the Work connection. The [Linux runbook](docs/runbook.md#first-start) and [tunnel guide](docs/mcp.md#start-on-rocky) cover credentials and troubleshooting.
 
-Use Python 3.12 and uv. The lock pins runtime and development packages. Tests use mocked HTTP and FIT binaries generated by Garmin's encoder.
+1. Clone the repository and prepare the local configuration and data directory. On a server where you are already root, omit `sudo`.
+
+   ```sh
+   git clone https://github.com/mlamberts78/garmin-run-analyzer.git
+   cd garmin-run-analyzer
+   install -m 600 docker-compose.yml.example docker-compose.yml
+   sudo install -d -o 10001 -g 10001 -m 0700 data
+   ```
+
+2. Enter `GARMIN_API_KEY` in your local `docker-compose.yml`. Set `OPENAI_TUNNEL_ID`, `OPENAI_TUNNEL_API_KEY`, and `MCP_ACCESS_TOKEN` in the local `.env` as described in the [tunnel guide](docs/mcp.md#start-on-rocky).
+3. Validate and start the services.
+
+   ```sh
+   docker compose config --quiet
+   docker compose up -d --build
+   docker compose ps
+   ```
+
+4. Open [localhost:2000](http://127.0.0.1:2000) on the server or enter the server's private address followed by `:2000` on your local network. The dashboard has no built-in sign-in. Keep it on your trusted network or behind an authenticated proxy. [Access and security](docs/runbook.md#private-dashboard)
+
+The first start imports 42 days of activity summaries by default. The database, exports, and session files live in the private `data/` directory, which Git and Docker builds exclude. If your existing install uses a named Docker volume, follow the [migration steps](docs/runbook.md#migrate-from-the-docker-named-volume) before changing the mount.
+
+## After a workout
+
+1. Sync your device with Garmin Connect. The server checks for activities every 15 minutes by default. Choose **Activiteiten → Nu synchroniseren** to request a check sooner.
+2. Open the activity to review the available measurements and charts. Garmin can publish the summary before the FIT recording arrives. A partial report can gain laps and recordings as the server retries. **Systeem → Garmin-imports** shows progress.
+3. For an older archive, use **Systeem → Garmin-imports → 3 jaar importeren** once. The server checks activities and available health history in batches and keeps existing records. In **Gezondheid**, use **Nu bijwerken** to refresh recent health measurements. [History and health details](docs/runbook.md#health-dashboard)
+
+### Example activity
+
+Cycling and rowing show both Garmin training effects when available. Open **Trainingsanalyse → Garmin-zones en diagnose** for recorded time in each heart-rate zone. The analysis uses the sport profile where Garmin provides it and the default profile otherwise.
+
+![Cycling activity details showing speed, cadence in rpm, power, and a recording timeline](docs/screenshots/cycling-activity.png)
+
+### Example health overview
+
+![Weekly health view showing recovery, heart rate variability, sleep, and resting heart rate](docs/screenshots/health.png)
+
+## Ask ChatGPT Work about your training
+
+Connect the Garmin plugin in the same workspace as your private tunnel, then select it in a Work conversation. You can ask directly in your own words. [Connect and test in Work](docs/mcp.md#connect-and-test-in-work)
+
+- “How steady was my pace on my latest run?”
+- “Compare my recent rides. How did my power and heart rate change?”
+- “How does my recent training load compare with my sleep and recovery?”
+
+The latest-run tool can check Garmin between scheduled polls. ChatGPT presents its interpretation in the conversation and can save the analysis once the activity has been imported locally. Open the activity or its **Analyse** link in the calendar to read the saved result. Asking for a new analysis can replace the saved version. [Saved activity analyses](docs/mcp.md#saved-activity-analyses)
+
+## Manage planned workouts
+
+Set up the [workout integration](docs/workouts.md#enable-and-authenticate) to use the planner for reusable running and cycling workouts, local rowing sessions, and Garmin events. Open a scheduled workout's details to remove that occurrence from the calendar while keeping the reusable definition. The separate [Garmin calendar feed](docs/runbook.md#upcoming-garmin-workouts) can bring published Garmin workout dates and titles into the dashboard and ChatGPT.
+
+## Update, troubleshoot, or contribute
+
+- [Updating, operations, backups, and recovery](docs/runbook.md)
+- [ChatGPT Work and the MCP tools](docs/mcp.md)
+- [Architecture and data sources](docs/architecture.md) · [Garmin API and FIT field mapping](docs/garmin-api.md)
+- [Payload schema](docs/payload.schema.json) · [Synthetic run report](docs/examples/run.json) · [Verification record](docs/verification.md)
+
+To check the worker, run `docker compose exec analyzer garmin-run-analyzer status`. For container logs, use `docker compose logs --tail=60 analyzer dashboard`.
+
+Development uses Python 3.12 and uv, with mocked Garmin responses and synthetic FIT recordings.
 
 ```sh
-uv sync --locked --extra dev
+uv sync --locked --extra dev --extra workouts
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .
 uv run --no-sync mypy
 uv run --no-sync pytest
 ```
-
-- [Architecture and payload calculations](docs/architecture.md)
-- [Verified Garmin API and FIT mapping](docs/garmin-api.md)
-- [Configuration, operations and acceptance gates](docs/runbook.md)
-- [ChatGPT Work coaching prompt in Dutch](docs/chatgpt.md)
-- [Payload schema](docs/payload.schema.json) and [synthetic JSON example](docs/examples/run.json)
-- [Local verification record](docs/verification.md)
 
 Data provided by Garmin. Derived values are calculated locally. Garmin does not endorse this project.

@@ -29,7 +29,7 @@ from .normalize import pace, rounded
 from .payload import bounded_activity_report
 from .sports import stored_sport
 from .store import Store, open_store
-from .util import compact, parse_time, process_lock
+from .util import compact, iso_timestamp, parse_time, process_lock
 
 type LiveSource = Callable[[Config, Callable[[float], None]], AbstractContextManager[Source]]
 type Cache = dict[tuple[date, str], tuple[float, dict[str, Any] | None]]
@@ -536,6 +536,7 @@ class HealthReports:
             )
             has_analysis = bool(store and store.activity_analysis_ids({activity_id}))
             execution = store.training_analysis(activity_id) if store and not running else None
+        zones = execution.get("zones") if execution else None
         result.update(
             {
                 "activity": {
@@ -557,6 +558,17 @@ class HealthReports:
                                 else "partial"
                                 if recording["partial"]
                                 else "available"
+                            ),
+                            "heart_rate_zones": (
+                                {
+                                    "profile": zones["sport"],
+                                    "profile_checked_at": iso_timestamp(zones["fetched"]),
+                                    "zone_floors_bpm": zones["floors"],
+                                    "recorded_seconds": zones["seconds"],
+                                    "timer_s": zones["timer_s"],
+                                }
+                                if zones and zones["seconds"] is not None
+                                else None
                             ),
                             "workout_execution": {
                                 "matched_laps": execution["matched_laps"][:40],

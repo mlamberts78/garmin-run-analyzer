@@ -1040,6 +1040,49 @@ def test_sport_enrichment_updates_legacy_reports_once_and_preserves_chatgpt_anal
         assert source.downloads == [70]
 
 
+@pytest.mark.parametrize(
+    ("kind", "sport", "profile"),
+    [
+        ("virtual_ride", "cycling", "CYCLING"),
+        ("indoor_rowing", "rowing", "ROWING"),
+        ("indoor_rowing", "rowing", "DEFAULT"),
+    ],
+)
+def test_training_effects_and_heart_rate_zones_for_cycling_and_rowing(
+    tmp_path, kind, sport, profile
+):
+    class SportSource(Source):
+        def heart_rate_zones(self):
+            profiles = {"DEFAULT": [90, 110, 130, 155, 175]}
+            if profile != "DEFAULT":
+                profiles[profile] = [95, 110, 125, 145, 165]
+            return profiles, {}
+
+        def download(self, activity_id):
+            return synthetic_fit(
+                self.runs[0].start,
+                sport=sport,
+                summary_fields={"total_training_effect": 3.2, "total_anaerobic_training_effect": 0},
+            )
+
+    source, clock = SportSource(), Clock(START)
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(Config(data=tmp_path), store, source, lambda _: None, clock)
+        worker.bootstrap(42)
+        source.runs = [Activity(80, kind, START + timedelta(minutes=5), {})]
+        clock.now += timedelta(hours=1)
+        assert worker.once()
+        payload = json.loads(store.activity_summary(80)["payload"])
+        assert payload["metrics"]["aerobic_training_effect"] == 3.2
+        assert payload["metrics"]["anaerobic_training_effect"] == 0
+        analysis = store.training_analysis(80)
+        assert analysis["zones"]["sport"] == profile
+        assert analysis["zones"]["seconds"] == (
+            [0, 0, 0, 120, 0, 0] if profile == "DEFAULT" else [0, 0, 0, 60, 60, 0]
+        )
+        assert "friel" not in analysis
+
+
 def test_new_imports_complete_analysis_with_garmin_workouts_without_local_plan(tmp_path):
     source, clock = AnalysisSource(), Clock(START)
     run = Run(7, "running", START + timedelta(minutes=1), {})
