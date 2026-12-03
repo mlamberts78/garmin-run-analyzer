@@ -9,12 +9,13 @@ from errno import EACCES
 from html import unescape
 from pathlib import Path
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 from conftest import START, synthetic_fit
 
 from garmin_run_analyzer.cli import dashboard_requests, read_status
 from garmin_run_analyzer.config import Config, WorkoutConfig
-from garmin_run_analyzer.dashboard import Dashboard, Handler
+from garmin_run_analyzer.dashboard import Dashboard, Handler, timeline
 from garmin_run_analyzer.fit import decode
 from garmin_run_analyzer.garmin import Activity, Run
 from garmin_run_analyzer.health_data import DATASETS
@@ -370,6 +371,9 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
         detail = request(server, f"/runs/{run.id}")[2]
         assert "Metingen" in detail and "Meetreeks" in detail and "Afstand" in detail
         assert "Tijdlijn hardlooptraining" in detail and 'data-track="1"' in detail
+        assert 'href="#activity-timeline">Naar grafieken' in detail
+        assert 'data-label="Cadans" data-unit="spm"' in detail
+        assert "Loopdynamiek (3 grafieken)" in detail
         assert (
             "chart-tooltip" in detail
             and "&quot;timezone&quot;:&quot;Europe/Amsterdam&quot;" in detail
@@ -388,6 +392,27 @@ def test_dashboard_removes_prompt_editor(tmp_path, monkeypatch):
         assert "Coaching prompt" not in request(server, "/")[2]
         assert request(server, "/prompt")[0] == 404
         assert request(server, "/prompt", body={"csrf": server.csrf})[0] == 404
+
+
+def test_timeline_only_plots_running_dynamics_with_repeat_measurements():
+    payload = {
+        "laps": [],
+        "time_series": {
+            "bin_s": 60,
+            "bins": [
+                {"offset_s": 0, "values": {"step_length_m": 1.04, "vertical_ratio_pct": 7.8}},
+                {"offset_s": 60, "values": {"heart_rate_bpm": 138}},
+                {"offset_s": 120, "values": {"vertical_ratio_pct": 8.6}},
+            ],
+        },
+    }
+    chart = timeline(payload, START.isoformat(), ZoneInfo("Europe/Amsterdam"))
+    assert "Loopdynamiek (1 grafiek)" in chart
+    assert 'data-label="Verticale ratio" data-unit="%" data-decimals="1"' in chart
+    assert 'data-label="Paslengte"' not in chart
+    data = json.loads(unescape(re.search(r'data-timeline="([^"]+)', chart)[1]))
+    assert [point[9] for point in data["points"]] == [7.8, None, 8.6]
+    assert timeline(payload, START.isoformat(), ZoneInfo("Europe/Amsterdam"), sport="cycling") == ""
 
 
 def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypatch):
@@ -730,6 +755,11 @@ def test_health_calendar_navigates_saved_dates_and_indexes_all_months(tmp_path, 
         assert 'select name="days"' not in week
 
         month = request(server, "/health?period=month&date=2026-11-03")[2]
+        picker = month.split('<section class="panel" aria-labelledby="health-period-picker">', 1)[
+            1
+        ].split("</section>", 1)[0]
+        assert "Periode en datum kiezen</h2>" in picker and 'type="date"' in picker
+        assert "<details" not in picker
         assert 'aria-current="page">Maand' in month and "November 2026" in month
         assert "3.000 stappen" in month and 'date=2026-12-01&amp;period=month">Volgende' in month
         day = request(server, "/health?period=day&date=2024-06-03")[2]
@@ -1504,9 +1534,10 @@ def test_sport_detail_charts_and_calendar_use_recorded_units(tmp_path, monkeypat
                     ident, build_activity(activity, {}, fit, 60, []), (None, None)
                 )
         cycle = request(server, "/activities/400")[2]
+        assert 'href="#activity-timeline">Naar grafieken' in cycle
         assert 'data-label="Snelheid" data-unit="km/u"' in cycle
         assert 'data-label="Cadans" data-unit="rpm"' in cycle and "86 rpm" in cycle
-        assert "Looppas" not in cycle and 'data-label="Hoogte"' not in cycle
+        assert "Loopdynamiek" not in cycle and 'data-label="Hoogte"' not in cycle
         row = request(server, "/activities/401")[2]
         assert 'data-label="Tempo" data-unit="/500 m"' in row
         assert 'data-label="Slagfrequentie" data-unit="spm"' in row and "29 spm" in row

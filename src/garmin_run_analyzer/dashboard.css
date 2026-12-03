@@ -49,6 +49,7 @@ h2 { margin-bottom: 0.9rem; }
 .import-state h2 { margin-bottom: 0.35rem; }
 .timeline h2 { margin-bottom: 0.4rem; }
 .timeline-value { display: block; min-height: 1.6rem; margin-top: 0.55rem; color: var(--accent); }
+.timeline-dynamics { border-top: 1px solid var(--border); margin-top: 1rem; padding-top: .75rem; }
 .chart h3 { font-size: 0.95rem; margin-block: 0.8rem 0.25rem; }
 .chart-note { margin-block: 0.2rem 0.7rem; font-size: 0.875rem; }
 .chart-frame { position: relative; }

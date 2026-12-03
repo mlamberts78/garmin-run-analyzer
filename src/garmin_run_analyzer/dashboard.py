@@ -1410,11 +1410,11 @@ def health_overview(
     return layout(
         "Gezondheid",
         f'''{back}<div class="heading"><div><h1>{heading}</h1><p class="muted">{text(title)}</p></div><a class="button secondary" href="{text(health_url(selected_date, period, metric))}">Vernieuwen</a></div>
-{groups}<details class="panel health-period-picker"><summary>Periode en datum kiezen</summary><div class="heading health-controls">{health_tabs(selected_date, period, metric, view=view)}<form class="controls" action="/health">
+{groups}<section class="panel" aria-labelledby="health-period-picker"><h2 id="health-period-picker">Periode en datum kiezen</h2><div class="heading health-controls">{health_tabs(selected_date, period, metric, view=view)}<form class="controls" action="/health">
 <input type="hidden" name="{period_parameter}" value="{period}">{hidden_metric}{hidden_view}
 <label>Datum <input type="date" name="date" value="{selected_date.isoformat()}" max="{today.isoformat()}" required></label>
 <button class="secondary" type="submit">Tonen</button></form></div>
-<nav class="health-period-actions" aria-label="Periodes in het gezondheidsoverzicht"><a href="{previous_url}">Vorige</a><a href="{today_url}">Vandaag</a>{next_link}<a href="{text(comparison_url(period, selected_date))}">Periodes vergelijken</a></nav></details>
+<nav class="health-period-actions" aria-label="Periodes in het gezondheidsoverzicht"><a href="{previous_url}">Vorige</a><a href="{today_url}">Vandaag</a>{next_link}<a href="{text(comparison_url(period, selected_date))}">Periodes vergelijken</a></nav></section>
 {main}<details class="panel"><summary>Synchronisatie en beschikbare gegevens</summary>{sync}{sync_note}{other_sync}{day_detail}
 <p class="muted">De Garmin Personal API levert geen gegevens voor {text(unsupported)}.</p></details>''',
     )
@@ -3718,19 +3718,16 @@ def activity_detail(
         if summary
         else '<p class="muted">Geen metingen beschikbaar.</p>'
     )
-    recordings = ""
+    recordings = charts = ""
     if report:
-        recordings = (
-            timeline(
-                report,
-                start,
-                zone,
-                sport=sport,
-                analysis=None if activity["kind"] in INDOOR_TYPES else analysis,
-            )
-            + lap_panel(report, sport=sport)
-            + recording_table(report, sport=sport)
+        charts = timeline(
+            report,
+            start,
+            zone,
+            sport=sport,
+            analysis=None if activity["kind"] in INDOOR_TYPES else analysis,
         )
+        recordings = charts + lap_panel(report, sport=sport) + recording_table(report, sport=sport)
         if "no_fit_records" in report["warnings"]:
             recordings = (
                 '<p class="message">Het FIT-bestand bevat geen bruikbare rondes of meetpunten.</p>'
@@ -3750,8 +3747,14 @@ def activity_detail(
         f"""<a class="back" href="/activities">Alle activiteiten</a><div class="heading"><div><h1>{text(title)}</h1>
 <p class="muted">{text(clock_time(start, zone))}</p>{shortcut}</div>
 <div class="form-actions"><a class="button secondary" href="/activities/{activity_id}">Vernieuwen</a>
-<a class="button secondary" href="/health?date={parse_time(start).astimezone(zone).date().isoformat()}">Gezondheid op deze dag</a></div></div>{top_status}
+<a class="button secondary" href="/health?date={parse_time(start).astimezone(zone).date().isoformat()}">Gezondheid op deze dag</a>{timeline_link(charts)}</div></div>{top_status}
 <section class="panel"><h2>Metingen</h2>{measurements}</section>{training}{recordings}{bottom_status}""",
+    )
+
+
+def timeline_link(charts: str) -> str:
+    return (
+        '<a class="button secondary" href="#activity-timeline">Naar grafieken</a>' if charts else ""
     )
 
 
@@ -3769,7 +3772,22 @@ def timeline(
         analysis.get("elevation", {}) if analysis.get("elevation_bin_s") == series["bin_s"] else {}
     )
     pace_unit = "/500 m" if sport == "rowing" else "/km"
-    cadence_key = "cycling_cadence_rpm" if sport == "cycling" else "stroke_rate_spm"
+    cadence = (
+        ("Slagfrequentie", "spm", 0)
+        if sport == "rowing"
+        else ("Cadans", "rpm" if sport == "cycling" else "spm", 0)
+    )
+    cadence_key = cadence_metric(sport) if sport in {"running", "cycling", "rowing"} else None
+    dynamics = (
+        (
+            ("step_length_m", "Paslengte", "m", 2),
+            ("ground_contact_ms", "Grondcontacttijd", "ms", 0),
+            ("vertical_oscillation_mm", "Verticale oscillatie", "mm", 1),
+            ("vertical_ratio_pct", "Verticale ratio", "%", 1),
+        )
+        if sport == "running"
+        else ()
+    )
     points = []
     for row in series["bins"]:
         values = row["values"]
@@ -3787,35 +3805,46 @@ def timeline(
                 values.get("heart_rate_bpm"),
                 values.get("power_w"),
                 values.get("elevation_m", elevation.get(str(int(row["offset_s"])))),
-                values.get(cadence_key),
+                values.get(cadence_key) if cadence_key else None,
+                *(values.get(key) for key, *_ in dynamics),
             ]
         )
     tracks = (
         (
-            1,
             "Snelheid" if sport == "cycling" else "Tempo",
             "km/u" if sport == "cycling" else pace_unit,
+            1 if sport == "cycling" else 0,
         ),
-        (2, "Hartslag", "bpm"),
-        (3, "Vermogen", "W"),
-        (4, "Hoogte", "m"),
-        (
-            5,
-            "Slagfrequentie" if sport == "rowing" else "Cadans",
-            "spm" if sport == "rowing" else "rpm",
-        ),
+        ("Hartslag", "bpm", 0),
+        ("Vermogen", "W", 0),
+        ("Hoogte", "m", 0),
+        cadence,
     )
-    plots = "".join(
-        f'<div class="chart"><h3>{label} <span class="muted">{unit}</span></h3><div class="chart-frame">'
-        f'<canvas data-track="{index}" data-label="{label}" data-unit="{unit}" tabindex="0" aria-label="{label} in de tijd, gebruik de pijltjestoetsen"></canvas>'
-        '<output class="chart-tooltip" aria-hidden="true" hidden></output></div></div>'
-        for index, label, unit in tracks
-        if (index != 5 or sport in {"cycling", "rowing"})
-        and (index != 3 or sport not in {"walking", "hiking"})
-        and sum(point[index] is not None for point in points) >= (1 if sport == "running" else 2)
-    )
-    if not plots:
+    plots: list[str] = []
+    dynamics_plots: list[str] = []
+    for index, (label, unit, decimals) in enumerate(
+        (*tracks, *(entry[1:] for entry in dynamics)), 1
+    ):
+        if index == 3 and sport in {"walking", "hiking"}:
+            continue
+        minimum = 1 if sport == "running" and index < 5 else 2
+        if sum(point[index] is not None for point in points) < minimum:
+            continue
+        group = plots if index <= len(tracks) else dynamics_plots
+        group.append(
+            f'<div class="chart"><h3>{label} <span class="muted">{unit}</span></h3><div class="chart-frame">'
+            f'<canvas data-track="{index}" data-label="{label}" data-unit="{unit}" data-decimals="{decimals}" tabindex="0" aria-label="{label} in de tijd, gebruik de pijltjestoetsen"></canvas>'
+            '<output class="chart-tooltip" aria-hidden="true" hidden></output></div></div>'
+        )
+    if not (plots or dynamics_plots):
         return ""
+    chart_count = len(dynamics_plots)
+    chart_noun = "grafiek" if chart_count == 1 else "grafieken"
+    dynamics_group = (
+        f'<details class="timeline-dynamics"><summary>Loopdynamiek ({chart_count} {chart_noun})</summary>{"".join(dynamics_plots)}</details>'
+        if dynamics_plots
+        else ""
+    )
     intervals = []
     workouts = analysis.get("workouts", [])
     if len(workouts) == 1:
@@ -3850,10 +3879,10 @@ def timeline(
     if intervals:
         lap_note += " Gearceerde vakken markeren gekoppelde werk- en herstelstappen."
     title = "Tijdlijn hardlooptraining" if sport == "running" else "Tijdlijn activiteit"
-    return f'''<section class="panel timeline" data-timeline="{data}" hidden>
+    return f'''<section class="panel timeline" id="activity-timeline" data-timeline="{data}" hidden>
 <h2>{title}</h2><p class="muted">Meetintervallen van {series["bin_s"]} seconden.{lap_note}</p>
 <output class="timeline-value" aria-live="polite">Wijs een meetpunt aan, tik erop of gebruik de pijltjestoetsen.</output>
-{plots}</section>'''
+{"".join(plots)}{dynamics_group}</section>'''
 
 
 def import_panel(
@@ -4065,6 +4094,7 @@ def run_detail(
     comparison_view = ""
     if comparison and comparison["sample_count"]:
         comparison_view = f'<p class="muted">{text(comparison["sample_count"])} vergelijkbare hardlooptrainingen · Mediaan tempo {per_km(comparison["median_pace_s_per_km"])} · Mediaan hartslag {measure(comparison["median_hr_bpm"], "bpm")}</p>'
+    charts = timeline(payload, payload["start_time"], zone, analysis=analysis)
     return layout(
         title,
         f"""<a class="back" href="/activities">Alle activiteiten</a><div class="heading"><div><h1>{text(title)}</h1>
@@ -4072,9 +4102,9 @@ def run_detail(
 <p class="muted">{text(clock_time(payload["start_time"], zone))}</p>{shortcut}</div>
 <div class="form-actions"><a class="button secondary" href="/runs/{run_id}">Vernieuwen</a>
 <a class="button secondary" href="/health?date={parse_time(payload["start_time"]).astimezone(zone).date().isoformat()}">Gezondheid op deze dag</a>
-<a class="button secondary" href="/runs/{run_id}.json">JSON downloaden</a></div></div>
+<a class="button secondary" href="/runs/{run_id}.json">JSON downloaden</a>{timeline_link(charts)}</div></div>
 <section class="panel"><h2>Metingen</h2><dl class="metrics">{summary}</dl></section>
-{training}{timeline(payload, payload["start_time"], zone, analysis=analysis)}{trend_view}{lap_panel(payload)}{dynamics_panel}{comparisons}{recording_table(payload)}
+{training}{charts}{trend_view}{lap_panel(payload)}{dynamics_panel}{comparisons}{recording_table(payload)}
 <details class="panel"><summary>Importstatus en eerder trainingsvolume</summary>{warnings}{import_status}{table(("Dagen", "Hardlooptrainingen", "Afstand", "Tijd"), history)}{comparison_view}<p class="muted">Garmin-activiteit {text(run_id)}</p></details>""",
     )
 
