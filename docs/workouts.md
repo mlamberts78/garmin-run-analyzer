@@ -35,7 +35,7 @@ Configuration and authentication errors are reported in the workout integration.
 
 Open **Training → Trainingsplanner**. The week and month views show managed occurrences, local rest days, ready-to-publish plans, and matched activities. Use **Garmin-agenda ophalen** to read the live calendar. Other workouts appear read-only. You can build, edit, duplicate or schedule a reusable definition with the planner. A newly published definition is reused when its normalized content is identical. A distinct name or edited workout creates a distinct definition.
 
-Select **Verwijderen** on a managed or locally scheduled workout in the calendar and confirm the removal. The planner removes the occurrence after confirming it in Garmin Connect, or immediately after a local cancellation. Reusable workouts and publication history remain available. Linked completed activities, external workouts, and events have no calendar removal action.
+Open a managed or locally scheduled workout from the calendar, select **Verwijderen uit agenda** in its details, and confirm the removal. The planner removes the occurrence after confirming it in Garmin Connect, or immediately after a local cancellation. Reusable workouts and publication history remain available. Linked completed activities, external workouts, and events have no calendar removal action.
 
 Ask ChatGPT to remember your usual training week. The routine is stored with the existing SQLite data and can be retrieved in new chats. Updating one weekday preserves the others. The routine provides planning preferences and makes no calendar changes by itself.
 

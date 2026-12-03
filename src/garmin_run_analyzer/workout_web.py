@@ -301,16 +301,6 @@ def calendar_html(
             link += f' · <a href="{path}#chatgpt-analysis">ChatGPT-analyse</a>'
         return link
 
-    def removal_form(identifier: int | str, day: str) -> str:
-        return (
-            control(
-                csrf,
-                {"id": identifier, "date": day, "view_date": selected, "period": period},
-                "remove-occurrence",
-            )
-            + '<button class="secondary" data-confirm="Deze workout uit de agenda verwijderen?">Verwijderen</button></form>'
-        )
-
     preferences = service.preferences(start.isoformat(), end.isoformat())
     events = event_context(service, limit=30)
     observation = reconciliation_status(service, include_calendar=True)
@@ -365,10 +355,17 @@ def calendar_html(
         action = (
             f"<small>{completion_link(entry['activity_id'], 'Activiteit bekijken')}</small>"
             if entry["activity_id"] is not None
-            else removal_form(entry["occurrence_id"], day)
+            else ""
+        )
+        details = href(
+            "/planner/workout",
+            id=entry["workout_id"],
+            occurrence=entry["occurrence_id"],
+            date=selected,
+            period=period,
         )
         card_items.setdefault(day, []).append(
-            f'<li class="workout-entry workout-{classification}"><a href="{href("/planner/workout", id=entry["workout_id"])}">{text(entry["name"])}</a>'
+            f'<li class="workout-entry workout-{classification}"><a href="{details}">{text(entry["name"])}</a>'
             f"<small>{SPORT_LABELS[entry['sport']]} · {CLASSIFICATIONS[classification]} · {status}</small><small>{planned_volume(entry['planned'])}</small>{action}</li>"
         )
     for item in local_workouts:
@@ -388,10 +385,9 @@ def calendar_html(
         if item["activity_id"] is not None:
             marker += " · Uitgevoerd"
             action = f"<small>{completion_link(item['activity_id'], 'Activiteit bekijken')}</small>"
-        elif item["state"] == "planned":
-            action = removal_form(item["id"], item["day"])
+        details = href("/planner/local-workout", id=item["id"], date=selected, period=period)
         card_items.setdefault(item["day"], []).append(
-            f'<li class="workout-entry"><a href="{href("/planner/local-workout", id=item["id"])}">{text(workout.name)}</a>'
+            f'<li class="workout-entry"><a href="{details}">{text(workout.name)}</a>'
             f"<small>{SPORT_LABELS[workout.sport_type]} · {marker}</small><small>{planned_volume(workout_summary(workout))}</small>{action}</li>"
         )
     for event in events["upcoming_events"]:
@@ -716,7 +712,25 @@ def request_html(service: WorkoutManager, identifier: str, csrf: str) -> str:
     )
 
 
-def workout_html(service: WorkoutManager, ident: int, csrf: str) -> str:
+def removal_form(csrf: str, identifier: int | str, day: str, query: dict[str, list[str]]) -> str:
+    return (
+        control(
+            csrf,
+            {
+                "id": identifier,
+                "date": day,
+                "view_date": query.get("date", [day])[0],
+                "period": query.get("period", ["week"])[0],
+            },
+            "remove-occurrence",
+        )
+        + '<button class="secondary" data-confirm="Deze workout uit de agenda verwijderen?">Verwijderen uit agenda</button></form>'
+    )
+
+
+def workout_html(
+    service: WorkoutManager, ident: int, csrf: str, query: dict[str, list[str]]
+) -> str:
     row = service.owned(ident)
     workout = parse_model(StructuredWorkout, json.loads(row["definition"]))
     actions = (
@@ -746,26 +760,34 @@ def workout_html(service: WorkoutManager, ident: int, csrf: str) -> str:
     ]
     occurrences = []
     linked: list[dict[str, Any]] = []
-    for entry in service.rows(
-        "SELECT id,day,state FROM workout_occurrences WHERE workout_id=? ORDER BY day DESC LIMIT 30",
-        ident,
-    ):
-        item_actions = ""
-        if entry["state"] == "published":
-            item_actions = (
-                control(csrf, {"operation": "reschedule", "occurrence_id": entry["id"]}, "change")
-                + '<label>Nieuwe datum <input type="date" name="date" required></label><button class="secondary">Verplaatsen</button></form>'
-                + control(csrf, {"operation": "unschedule", "occurrence_id": entry["id"]}, "change")
-                + '<button class="secondary">Verwijderen uit agenda</button></form>'
-            )
-        occurrences.append((text(entry["day"]), STATES[entry["state"]], item_actions))
-        with open_store(service.cfg.data) as store:
+    selected_occurrence = query.get("occurrence", [""])[0]
+    with open_store(service.cfg.data) as store:
+        scheduled = store.db.execute(
+            """SELECT id,day,state FROM workout_occurrences WHERE workout_id=?
+               ORDER BY (id=?) DESC,day DESC LIMIT 30""",
+            (ident, selected_occurrence),
+        )
+        for entry in scheduled:
             day = date.fromisoformat(entry["day"])
-            linked.extend(
-                row
-                for row in compare_period(store, service.zone, day, day, service.clock())
-                if row["occurrence_id"] == entry["id"]
+            comparison = next(
+                item
+                for item in compare_period(store, service.zone, day, day, service.clock())
+                if item["occurrence_id"] == entry["id"]
             )
+            linked.append(comparison)
+            item_actions = ""
+            if entry["state"] == "published":
+                item_actions = (
+                    control(
+                        csrf, {"operation": "reschedule", "occurrence_id": entry["id"]}, "change"
+                    )
+                    + '<label>Nieuwe datum <input type="date" name="date" required></label><button class="secondary">Verplaatsen</button></form>'
+                )
+                if comparison["activity_id"] is None and (
+                    not selected_occurrence or selected_occurrence == str(entry["id"])
+                ):
+                    item_actions += removal_form(csrf, entry["id"], entry["day"], query)
+            occurrences.append((text(entry["day"]), STATES[comparison["status"]], item_actions))
     return page(
         f'<div class="heading"><h1>{text(workout.name)}</h1><a href="/planner">Naar agenda</a></div>{workout_view(workout)}'
         f'<section class="panel"><h2>Garmin-workout {ident}</h2><p>Definitie geverifieerd bij publicatie.</p>{actions}</section>'
@@ -990,22 +1012,25 @@ def handle_get(service: WorkoutManager, path: str, raw_query: str, csrf: str) ->
         )
     if path == "/planner/local-workout":
         local_rows = service.rows(
-            "SELECT definition,state FROM local_training_sessions WHERE id=?",
+            """SELECT s.id,s.day,s.definition,s.state,a.activity_id
+               FROM local_training_sessions s LEFT JOIN training_local_associations a ON a.session_id=s.id
+               WHERE s.id=?""",
             query.get("id", [""])[0],
         )
         if not local_rows:
             raise AppError("workout_not_found")
-        workout = StructuredWorkout.model_validate_json(local_rows[0]["definition"])
+        entry = local_rows[0]
+        workout = StructuredWorkout.model_validate_json(entry["definition"])
         label = {
             "choice": "Alternatieve training",
             "cancelled": "Workout verwijderd uit agenda",
-        }.get(local_rows[0]["state"], "Lokaal geplande training")
-        link = (
-            f'<p><a href="{href("/planner/execution", id=query["id"][0])}">Uitvoering en koppeling bekijken</a></p>'
-            if local_rows[0]["state"] == "planned"
-            else ""
-        )
-        return page(f"<h1>{label}</h1>{workout_view(workout)}{link}")
+        }.get(entry["state"], "Lokaal geplande training")
+        actions = ""
+        if entry["state"] == "planned":
+            actions = f'<p><a href="{href("/planner/execution", id=entry["id"])}">Uitvoering en koppeling bekijken</a></p>'
+            if entry["activity_id"] is None:
+                actions += removal_form(csrf, entry["id"], entry["day"], query)
+        return page(f"<h1>{label}</h1>{workout_view(workout)}{actions}")
     if path == "/planner/request":
         return request_html(service, query.get("id", [""])[0], csrf)
     if path == "/planner/workout":
@@ -1040,7 +1065,7 @@ def handle_get(service: WorkoutManager, path: str, raw_query: str, csrf: str) ->
                 f"<h1>{text(remote['name'] or 'Garmin-workout')}</h1><p>Garmin-workout {ident} · Alleen bekijken</p>"
                 f'<section class="panel"><p class="workout-text">{text(remote["description"])}</p>{table(("Stap", "Duur of afstand", "Herhalingen"), rows)}</section>'
             )
-        return workout_html(service, ident, csrf)
+        return workout_html(service, ident, csrf, query)
     if path == "/planner/builder":
         return builder(service, query, csrf)
     date_value = query.get("date", [service.today().isoformat()])[0]

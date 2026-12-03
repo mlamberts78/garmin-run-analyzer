@@ -182,7 +182,6 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .planner-settings .controls > button { justify-self: start; grid-column: 1 / -1; }
 .workout-entry { background: #14202a; border-inline-start: .22rem solid var(--workout-color, var(--border)); border-radius: .2rem; padding: .35rem; margin-bottom: .3rem; overflow-wrap: anywhere; }
 .workout-entry small { display: block; color: var(--muted); }
-.workout-entry button[data-confirm] { min-height: 1.8rem; margin-top: .3rem; padding: .2rem .45rem; font-size: .85rem; }
 .chatgpt-analysis-content { overflow-x: auto; overflow-wrap: anywhere; }
 .chatgpt-analysis-content h1, .chatgpt-analysis-content h2 { font-size: 1.2rem; }
 .workout-recovery, .step-recovery, .step-rest { --workout-color: #9dcaff; }

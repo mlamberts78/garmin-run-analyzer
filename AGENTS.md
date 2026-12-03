@@ -16,6 +16,7 @@ Keep the application private and single-user. Use only Garmin's official Persona
 ## Website usability
 
 - Keep athlete views simple, compact, and functional. Prioritize useful information and meaningful conclusions.
+- Keep calendar entries, lists, and summary cards focused on status and navigation. Place destructive and infrequent editing actions on the existing detail page. Confirm destructive actions there. Put those controls in an overview only when explicitly requested.
 - Reuse existing UI components. Add navigation, tabs, cards, tables, forms, and settings only when they help the athlete understand or act.
 - Keep technical and administrative details in the views where they are needed. Show advanced details when they add value and avoid redundant presentations.
 - Minimize manual administration. Prefer automatic synchronization and reuse of existing data over duplicate entry. Leave unrelated views alone for minor changes.

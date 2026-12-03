@@ -1,5 +1,6 @@
 import json
 from datetime import date, timedelta
+from html import escape
 from pathlib import Path
 
 import pytest
@@ -206,7 +207,7 @@ def remove_occurrence(server, identifier):
 
 
 @pytest.mark.parametrize("sport", ["running", "cycling", "rowing"])
-def test_calendar_removal_preserves_workout_definitions_and_publication_history(
+def test_removing_from_workout_details_preserves_definitions_and_publication_history(
     tmp_path, monkeypatch, sport
 ):
     service, fake = setup(tmp_path, authenticate=sport != "rowing")
@@ -214,10 +215,21 @@ def test_calendar_removal_preserves_workout_definitions_and_publication_history(
     created = service.submit_workout("create_schedule", workout)
     published = sport != "rowing"
     identifier = created["occurrence_id" if published else "local_id"]
+    details = (
+        f"/planner/workout?id={created['workout_id']}&occurrence={identifier}"
+        if published
+        else f"/planner/local-workout?id={identifier}"
+    ) + f"&date={DAY}&period=month"
     path = f"/planner?date={DAY}&period=month"
     with configure(tmp_path, monkeypatch, workouts=True) as server:
         server.workouts = service
-        assert 'data-confirm="Deze workout uit de agenda verwijderen?"' in request(server, path)[2]
+        calendar = request(server, path)[2]
+        assert f'href="{escape(details)}"' in calendar
+        assert 'action="/planner/remove-occurrence"' not in calendar
+        detail_page = request(server, details)[2]
+        assert 'data-confirm="Deze workout uit de agenda verwijderen?"' in detail_page
+        assert f'name="id" value="{identifier}"' in detail_page
+        assert 'name="period" value="month"' in detail_page
         status, headers, _ = remove_occurrence(server, identifier)
         assert status == 303 and f"Location: {path}" in headers
         calendar = request(server, path)[2]
@@ -246,6 +258,26 @@ def test_calendar_removal_preserves_workout_definitions_and_publication_history(
         assert service.local_structured(DAY, DAY) == [] and not fake.calls
 
 
+def test_workout_details_target_the_selected_occurrence_of_a_reused_workout(tmp_path, monkeypatch):
+    service, fake = setup(tmp_path)
+    first = service.submit_workout("create_schedule", threshold(DAY))
+    later_day = (date.fromisoformat(DAY) + timedelta(days=1)).isoformat()
+    later = service.submit_workout("create_schedule", threshold(later_day))
+    assert first["workout_id"] == later["workout_id"]
+    details = (
+        f"/planner/workout?id={first['workout_id']}&occurrence={first['occurrence_id']}"
+        f"&date={later_day}&period=month"
+    )
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        _, _, page = request(server, details)
+        assert page.count('action="/planner/remove-occurrence"') == 1
+        assert f'name="id" value="{first["occurrence_id"]}"' in page
+        assert f'name="view_date" value="{later_day}"' in page
+        assert remove_occurrence(server, first["occurrence_id"])[0] == 303
+    assert set(fake.calendar) == {later["occurrence_id"]}
+
+
 @pytest.mark.parametrize("remote_error", [None, 503])
 def test_calendar_keeps_managed_workout_when_removal_is_not_verified(
     tmp_path, monkeypatch, remote_error
@@ -263,7 +295,11 @@ def test_calendar_keeps_managed_workout_when_removal_is_not_verified(
         server.workouts = service
         status, _, page = remove_occurrence(server, identifier)
         assert status == 400 and "kon niet worden bevestigd" in page
-        assert 'action="/planner/remove-occurrence"' in request(server, f"/planner?date={DAY}")[2]
+        calendar = request(server, f"/planner?date={DAY}")[2]
+        assert threshold().name in calendar
+        assert 'action="/planner/remove-occurrence"' not in calendar
+        details = f"/planner/workout?id={created['workout_id']}&occurrence={identifier}"
+        assert 'action="/planner/remove-occurrence"' in request(server, details)[2]
     assert identifier in fake.calendar
     assert (
         service.rows("SELECT state FROM workout_occurrences WHERE id=?", identifier)[0][0]
@@ -295,12 +331,19 @@ def test_calendar_protects_external_workouts_events_and_linked_activities(tmp_pa
         server.workouts = service
         for item in (identifier, local, 999, 998, 4321, 4322):
             assert remove_occurrence(server, item)[0] == 400
-        page = request(server, f"/planner?date={DAY}&live=1")[2]
-        assert 'href="/runs/4321#chatgpt-analysis"' in page
-        assert 'href="/activities/4322#chatgpt-analysis"' in page
-        assert 'action="/planner/remove-occurrence"' not in page
-        assert "Synthetic 10 Miles" in page and "Externe Garmin-workout" in page
-        assert "Synthetic running analysis" not in page and "Synthetic rowing analysis" not in page
+        calendar = request(server, f"/planner?date={DAY}&live=1")[2]
+        assert 'href="/runs/4321#chatgpt-analysis"' in calendar
+        assert 'href="/activities/4322#chatgpt-analysis"' in calendar
+        assert 'action="/planner/remove-occurrence"' not in calendar
+        for details in (
+            f"/planner/workout?id={created['workout_id']}",
+            f"/planner/local-workout?id={local}",
+        ):
+            status, _, page = request(server, details)
+            assert status == 200 and 'action="/planner/remove-occurrence"' not in page
+        assert "Synthetic 10 Miles" in calendar and "Externe Garmin-workout" in calendar
+        assert "Synthetic running analysis" not in calendar
+        assert "Synthetic rowing analysis" not in calendar
     assert "unschedule" not in fake.calls and set(fake.calendar) == {identifier, 999}
     with open_store(tmp_path) as store:
         assert store.activity_exists(4321) and store.activity_exists(4322)
