@@ -68,7 +68,8 @@ jobs:
                   with urllib.request.urlopen(request, timeout=2) as response:
                       assert response.headers["Referrer-Policy"] == "same-origin"
                       page = response.read()
-                      assert b"Loopdetails ophalen (1)" in page
+                      assert b"Ontbrekende trainingsanalyses worden automatisch aangevuld" in page
+                      assert b'action="/enrich"' not in page
                   break
               except urllib.error.URLError:
                   if attempt == 19:
