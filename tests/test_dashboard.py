@@ -1527,3 +1527,66 @@ def test_activity_pages_show_automatic_analysis_status_and_status_progress(tmp_p
         status = request(server, "/status")[2].split('id="garmin-imports"', 1)[1]
         assert "<td>3</td><td>1</td><td>2</td><td>1</td>" in status
         assert "Tijdelijk mislukte analyses worden opnieuw geprobeerd na" in status
+
+
+def test_sport_filter_uses_history_and_shows_only_relevant_figures(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    sample = json.loads(Path("docs/examples/run.json").read_text())
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store:
+            with store.db:
+                store.set_meta("initialized", str(now.timestamp()))
+                store.discover(Run(100, "running", now - timedelta(days=1), {}), now.timestamp())
+                store.finish(100, now.timestamp(), sample | {"activity_id": 100})
+                for ident, kind, days, metrics in (
+                    (201, "road_biking", 2, {"distance_m": 40000, "timer_s": 4800}),
+                    (202, "indoor_cycling", 1, {"distance_m": 20000, "timer_s": 3600}),
+                    (203, "road_biking", 40, {"distance_m": 30000, "timer_s": 3600}),
+                    (301, "strength_training", 2, {"timer_s": 2700}),
+                ):
+                    store.discover_activity(
+                        Activity(ident, kind, now - timedelta(days=days), metrics),
+                        now.timestamp(),
+                    )
+            store.export_pending()
+
+        listing = request(server, "/activities")[2]
+        options = re.findall(r'<option value="([a-z_]*)"[^>]*>([^<]+)</option>', listing)
+        assert options[:4] == [
+            ("", "Alle sporten"),
+            ("cycling", "Fietsen"),
+            ("running", "Hardlopen"),
+            ("strength_training", "Krachttraining"),
+        ]
+        cycling = request(server, "/activities?sport=cycling&size=15")[2]
+        assert all(f"/activities/{ident}" in cycling for ident in (201, 202, 203))
+        assert "/runs/100" not in cycling and "/activities/301" not in cycling
+        assert '<th scope="col">Tempo</th>' not in cycling  # Pace only applies to runs.
+        assert "size=15&amp;quality=all&amp;sport=cycling" in cycling
+        strength = request(server, "/activities?sport=strength_training")[2]
+        assert "/activities/301" in strength and '<th scope="col">Afstand</th>' not in strength
+        assert request(server, "/activities?sport=unknown")[0] == 404
+
+        everything = request(server, "/summary?period=month&date=2026-12-03")[2]
+        assert "Hardloopvolume" in everything and "Alle sporten en trainingstotalen" in everything
+        assert "/summary?period=month&amp;date=2026-12-03&amp;sport=cycling" in everything
+        month = request(server, "/summary?period=month&date=2026-12-03&sport=cycling")[2]
+        assert "Volume fietsen" in month and "Hardloopvolume" not in month
+        assert "<dt>Afstand</dt><dd>60,00 km</dd>" in month
+        assert "/activities/201" in month and "/activities/202" in month
+        assert "/runs/100" not in month and "/activities/301" not in month
+        assert "Trainingstypen" not in month and "Alle sporten en trainingstotalen" not in month
+        assert 'href="/summary?period=month&amp;date=2026-11-30&amp;sport=cycling">Vorige' in month
+        assert "Afstand per week" in month and "Rustige hardlooptijd" not in month
+        assert '<option value="cycling" selected>Fietsen</option>' in month
+        lifting = request(server, "/summary?period=month&date=2026-12-03&sport=strength_training")[
+            2
+        ]
+        assert "Volume krachttraining" in lifting and "<dt>Afstand</dt>" not in lifting
+        assert "<dt>Tijd</dt><dd>45:00</dd>" in lifting
+        runs = request(server, "/summary?period=month&date=2026-12-03&sport=running")[2]
+        assert "Hardloopvolume" in runs and "/activities/201" not in runs
+        assert request(server, "/summary?period=month&date=2026-12-03&sport=golf")[0] == 404
+        week = request(server, "/weeks/2026-11-30?sport=cycling")[2]
+        assert "Volume fietsen" in week and "/activities/202" in week

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Filter activities and training periods by a sport from the stored history and show only the figures that apply to it.
 - Rename the application to Garmin Training Hub in the dashboard, MCP server and documentation.
 - Complete training analyses automatically for new and historical activities, including Garmin workouts without a local plan, and show their progress.
 - Label chart axes with week numbers, dates or months that fit the period and let charts open in an enlarged view.

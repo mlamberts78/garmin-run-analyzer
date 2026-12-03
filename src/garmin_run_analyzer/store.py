@@ -533,6 +533,7 @@ class Store:
         *,
         include_other: bool = False,
         kind: str | None = None,
+        kinds: tuple[str, ...] = (),
     ) -> list[sqlite3.Row]:
         entries = f"""SELECT id, kind, started, metrics, json_extract(payload, '$.partial') AS partial,
                       {SUMMARY_ONLY} AS summary_only, completed IS NULL AS enriching, 1 AS is_run
@@ -543,13 +544,24 @@ class Store:
                              json_extract(payload, '$.partial'), payload IS NULL,
                              next_attempt IS NOT NULL, 0
                            FROM other_activities"""
+        selected = ",".join("?" for _ in kinds) or "NULL"
         return self.db.execute(
             f"""SELECT * FROM ({entries}) WHERE (? IS NULL OR kind=?)
+               AND (? OR kind IN ({selected}))
                AND (?='all' OR CASE WHEN enriching THEN 'queued'
                     WHEN summary_only THEN 'summary' WHEN partial
                     THEN 'partial' ELSE 'full' END = ?)
                ORDER BY started DESC,id DESC LIMIT ? OFFSET ?""",
-            (kind, kind, quality, quality, page_size, offset),
+            (kind, kind, not kinds, *kinds, quality, quality, page_size, offset),
+        ).fetchall()
+
+    def activity_kinds(self) -> list[sqlite3.Row]:
+        """Return every stored activity type with its number of activities."""
+        return self.db.execute(
+            """SELECT kind, 1 AS is_run, count(*) AS activities FROM activities
+               WHERE kind!='pruned' GROUP BY kind
+               UNION ALL
+               SELECT kind, 0, count(*) FROM other_activities GROUP BY kind"""
         ).fetchall()
 
     def enrichable_count(self) -> int:
@@ -736,13 +748,13 @@ class Store:
             """SELECT json_extract(metrics, '$.timer_s') AS timer_s,
                       json_extract(metrics, '$.distance_m') AS running_distance_m, 1 AS is_run,
                       json_extract(metrics, '$.activity_training_load') AS activity_training_load,
-                      started
+                      started, kind
                FROM activities
                WHERE kind!='pruned' AND started>=? AND started<?
                UNION ALL
                SELECT COALESCE(json_extract(payload, '$.metrics.timer_s'), json_extract(metrics, '$.timer_s')),
                       NULL, 0, COALESCE(json_extract(payload, '$.metrics.activity_training_load'),
-                                       json_extract(metrics, '$.activity_training_load')), started
+                                       json_extract(metrics, '$.activity_training_load')), started, kind
                FROM other_activities WHERE started>=? AND started<?""",
             (start, end, start, end),
         ).fetchall()

@@ -41,7 +41,7 @@ Choose **Status → Geschiedenis importeren → 3 jaar importeren** once to scan
 
 The default `RETENTION_DAYS=0` keeps the local archive. If you have an explicit positive setting on the analyzer service, set it to `0` to keep records indefinitely. Positive values expire records based on when they were fetched, discovered, or processed locally. The setting does not affect what Garmin retains.
 
-**Recente activiteiten** includes every listed sport with a valid start time. New activities enter the detail queue during a poll or after **Nu synchroniseren**. Weekly run totals include only running activities.
+**Recente activiteiten** includes every listed sport with a valid start time. Choose **Sport** to show one sport. The list offers the sports found in your stored history and leaves out columns without measured values, such as pace for other sports. New activities enter the detail queue during a poll or after **Nu synchroniseren**. Weekly run totals include only running activities.
 
 The worker enriches existing summaries automatically after new imports, newest first, in bounded batches that respect Garmin backoff. **Garmin-imports → Trainingsanalyse** shows the eligible, processed and remaining activities, temporary failures and the next retry time. To prioritize one activity, open it and choose **Activiteitsdetails ophalen** or **Loopimport opnieuw proberen** under **Importstatus**. An idle worker checks for requests every two seconds. Remaining imports and automatic retries continue during scheduled polls. Refresh to see available heart rate and power charts, laps and time series. Run detail pages also plot pace. Use the pointer or arrow keys to inspect a sample. The activity page shows the latest known error and retry time when available.
 
@@ -95,7 +95,7 @@ Garmin publishes up to 30 days of scheduled workouts and events. The analyzer re
 
 ## Calendar summaries
 
-Open **Training** and select **Dag**, **Week** or **Maand**. Select a date to choose its calendar period. Weeks start on Monday in the configured time zone. Activities count toward the date they started. The summary includes all stored sports, run distance, timer time, elevation gain, training load and links to individual activities. Daily totals link to the corresponding **Dag** view.
+Open **Training** and select **Dag**, **Week** or **Maand**. Select a date to choose its calendar period. Weeks start on Monday in the configured time zone. Activities count toward the date they started. The summary includes all stored sports, run distance, timer time, elevation gain, training load and links to individual activities. Daily totals link to the corresponding **Dag** view. Choose **Sport** to limit the view to one sport from your history. Running keeps the running volume, intensity and weekly overview. Other sports show their own volume, zone time, load comparison and weekly trends with only the values Garmin measured. Personal load ratings of individual activities still compare against all sports.
 
 **Trainingseffect** shows Garmin's aerobic and anaerobic scores from 0 to 5, per activity and as a mean and highest recorded score for the selected period. Coverage is counted separately for each score. Missing scores stay blank and recorded zeros are included. Historical activity summaries contribute any scores Garmin provides. Fetch activity details to check for additional scores from Garmin Connect or the saved FIT recording. [Garmin Training Effect](https://support.garmin.com/en-US/?faq=Vi2undejXR5Mmq662o4lO9)
 

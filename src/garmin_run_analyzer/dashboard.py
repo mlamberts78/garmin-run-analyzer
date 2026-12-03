@@ -474,14 +474,21 @@ def overview(
     *,
     page_size: int,
     data_quality: str,
+    sport: str = "",
+    sports: dict[str, tuple[str, ...]] | None = None,
 ) -> str:
     zone = ZoneInfo(config.timezone)
+    sports = sports or {}
     runs = []
     analysis_ids: set[int] = set()
     if status["initialized"]:
         with open_store(config.data) as store:
             runs = store.recent_activities(
-                page_size + 1, (page - 1) * page_size, data_quality, include_other=True
+                page_size + 1,
+                (page - 1) * page_size,
+                data_quality,
+                include_other=True,
+                kinds=sports.get(sport, ()),
             )
             analysis_ids = store.activity_analysis_ids({run["id"] for run in runs[:page_size]})
     rows = []
@@ -510,11 +517,13 @@ def overview(
             )
         )
     recent = (
-        table(("Activiteit", "Start", "Afstand", "Tijd", "Tempo", "Gegevens"), rows)
+        table(
+            *relevant_columns(("Activiteit", "Start", "Afstand", "Tijd", "Tempo", "Gegevens"), rows)
+        )
         if rows
         else '<p class="empty muted">Geen activiteiten op deze pagina.</p>'
     )
-    view = f"size={page_size}&amp;quality={data_quality}"
+    view = f"size={page_size}&amp;quality={data_quality}" + (f"&amp;sport={sport}" if sport else "")
     previous = f'<a href="/activities?page={page - 1}&amp;{view}">Vorige</a>' if page > 1 else ""
     following = (
         f'<a href="/activities?page={page + 1}&amp;{view}">Volgende</a>'
@@ -534,7 +543,7 @@ def overview(
         f"""<div class="heading"><h1>Activiteiten</h1><a class="button secondary" href="/activities?page={page}&amp;{view}">Vernieuwen</a></div>
 {message}
 <section class="panel activity"><div class="heading"><h2>Recente activiteiten</h2>
-<form class="controls" method="get" action="/activities"><label>Gegevens <select name="quality">{quality_options}</select></label>
+<form class="controls" method="get" action="/activities">{sport_select(sports, sport)}<label>Gegevens <select name="quality">{quality_options}</select></label>
 <label>Rijen <select name="size">{size_options}</select></label><button class="secondary" type="submit">Toepassen</button></form></div>
 {recent}{pagination}<p class="muted"><a href="/status#garmin-imports">Geschiedenis importeren en analysevoortgang</a></p></section>""",
     )
@@ -1651,6 +1660,58 @@ def training_totals(group: list[dict[str, Any]]) -> tuple[str, str, str]:
     )
 
 
+def sport_key(kind: str, running: bool) -> str:
+    """Group Garmin activity types into the sports used by filters and totals."""
+    category = zone_sport(kind, running)
+    return kind if category == "DEFAULT" else category.lower()
+
+
+def sport_label(key: str) -> str:
+    category = key.upper()
+    if category in SPORT_LABELS and category != "DEFAULT":
+        return SPORT_LABELS[category]
+    return activity_name(key)
+
+
+def in_sport(row: sqlite3.Row, sport: str) -> bool:
+    return not sport or sport_key(row["kind"], bool(row["is_run"])) == sport
+
+
+def history_sports(config: Config) -> dict[str, tuple[str, ...]]:
+    """Return the sports found in the stored history, most frequent first, with their types."""
+    if not (config.data / "analyzer.sqlite3").is_file():
+        return {}
+    with open_store(config.data) as store:
+        rows = store.activity_kinds()
+    counts: dict[str, int] = {}
+    kinds: dict[str, list[str]] = {}
+    for row in rows:
+        key = sport_key(row["kind"], bool(row["is_run"]))
+        counts[key] = counts.get(key, 0) + row["activities"]
+        kinds.setdefault(key, []).append(row["kind"])
+    ordered = sorted(counts, key=lambda key: (-counts[key], sport_label(key)))
+    return {key: tuple(sorted(kinds[key])) for key in ordered}
+
+
+def sport_select(sports: dict[str, tuple[str, ...]], selected: str) -> str:
+    if len(sports) < 2 and not selected:
+        return ""
+    choices = (("", "Alle sporten"), *((key, sport_label(key)) for key in sports))
+    return f'<label>Sport <select name="sport">{select_options(choices, selected)}</select></label>'
+
+
+def relevant_columns(
+    headers: tuple[str, ...], rows: Sequence[tuple[str, ...]]
+) -> tuple[tuple[str, ...], Sequence[tuple[str, ...]]]:
+    """Leave out columns without any measured value in the shown rows."""
+    keep = [index for index in range(len(headers)) if any(row[index] != "—" for row in rows)]
+    if not rows:
+        return headers, rows
+    return tuple(headers[index] for index in keep), [
+        tuple(row[index] for index in keep) for row in rows
+    ]
+
+
 def activity_scores(rows: list[sqlite3.Row]) -> list[ActivityScore]:
     return [
         (row["started"], row["activity_training_load"])
@@ -1783,6 +1844,7 @@ def training_load_panel(
     history_start: date | None,
     ongoing: bool,
     recovery: Cache | None = None,
+    sport: str = "",
 ) -> str:
     ordered = sorted(rows, key=lambda row: row["started"])
     starts = [row["started"] for row in ordered]
@@ -1838,7 +1900,7 @@ def training_load_panel(
         label = (
             f"<strong>{text(name)} · Gekozen periode</strong>"
             if current_row
-            else (f'<a href="{text(summary_url(period, day))}">{text(name)}</a>')
+            else (f'<a href="{text(summary_url(period, day, sport))}">{text(name)}</a>')
         )
         coverage = (
             f"{load.scored} van {load.activities} met score"
@@ -1910,8 +1972,8 @@ def summary_window(period: str, value: str, today: date, from_value: str = "") -
     return selected, selected + timedelta(days=1)
 
 
-def summary_url(period: str, day: date) -> str:
-    return f"/summary?period={period}&date={day.isoformat()}"
+def summary_url(period: str, day: date, sport: str = "") -> str:
+    return f"/summary?period={period}&date={day.isoformat()}" + (f"&sport={sport}" if sport else "")
 
 
 def period_title(period: str, start: date) -> str:
@@ -2364,7 +2426,9 @@ def week_volume_view(
     return f'<div class="weekly-volume">{title}{expected}{result}{details}</div>'
 
 
-def weekly_charts(rows: list[sqlite3.Row], now: datetime) -> str:
+def week_buckets(
+    rows: list[sqlite3.Row], now: datetime
+) -> tuple[list[date], dict[date, list[sqlite3.Row]]]:
     today = now.date()
     current = today - timedelta(days=today.weekday())
     weeks = [current - timedelta(weeks=offset) for offset in range(11, -1, -1)]
@@ -2374,6 +2438,75 @@ def weekly_charts(rows: list[sqlite3.Row], now: datetime) -> str:
         week = day - timedelta(days=day.weekday())
         if week in bucket:
             bucket[week].append(row)
+    return weeks, bucket
+
+
+def sport_charts(rows: list[sqlite3.Row], now: datetime) -> str:
+    """Weekly development of one non-running sport, limited to the measured values."""
+    weeks, bucket = week_buckets(rows, now)
+    distances, hours, loads, days = [], [], [], []
+    for week in weeks:
+        group = [json.loads(row["metrics"] or "{}") for row in bucket[week]]
+        measured = [metrics["distance_m"] for metrics in group if "distance_m" in metrics]
+        timers = [metrics["timer_s"] for metrics in group if "timer_s" in metrics]
+        distances.append(sum(measured) / 1000 if measured else None)
+        hours.append(sum(timers) / 3600 if timers else None)
+        loads.append(load_total(metrics.get("activity_training_load") for metrics in group).points)
+        days.append(
+            float(
+                len(
+                    {
+                        datetime.fromtimestamp(row["started"], now.tzinfo).date()
+                        for row in bucket[week]
+                    }
+                )
+            )
+        )
+    charts = "".join(
+        (
+            chart_series("Afstand per week", "km", weeks, distances),
+            chart_series("Tijd per week", "uur", weeks, hours),
+            chart_series("Garmin-belasting per week", "punten", weeks, loads),
+            chart_series("Trainingsdagen per week", "dagen", weeks, days) if rows else "",
+        )
+    )
+    if not rows:
+        return '<p class="muted">Er zijn nog geen activiteiten van deze sport in de afgelopen twaalf weken.</p>'
+    return f'<div class="health-charts">{charts}</div><p class="muted chart-note">Grafieken uit opgeslagen gegevens van deze sport. De laatste week loopt nog.</p>'
+
+
+def sport_volume(rows: list[sqlite3.Row], period_days: int, *, partial: bool) -> str:
+    """Totals for one non-running sport, leaving out values Garmin did not measure."""
+    if not rows:
+        return '<p class="muted">Geen activiteiten van deze sport in deze periode.</p>'
+    group = [json.loads(row["metrics"] or "{}") for row in rows]
+
+    def total(key: str) -> float | None:
+        values = [metrics[key] for metrics in group if key in metrics]
+        return sum(values) if values else None
+
+    seconds = total("timer_s")
+    weekly = seconds * 7 / period_days if seconds is not None and period_days >= 7 else None
+    longest = max((metrics["timer_s"] for metrics in group if "timer_s" in metrics), default=None)
+    load = load_total(metrics.get("activity_training_load") for metrics in group)
+    items = (
+        ("Sessies", str(len(rows)), ""),
+        ("Afstand", distance(total("distance_m")), ""),
+        ("Tijd", duration(seconds), ""),
+        ("Gem. tijd per 7 dagen", duration(weekly), "Tot nu toe" if partial else ""),
+        ("Langste sessie", duration(longest), ""),
+        ("Hoogtemeters stijgen", measure(total("elevation_gain_m"), "m"), ""),
+        (
+            "Garmin-belasting",
+            measure(load.points, "punten", 1),
+            f"{load.scored} van {load.activities} met score",
+        ),
+    )
+    return kpi_strip(item for item in items if item[1] != "—")
+
+
+def weekly_charts(rows: list[sqlite3.Row], now: datetime) -> str:
+    weeks, bucket = week_buckets(rows, now)
     totals = [running_totals(bucket[week]) for week in weeks]
     running_load = []
     all_load = []
@@ -2430,7 +2563,9 @@ def weekly_charts(rows: list[sqlite3.Row], now: datetime) -> str:
     return f'<div class="health-charts">{charts}</div><p class="muted chart-note">Grafieken uit opgeslagen gegevens. De laatste week loopt nog. Garmin-punten tellen mee voor activiteiten met een score.</p>'
 
 
-def workload_charts(rows: list[sqlite3.Row], cutoff: datetime) -> str:
+def workload_charts(
+    rows: list[sqlite3.Row], cutoff: datetime, scope: str = "Alle sporten samen."
+) -> str:
     today = cutoff.date()
     days = list(calendar_days(previous_date(today, 27), today))
     dated: dict[date, list[float | None]] = {}
@@ -2463,7 +2598,7 @@ def workload_charts(rows: list[sqlite3.Row], cutoff: datetime) -> str:
     )
     if not charts:
         return ""
-    return f'<details class="panel"><summary>Dagelijkse en voortschrijdende belasting</summary><div class="health-charts">{charts}</div><p class="muted">Alle sporten samen. Dagen zonder scores zijn leeg. De 28-daagse lijn is omgerekend naar Garmin-punten per week.</p></details>'
+    return f'<details class="panel"><summary>Dagelijkse en voortschrijdende belasting</summary><div class="health-charts">{charts}</div><p class="muted">{text(scope)} Dagen zonder scores zijn leeg. De 28-daagse lijn is omgerekend naar Garmin-punten per week.</p></details>'
 
 
 def volume_comparison(
@@ -2776,6 +2911,8 @@ def zone_summary(
     profile: AthleteProfile,
     partial: bool,
     selected_day: date,
+    *,
+    running: bool = True,
 ) -> str:
     groups: dict[tuple[str, tuple[int, ...]], list[float]] = {}
     total = [0.0] * len(ZONE_LABELS)
@@ -2806,11 +2943,15 @@ def zone_summary(
         if backoff:
             status += f" Garmin-aanvragen worden hervat na {backoff}."
     coached = distribution_for_rows(runs)
-    coach = running_distribution(
-        coached,
-        profile if period != "day" else None,
-        partial=partial,
-        race=any(row_classification(row).kind == "race" for row in runs),
+    coach = (
+        running_distribution(
+            coached,
+            profile if period != "day" else None,
+            partial=partial,
+            race=any(row_classification(row).kind == "race" for row in runs),
+        )
+        if running
+        else ""
     )
     references = [report for row in runs if (report := saved_friel(row))]
     if references:
@@ -2999,7 +3140,11 @@ def period_detail(
     workload: str,
     volume_change: str,
     volume_reference: str,
+    *,
+    sport: str = "",
+    sports: dict[str, tuple[str, ...]] | None = None,
 ) -> str:
+    running_view = sport in {"", "running"}
     groups: dict[str, list[dict[str, Any]]] = {}
     sessions = []
     by_day: dict[date, list[dict[str, Any]]] = {}
@@ -3008,9 +3153,7 @@ def period_detail(
     for row in activities:
         metrics = json.loads(row["metrics"] or "{}")
         name = activity_name(row["kind"])
-        category = zone_sport(row["kind"], bool(row["is_run"]))
-        sport = name if category == "DEFAULT" else SPORT_LABELS[category]
-        groups.setdefault(sport, []).append(metrics)
+        groups.setdefault(sport_key(row["kind"], bool(row["is_run"])), []).append(metrics)
         if row["is_run"]:
             running_metrics.append(metrics)
             category = row_classification(row).kind
@@ -3030,14 +3173,28 @@ def period_detail(
                 *(measure(metrics.get(key), "", 1) for key in EFFECT_LABELS),
             )
         )
-    sports = [
-        (text(sport), str(len(group)), *training_totals(group))
-        for sport, group in sorted(groups.items())
+    custom = f"&from={start.isoformat()}" if period == "custom" else ""
+    sport_rows = [
+        (
+            f'<a href="{text(summary_url(period, selected, key) + custom)}">{text(sport_label(key))}</a>',
+            str(len(group)),
+            *training_totals(group),
+        )
+        for key, group in sorted(groups.items(), key=lambda item: sport_label(item[0]))
     ]
-    summary = table(("Sport", "Activiteiten", "Afstand", "Tijd", "Trainingsbelasting"), sports)
+    summary = table(("Sport", "Activiteiten", "Afstand", "Tijd", "Trainingsbelasting"), sport_rows)
     details = table(
-        ("Activiteit", "Start", "Afstand", "Tijd", "Trainingsbelasting", *EFFECT_LABELS.values()),
-        sessions,
+        *relevant_columns(
+            (
+                "Activiteit",
+                "Start",
+                "Afstand",
+                "Tijd",
+                "Trainingsbelasting",
+                *EFFECT_LABELS.values(),
+            ),
+            sessions,
+        )
     )
     all_metrics = [metrics for group in groups.values() for metrics in group]
     _, total_time, load = training_totals(all_metrics)
@@ -3057,7 +3214,7 @@ def period_detail(
     )
     by_sport = (
         f'<details class="panel"><summary>Alle sporten en trainingstotalen</summary><dl class="metrics">{totals}</dl>{summary}</details>'
-        if sessions
+        if sessions and not sport
         else ""
     )
     activity_details = (
@@ -3089,7 +3246,7 @@ def period_detail(
             metrics = by_day.get(day, [])
             daily.append(
                 (
-                    f'<a href="{text(summary_url("day", day))}">{display_date(day)}</a>',
+                    f'<a href="{text(summary_url("day", day, sport))}">{display_date(day)}</a>',
                     str(len(metrics)),
                     *training_totals(metrics),
                 )
@@ -3102,17 +3259,17 @@ def period_detail(
     options = select_options(PERIOD_LABELS.items(), period)
     from_control = f'<label class="custom-range">Vanaf <input type="date" name="from" value="{start.isoformat()}" max="{today.isoformat()}"></label>'
     previous_link = (
-        f'<a href="{text(summary_url(period, previous_date(start, 1)))}">Vorige</a>'
+        f'<a href="{text(summary_url(period, previous_date(start, 1), sport))}">Vorige</a>'
         if period != "custom"
         else ""
     )
     next_link = (
-        f'<a href="{text(summary_url(period, end))}">Volgende</a>'
+        f'<a href="{text(summary_url(period, end, sport))}">Volgende</a>'
         if end <= today and period in (*CALENDAR_PERIODS, "year")
         else ""
     )
     controls = f'''<div class="period-controls"><form class="controls" action="/summary"><label>Periode <select name="period">{options}</select></label>
-{from_control}<label>Datum <input type="date" name="date" value="{selected.isoformat()}" max="{today.isoformat()}" required></label>
+{from_control}<label>Datum <input type="date" name="date" value="{selected.isoformat()}" max="{today.isoformat()}" required></label>{sport_select(sports or {}, sport)}
 <button class="secondary" type="submit">Tonen</button></form>
 <nav aria-label="Periodes in het overzicht">{previous_link}{next_link}<a href="{text(comparison_url(period, selected))}">Periodes vergelijken</a></nav></div>'''
     types = (
@@ -3127,13 +3284,19 @@ def period_detail(
     )
     advanced = (
         f'<details class="panel"><summary>Gezondheid, trainingseffect en dagelijkse details</summary>{effects}'
-        f"{summary_health(cache, period, start, latest, csrf, initialized, health_pending, backoff, sync_result)}{by_date}{weeks}</details>"
+        f"{summary_health(cache, period, start, latest, csrf, initialized, health_pending, backoff, sync_result)}{by_date}{weeks if running_view else ''}</details>"
+    )
+    label = sport_label(sport) if sport else ""
+    volume = (
+        f'<section class="panel"><h2>Hardloopvolume</h2>{volume_change}{volume_summary(activities, profile, selected_days, partial=partial)}{volume_reference}</section>'
+        if running_view
+        else f'<section class="panel"><h2>Volume {text(label.lower())}</h2>{sport_volume(activities, selected_days, partial=partial)}</section>'
     )
     return layout(
         "Trainingsoverzicht",
-        f'<div class="heading"><div><h1>Training</h1><p class="muted">{text(period_label)}{" · Lopende periode" if partial else ""}</p></div><a href="/planner">Naar agenda</a></div>{controls}'
-        f'<section class="panel"><h2>Hardloopvolume</h2>{volume_change}{volume_summary(activities, profile, selected_days, partial=partial)}{volume_reference}</section>'
-        f"{zone_summary(activities, pending, csrf, period, start, backoff, initialized, profile, partial, selected)}"
+        f'<div class="heading"><div><h1>Training</h1><p class="muted">{text(period_label)}{f" · {text(label)}" if label else ""}{" · Lopende periode" if partial else ""}</p></div><a href="/planner">Naar agenda</a></div>{controls}'
+        f"{volume}"
+        f"{zone_summary(activities, pending, csrf, period, start, backoff, initialized, profile, partial, selected, running=running_view)}"
         f'{load_view}{workload}<section class="panel"><h2>Volume en regelmaat</h2>{development}</section>'
         f"{types}{activity_details}{by_sport}{planned}{advanced}",
     )
@@ -3930,7 +4093,7 @@ class Handler(BaseHTTPRequestHandler):
                     else health_overview(config, day, period, self.server.csrf, metric, view)
                 )
             elif match := WEEK_PATH.fullmatch(route.path):
-                self.show_week(match[1])
+                self.show_week(match[1], parse_qs(route.query).get("sport", [""])[0])
             elif route.path == "/summary":
                 query = parse_qs(route.query, keep_blank_values=True)
                 today = self.summary_today()
@@ -3938,6 +4101,7 @@ class Handler(BaseHTTPRequestHandler):
                     query.get("period", ["week"])[0],
                     query.get("date", [today.isoformat()])[0],
                     query.get("from", [""])[0],
+                    query.get("sport", [""])[0],
                 )
             elif route.path == "/performance":
                 query = parse_qs(route.query)
@@ -4039,11 +4203,14 @@ class Handler(BaseHTTPRequestHandler):
                 page = query.get("page", ["1"])[0]
                 size = query.get("size", [str(PAGE_SIZES[0])])[0]
                 quality = query.get("quality", ["all"])[0]
+                sport = query.get("sport", [""])[0]
+                sports = history_sports(self.server.config)
                 if (
                     not re.fullmatch(r"[1-9][0-9]{0,4}", page)
                     or int(page) > 10000
                     or size not in {str(value) for value in PAGE_SIZES}
                     or quality not in DATA_FILTERS
+                    or (sport and sport not in sports)
                 ):
                     self.not_found()
                     return
@@ -4061,6 +4228,8 @@ class Handler(BaseHTTPRequestHandler):
                         feedback,
                         page_size=int(size),
                         data_quality=quality,
+                        sport=sport,
+                        sports=sports,
                     )
                 )
             elif match := RUN_PATH.fullmatch(route.path):
@@ -4206,7 +4375,7 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 )
 
-    def show_week(self, value: str) -> None:
+    def show_week(self, value: str, sport: str = "") -> None:
         try:
             monday = date.fromisoformat(value)
         except ValueError:
@@ -4215,12 +4384,14 @@ class Handler(BaseHTTPRequestHandler):
         if monday.weekday() != 0 or monday > self.summary_today():
             self.not_found()
             return
-        self.show_summary("week", value)
+        self.show_summary("week", value, sport=sport)
 
     def summary_today(self) -> date:
         return utcnow().astimezone(ZoneInfo(self.server.config.timezone)).date()
 
-    def show_summary(self, period: str, selected: str, from_value: str = "") -> None:
+    def show_summary(
+        self, period: str, selected: str, from_value: str = "", sport: str = ""
+    ) -> None:
         config = self.server.config
         zone = ZoneInfo(config.timezone)
         now = utcnow().astimezone(zone)
@@ -4229,6 +4400,10 @@ class Handler(BaseHTTPRequestHandler):
             start, end = summary_window(period, selected, today, from_value)
         except ValueError:
             self.reply("Kies een geldige datum en periode.", status=HTTPStatus.BAD_REQUEST)
+            return
+        sports = history_sports(config)
+        if sport and sport not in sports:
+            self.not_found()
             return
         rows = []
         cache: Cache = {}
@@ -4282,6 +4457,15 @@ class Handler(BaseHTTPRequestHandler):
                     datetime.combine(previous_date(monday, 77), time.min, zone).timestamp(),
                     current_window.end.timestamp(),
                 )
+        # Personal load references keep all sports; the selected sport limits the shown totals.
+        load_history = activity_scores(loads)
+        run_load_history = activity_scores([row for row in loads if row["is_run"]])
+        if sport:
+            rows = [row for row in rows if in_sport(row, sport)]
+            development_rows = [row for row in development_rows if in_sport(row, sport)]
+            loads = [row for row in loads if in_sport(row, sport)]
+            recovery_cache = None
+        development_end = current_window.end - timedelta(microseconds=1)
         pending = sum(
             zone_request_path(config.data, row["id"]).is_file()
             or training_request_path(config.data, row["id"]).is_file()
@@ -4314,8 +4498,8 @@ class Handler(BaseHTTPRequestHandler):
                 sync_result,
                 weeks,
                 planned,
-                activity_scores(loads),
-                activity_scores([row for row in loads if row["is_run"]]),
+                load_history,
+                run_load_history,
                 training_load_panel(
                     period,
                     current_window,
@@ -4324,10 +4508,17 @@ class Handler(BaseHTTPRequestHandler):
                     history_start,
                     start <= today < end,
                     recovery_cache,
+                    sport,
                 ),
                 config.athlete,
-                weekly_charts(development_rows, current_window.end - timedelta(microseconds=1)),
-                workload_charts(loads, current_window.end - timedelta(microseconds=1)),
+                weekly_charts(development_rows, development_end)
+                if sport in {"", "running"}
+                else sport_charts(development_rows, development_end),
+                workload_charts(
+                    loads,
+                    development_end,
+                    f"Alleen {sport_label(sport).lower()}." if sport else "Alle sporten samen.",
+                ),
                 volume_comparison(loads, current_window, previous_windows),
                 week_volume_view(
                     start,
@@ -4337,8 +4528,10 @@ class Handler(BaseHTTPRequestHandler):
                     running_totals(rows)[0],
                     partial=start <= today < end,
                 )
-                if period == "week"
+                if period == "week" and sport in {"", "running"}
                 else "",
+                sport=sport,
+                sports=sports,
             )
         )
 
