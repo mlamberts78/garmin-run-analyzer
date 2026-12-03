@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import parse_qs
 
 from .config import AppError
+from .dashboard_language import language
 from .planner_events import event_context
 from .planner_preferences import rule_for_day
 from .planner_reconciliation import reconciliation_status
@@ -41,6 +42,7 @@ from .web_components import (
     per_km,
     table,
     text,
+    verbatim,
 )
 from .workout_completion import compare_period
 from .workout_model import Repeat, Step, StructuredWorkout, local_day, parse_model, workout_summary
@@ -55,6 +57,10 @@ CLASSIFICATIONS = {
     "interval": "Intervallen",
     "race": "Wedstrijd",
     "other": "Overig",
+}
+WEEKDAYS_SHORT = {
+    "nl": ("Ma", "Di", "Wo", "Do", "Vr", "Za", "Zo"),
+    "en": ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"),
 }
 KINDS = {
     "warmup": "Inlopen",
@@ -127,7 +133,7 @@ def next_event_panel(service: WorkoutManager) -> str:
         items.append(("Primair in Garmin", primary))
     content = "".join(
         f'<div class="event-summary"><p class="label">{label}</p>'
-        f'<p class="event-name"><a href="{href("/planner/events", id=item["event_id"])}">{text(item["name"])}</a></p>'
+        f'<p class="event-name"><a href="{href("/planner/events", id=item["event_id"])}">{verbatim(item["name"])}</a></p>'
         f'<p class="muted">{event_facts(item)}</p><p>{event_goal_label(item)}</p></div>'
         for label, item in items
     )
@@ -173,7 +179,7 @@ def today_item(
     targets = workout_targets(workout)
     return (
         f'<li class="today-item workout-{workout.classification} entry-{status}">'
-        f'<a class="today-name" href="{details}">{text(name)}</a>{status_label(status, label)}'
+        f'<a class="today-name" href="{details}">{verbatim(name)}</a>{status_label(status, label)}'
         f'<p class="muted">{" · ".join(facts)}</p>'
         + (f"<p>Doel {targets}</p>" if targets else "")
         + (f"<p>{activity}</p>" if activity else "")
@@ -375,7 +381,7 @@ def workout_view(workout: StructuredWorkout) -> str:
             kind = SPORT_LABELS[workout.sport_type] if step.kind == "run" else KINDS[step.kind]
             rows.append((step_number, kind, value, target_label(step, sport=workout.sport_type)))
     notes = "".join(
-        f'<p class="workout-text">{text(value)}</p>'
+        f'<p class="workout-text">{verbatim(value)}</p>'
         for value in (workout.description, workout.purpose, workout.notes)
         if value
     )
@@ -384,7 +390,7 @@ def workout_view(workout: StructuredWorkout) -> str:
         if diagram
         else ""
     )
-    return f'<section class="panel"><div class="heading"><h2>{text(workout.name)}</h2><span class="pill">{CLASSIFICATIONS[workout.classification]}</span></div>{notes}<p class="insight">{planned_volume(summary)}</p>{bars}{table(("Stap", "Inspanning", "Duur of afstand", "Doel"), rows)}</section>'
+    return f'<section class="panel"><div class="heading"><h2>{verbatim(workout.name)}</h2><span class="pill">{CLASSIFICATIONS[workout.classification]}</span></div>{notes}<p class="insight">{planned_volume(summary)}</p>{bars}{table(("Stap", "Inspanning", "Duur of afstand", "Doel"), rows)}</section>'
 
 
 def comparisons(entries: list[dict[str, Any]], *, activity_id: int | None = None) -> str:
@@ -406,7 +412,7 @@ def comparisons(entries: list[dict[str, Any]], *, activity_id: int | None = None
         rows.append(
             (
                 text(entry["date"]),
-                f'<a href="{href("/planner/workout", id=entry["workout_id"])}">{text(entry["name"])}</a>',
+                f'<a href="{href("/planner/workout", id=entry["workout_id"])}">{verbatim(entry["name"])}</a>',
                 STATES[entry["status"]],
                 planned_volume(entry["planned"]),
                 f"{distance(entry['actual_distance_m'])} · {duration(entry['actual_duration_s'])}"
@@ -574,7 +580,7 @@ def calendar_html(
         card_items.setdefault(day, []).append(
             calendar_entry(
                 status,
-                f'<a href="{details}">{text(entry["name"])}</a>',
+                f'<a href="{details}">{verbatim(entry["name"])}</a>',
                 label,
                 (actual_summary(activity_id) if activity_id is not None else "")
                 or planned_summary(entry["planned"]),
@@ -597,7 +603,7 @@ def calendar_html(
         card_items.setdefault(item["day"], []).append(
             calendar_entry(
                 status,
-                f'<a href="{details}">{text(workout.name)}</a>',
+                f'<a href="{details}">{verbatim(workout.name)}</a>',
                 label,
                 (actual_summary(activity_id) if activity_id is not None else "")
                 or planned_summary(workout_summary(workout)),
@@ -613,7 +619,7 @@ def calendar_html(
         card_items.setdefault(event["date"], []).append(
             calendar_entry(
                 "event",
-                f'<a href="{href("/planner/events", id=event["event_id"])}">{text(event["name"])}</a>',
+                f'<a href="{href("/planner/events", id=event["event_id"])}">{verbatim(event["name"])}</a>',
                 "Primair Garmin-evenement" if event.get("primary") else "Garmin-evenement",
                 " · ".join(
                     part
@@ -650,7 +656,7 @@ def calendar_html(
         card_items.setdefault(entry["date"], []).append(
             calendar_entry(
                 "problem" if moved else "scheduled",
-                f"<strong>{text(entry['name'] or 'Garmin-workout')}</strong>",
+                f"<strong>{verbatim(entry['name'] or 'Garmin-workout')}</strong>",
                 "Verplaatst in Garmin" if moved else "Externe Garmin-workout",
                 compact=compact,
                 title=entry["name"] or "Garmin-workout",
@@ -681,7 +687,7 @@ def calendar_html(
                     card_items.setdefault(day, []).append(
                         calendar_entry(
                             "pending",
-                            f'<a href="{href("/planner/request", id=request["id"])}">{text(entry_name)}</a>',
+                            f'<a href="{href("/planner/request", id=request["id"])}">{verbatim(entry_name)}</a>',
                             STATES[request["state"]],
                             compact=compact,
                             title=entry_name,
@@ -692,7 +698,7 @@ def calendar_html(
     for index in range(days):
         day = start + timedelta(days=index)
         key = day.isoformat()
-        weekday = ("Ma", "Di", "Wo", "Do", "Vr", "Za", "Zo")[day.weekday()]
+        weekday = WEEKDAYS_SHORT[language.get()][day.weekday()]
         local = local_days.get(key)
         rule = rule_for_day(preferences, day)
         local_card = ""
@@ -770,16 +776,14 @@ def calendar_html(
         (item for item in events["upcoming_events"] if item["date"] > end.isoformat()), None
     )
     event_link = (
-        f'<p class="planner-next-event">Volgend evenement · <a href="{href("/planner/events", id=next_event["event_id"])}">{text(next_event["name"])}</a> · {event_facts(next_event, sport=False)}</p>'
+        f'<p class="planner-next-event">Volgend evenement · <a href="{href("/planner/events", id=next_event["event_id"])}">{verbatim(next_event["name"])}</a> · {event_facts(next_event, sport=False)}</p>'
         if next_event
         and not any(item["date"] <= end.isoformat() for item in events["upcoming_events"])
         else ""
     )
     if observation.get("discrepancies"):
         notice += '<p class="message">De Garmin-agenda wijkt af van de planning. <a href="/planner/reconcile">Bekijk de verschillen</a>.</p>'
-    weekdays = "".join(
-        f"<span>{name}</span>" for name in ("Ma", "Di", "Wo", "Do", "Vr", "Za", "Zo")
-    )
+    weekdays = "".join(f"<span>{name}</span>" for name in WEEKDAYS_SHORT[language.get()])
     header = f'<div class="planner-weekdays" aria-hidden="true">{weekdays}</div>' if compact else ""
     return page(f"""<div class="heading"><div><h1>Agenda</h1><p class="planner-period"><strong>{period_name}</strong> <span class="muted">{span}</span></p></div>
 <a class="button" href="/planner/builder">Workout maken</a></div>{controls}{notice}{progress_summary(report, period)}
@@ -945,7 +949,11 @@ def request_html(service: WorkoutManager, identifier: str, csrf: str) -> str:
             workout += table(
                 ("Datum", "Training in de planner", "Notitie"),
                 [
-                    (text(session["date"]), text(session["activity"]), text(session["notes"]))
+                    (
+                        text(session["date"]),
+                        verbatim(session["activity"]),
+                        verbatim(session["notes"]),
+                    )
                     for session in body["other_sessions"]
                 ],
             )
@@ -960,7 +968,7 @@ def request_html(service: WorkoutManager, identifier: str, csrf: str) -> str:
         date_text += table(
             ("Datum", "Garmin-agenda"),
             [
-                (text(entry["date"]), text(entry["name"] or "Workout"))
+                (text(entry["date"]), verbatim(entry["name"] or "Workout"))
                 for entry in advice["calendar_entries"]
             ],
         )
@@ -1023,7 +1031,7 @@ def request_html(service: WorkoutManager, identifier: str, csrf: str) -> str:
             result_rows.append(
                 (
                     text(entry.get("date") or "—"),
-                    text(entry.get("name") or "—"),
+                    verbatim(entry.get("name") or "—"),
                     text(STATES.get(entry.get("status"), entry.get("status"))),
                     text(entry.get("workout_id") or "—"),
                     creation,
@@ -1124,7 +1132,7 @@ def workout_html(
                     item_actions += removal_form(csrf, entry["id"], entry["day"], query)
             occurrences.append((text(entry["day"]), STATES[comparison["status"]], item_actions))
     return page(
-        f'<div class="heading"><h1>{text(workout.name)}</h1><a href="/planner">Naar agenda</a></div>{workout_view(workout)}'
+        f'<div class="heading"><h1>{verbatim(workout.name)}</h1><a href="/planner">Naar agenda</a></div>{workout_view(workout)}'
         f'<section class="panel"><h2>Garmin-workout {ident}</h2><p>Definitie geverifieerd bij publicatie.</p>{actions}</section>'
         f'<section class="panel"><h2>Agendavermeldingen</h2>{table(("Datum", "Status", "Acties"), occurrences)}</section>'
         f'{comparisons(linked)}<details class="panel"><summary>Actiegeschiedenis</summary>{table(("Actie", "Status", "Bron"), audit)}</details>'
@@ -1323,7 +1331,7 @@ def execution_page(service: WorkoutManager, occurrence_id: int | str, csrf: str)
         else "<p>Onvoldoende gegevens om de uitgevoerde stappen betrouwbaar te vergelijken.</p>"
     )
     return page(
-        f'<h1>{text(item["name"])}</h1><section class="panel"><h2>Uitvoering</h2>{candidates}{form}<p>{execution["matched_work_intervals"]} van {execution["planned_work_intervals"]} werkblokken gekoppeld.</p>{summary}</section>',
+        f'<h1>{verbatim(item["name"])}</h1><section class="panel"><h2>Uitvoering</h2>{candidates}{form}<p>{execution["matched_work_intervals"]} van {execution["planned_work_intervals"]} werkblokken gekoppeld.</p>{summary}</section>',
         "Workoutuitvoering",
     )
 
@@ -1397,8 +1405,8 @@ def handle_get(service: WorkoutManager, path: str, raw_query: str, csrf: str) ->
                     )
                     rows.append((label, amount, text(step.get("repetitions") or "—")))
             return page(
-                f"<h1>{text(remote['name'] or 'Garmin-workout')}</h1><p>Garmin-workout {ident} · Alleen bekijken</p>"
-                f'<section class="panel"><p class="workout-text">{text(remote["description"])}</p>{table(("Stap", "Duur of afstand", "Herhalingen"), rows)}</section>'
+                f"<h1>{verbatim(remote['name'] or 'Garmin-workout')}</h1><p>Garmin-workout {ident} · Alleen bekijken</p>"
+                f'<section class="panel"><p class="workout-text">{verbatim(remote["description"])}</p>{table(("Stap", "Duur of afstand", "Herhalingen"), rows)}</section>'
             )
         return workout_html(service, ident, csrf, query)
     if path == "/planner/builder":

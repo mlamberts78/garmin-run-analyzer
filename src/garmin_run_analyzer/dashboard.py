@@ -24,6 +24,7 @@ from markdown_it import MarkdownIt
 from . import workout_web
 from .calendar_feed import CalendarFeed
 from .config import AppError, AthleteProfile, Config
+from .dashboard_language import COOKIE_NAME, language, request_path, select_language, translate_page
 from .health import Cache, calendar_days, needs_health_check, previous_date, read_health_cache
 from .health_data import (
     DATASETS,
@@ -92,7 +93,6 @@ from .util import (
 )
 from .web_components import (
     RUN_NAMES,
-    WEEKDAYS,
     activity_name,
     activity_rate,
     analysis_link,
@@ -112,6 +112,8 @@ from .web_components import (
     running_distribution,
     table,
     text,
+    verbatim,
+    weekday_name,
 )
 from .workout_completion import compare_period
 from .workout_service import WorkoutManager
@@ -576,7 +578,8 @@ def health_value(value: object, unit: str) -> str:
         return "—"
     if unit == "s":
         hours, minutes = divmod(round(value / 60), 60)
-        return f"{hours} u {minutes:02d} min"
+        unit = "h" if language.get() == "en" else "u"
+        return f"{hours} {unit} {minutes:02d} min"
     if unit == "m":
         return distance(value)
     if unit == "score_0_100":
@@ -2757,7 +2760,7 @@ def athlete_dashboard(
     return layout(
         "Dashboard",
         f'''<div class="heading page-intro"><div><h1>Dashboard</h1>
-<p class="muted">{text(WEEKDAYS[today.weekday()].capitalize())} {display_date(today)}</p></div></div>{feedback}
+<p class="muted">{text(weekday_name(today).capitalize())} {display_date(today)}</p></div></div>{feedback}
 {f'<div class="today-grid">{today_view}</div>' if today_view else ""}
 <div class="heading period-heading"><h2>Trainingsperiode</h2><nav class="tabs" aria-label="Dashboardperiode">{tabs}</nav></div>
 <div class="athlete-grid"><section class="panel athlete-training"><div class="heading"><h2>Training</h2><a href="{summary_url(period, anchor)}">Naar training</a></div>{volume}{targets}
@@ -3104,8 +3107,8 @@ def planned_workouts(report: dict[str, Any]) -> str:
     rows = []
     for entry in report["entries"]:
         day = date.fromisoformat(entry["date"])
-        label = f"{WEEKDAYS[day.weekday()]} {display_date(day)}"
-        rows.append((label, text(entry["title"])))
+        label = f"{weekday_name(day)} {display_date(day)}"
+        rows.append((label, verbatim(entry["title"])))
     if not rows and status in {"available", "stale"}:
         notes.append("Garmin heeft voor deze periode niets gepubliceerd.")
     note = f'<p class="muted">{text(" ".join(notes))}</p>' if notes else ""
@@ -3604,7 +3607,7 @@ def chatgpt_analysis_panel(
     path = f"/{'runs' if running else 'activities'}/{analysis['activity_id']}"
     return f"""<section class="panel" id="chatgpt-analysis"><h2>ChatGPT-analyse</h2>
 <p class="muted">Laatst opgeslagen <time datetime="{saved_at}">{text(clock_time(saved_at, zone))}</time></p>
-<div class="chatgpt-analysis-content">{ANALYSIS_MARKDOWN.render(analysis["markdown"])}</div>
+<div class="chatgpt-analysis-content" translate="no">{ANALYSIS_MARKDOWN.render(analysis["markdown"])}</div>
 <form method="post" action="{path}/chatgpt-analysis/remove">
 <input type="hidden" name="csrf" value="{text(csrf)}">
 <button class="secondary" data-confirm="Deze ChatGPT-analyse verwijderen?">Analyse verwijderen</button></form></section>"""
@@ -4128,6 +4131,26 @@ class Dashboard(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     server: Dashboard
 
+    def handle_one_request(self) -> None:
+        token = language.set("nl")
+        path_token = request_path.set("/")
+        self.saved_language: str | None = None
+        try:
+            super().handle_one_request()
+        finally:
+            request_path.reset(path_token)
+            language.reset(token)
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        selected, self.saved_language = select_language(
+            self.path, self.headers.get("Cookie", ""), get=self.command == "GET"
+        )
+        language.set(selected)
+        request_path.set(self.path)
+        return True
+
     def setup(self) -> None:
         self.request.settimeout(5)
         super().setup()
@@ -4143,11 +4166,21 @@ class Handler(BaseHTTPRequestHandler):
         content_type: str = "text/html; charset=utf-8",
         headers: dict[str, str] | None = None,
     ) -> None:
+        html = content_type.startswith("text/html")
         if isinstance(body, str):
+            if html:
+                body = translate_page(body)
             body = body.encode("utf-8")
         self.send_response_only(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if html:
+            self.send_header("Content-Language", language.get())
+            if self.saved_language:
+                self.send_header(
+                    "Set-Cookie",
+                    f"{COOKIE_NAME}={self.saved_language}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly",
+                )
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         # Browsers send a null Origin for form POSTs under no-referrer.

@@ -19,6 +19,7 @@ from .web_components import (
     per_km,
     table,
     text,
+    verbatim,
 )
 from .workout_model import StructuredWorkout, local_day, parse_model, workout_summary
 from .workout_service import WorkoutManager, positive_id
@@ -161,7 +162,9 @@ def preferences_page(service: WorkoutManager, csrf: str, exception_id: str = "")
     for day, label in DAY_LABELS.items():
         rule = configured.get("weekly_days", {}).get(day, {})
         current = (
-            f'<p class="muted">Eerder opgeslagen · {text(legacy[day])}</p>' if day in legacy else ""
+            f'<p class="muted">Eerder opgeslagen · {verbatim(legacy[day])}</p>'
+            if day in legacy
+            else ""
         )
         status, summary = weekday_summary(day, rule, rest_days)
         daily.append(
@@ -347,7 +350,7 @@ def preferences_page(service: WorkoutManager, csrf: str, exception_id: str = "")
                     readable_day(item["start_date"]),
                     readable_day(item["end_date"]),
                     text(EXCEPTION_LABELS.get(item["availability"], item["availability"])),
-                    text(item["reason"]),
+                    verbatim(item["reason"]),
                     f'<a href="{href("/planner/preferences", exception=item["id"])}#beschikbaarheid">Bewerken</a>',
                 )
                 for item in profile["exceptions"]
@@ -438,7 +441,7 @@ def event_card(event: dict[str, Any], service: WorkoutManager) -> str:
     conflict = '<span class="pill">Botst met beschikbaarheid</span>' if rule["blocked"] else ""
     primary = '<span class="pill">Primair in Garmin</span>' if event.get("primary") else ""
     return (
-        f'<article class="planner-event-detail"><h2><a href="{href("/planner/events", id=event["event_id"])}">{text(event["name"])}</a></h2>'
+        f'<article class="planner-event-detail"><h2><a href="{href("/planner/events", id=event["event_id"])}">{verbatim(event["name"])}</a></h2>'
         f'<p class="muted">{event_facts(event)}</p><p>{event_goal_label(event)}</p>{primary}{conflict}</article>'
     )
 
@@ -463,7 +466,7 @@ def events_page(service: WorkoutManager, query: dict[str, list[str]], csrf: str)
         raise AppError("garmin_event_not_found")
     if event:
         items = [event]
-        warning += f"<p>{text(event.get('location') or '')} {text(event.get('start_local_time') or '')}</p>"
+        warning += f"<p>{verbatim(event.get('location') or '')} {text(event.get('start_local_time') or '')}</p>"
         if event["state"] == "removed" or event.get("garmin_status") in {"cancelled", "canceled"}:
             warning += '<p class="message">Dit evenement is verwijderd of geannuleerd in Garmin Connect.</p>'
     cards = (
@@ -509,7 +512,7 @@ def library_page(service: WorkoutManager, query: dict[str, list[str]]) -> str:
                 continue
             workouts.append(
                 (
-                    f'<a href="{href("/planner/workout", id=row["garmin_id"])}">{text(workout.name)}</a>',
+                    f'<a href="{href("/planner/workout", id=row["garmin_id"])}">{verbatim(workout.name)}</a>',
                     SPORT_LABELS[workout.sport_type],
                     "Beheerd",
                 )
@@ -529,7 +532,7 @@ def library_page(service: WorkoutManager, query: dict[str, list[str]]) -> str:
                 continue
             workouts.append(
                 (
-                    f'<a href="{href("/planner/workout", id=workout["workout_id"], live=1)}">{text(workout["name"])}</a>',
+                    f'<a href="{href("/planner/workout", id=workout["workout_id"], live=1)}">{verbatim(workout["name"])}</a>',
                     text(SPORT_LABELS.get(workout["sport"], workout["sport"])),
                     "Extern",
                 )

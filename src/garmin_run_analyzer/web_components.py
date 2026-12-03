@@ -8,6 +8,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .config import AthleteProfile
+from .dashboard_language import language, language_url, translate
 from .intelligence import Distribution, assess_distribution
 from .util import compact
 
@@ -65,6 +66,11 @@ def text(value: object) -> str:
     return escape(str(value))
 
 
+def verbatim(value: object) -> str:
+    escaped = text(value)
+    return f'<span translate="no">{escaped}</span>' if language.get() == "en" else escaped
+
+
 def duration(value: float | None) -> str:
     if value is None:
         return "—"
@@ -74,11 +80,12 @@ def duration(value: float | None) -> str:
 
 
 def format_number(value: float, decimals: int = 0) -> str:
-    return f"{value:,.{decimals}f}".translate(NUMBER_SEPARATORS)
+    formatted = f"{value:,.{decimals}f}"
+    return formatted.translate(NUMBER_SEPARATORS) if language.get() == "nl" else formatted
 
 
 def measure(value: float | None, unit: str, decimals: int = 0) -> str:
-    return "—" if value is None else f"{format_number(value, decimals)} {unit}".rstrip()
+    return "—" if value is None else f"{format_number(value, decimals)} {translate(unit)}".rstrip()
 
 
 def distance(value: float | None) -> str:
@@ -165,14 +172,35 @@ MONTHS = (
     "december",
 )
 WEEKDAYS = ("maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag")
+ENGLISH_MONTHS = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+ENGLISH_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+def weekday_name(day: date) -> str:
+    return (ENGLISH_WEEKDAYS if language.get() == "en" else WEEKDAYS)[day.weekday()]
 
 
 def display_date(day: date) -> str:
-    return f"{day.day} {MONTHS[day.month - 1]} {day.year}"
+    month = ENGLISH_MONTHS if language.get() == "en" else MONTHS
+    return f"{day.day} {month[day.month - 1]} {day.year}"
 
 
 def display_month(day: date) -> str:
-    return f"{MONTHS[day.month - 1].capitalize()} {day.year}"
+    months = ENGLISH_MONTHS if language.get() == "en" else MONTHS
+    return f"{months[day.month - 1].capitalize()} {day.year}"
 
 
 def clock_time(value: str | None, zone: ZoneInfo) -> str:
@@ -255,12 +283,14 @@ def layout(title: str, body: str, *, section: str = "") -> str:
         f'<a href="{href}"{" aria-current=page" if href == section else ""}>{name}</a>'
         for href, name in navigation
     )
+    selected = language.get()
+    alternative, alternative_name = ("en", "English") if selected == "nl" else ("nl", "Nederlands")
     return f"""<!doctype html>
-<html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{text(title)} · Garmin Training Hub</title><link rel="stylesheet" href="/dashboard.css"></head>
+<html lang="{selected}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{text(translate(title))} · Garmin Training Hub</title><link rel="stylesheet" href="/dashboard.css"></head>
 <body><a class="skip" href="#main">Naar de inhoud</a><header class="top"><div class="shell">
 <a class="brand" href="/"><span class="mark" aria-hidden="true">G</span> Garmin Training Hub</a>
-<nav aria-label="Hoofdnavigatie">{links}</nav>
+<nav aria-label="Hoofdnavigatie">{links}<a class="language-switch" href="{text(language_url(alternative))}" lang="{alternative}" hreflang="{alternative}" translate="no">{alternative_name}</a></nav>
 </div></header>
 <main id="main" class="shell">{body}</main><footer class="shell">Gegevens van Garmin. Afgeleide waarden worden lokaal berekend.</footer>
 <script src="/dashboard.js" defer></script></body></html>"""
@@ -274,7 +304,10 @@ def table(headers: tuple[str, ...], rows: Sequence[tuple[str, ...]]) -> str:
 
 def health_chart(label: str, unit: str, data: dict[str, Any], link: str = "") -> str:
     title = f'<a href="{text(link)}">{text(label)}</a>' if link else text(label)
-    chart = text(compact({"label": label, "unit": unit, **data}))
+    chart_data = {"label": translate(label), "unit": translate(unit), **data}
+    if "overlayLabels" in data:
+        chart_data["overlayLabels"] = [translate(item) for item in data["overlayLabels"]]
+    chart = text(compact(chart_data))
     instruction = "Gebruik de pijltjestoetsen om metingen te bekijken."
     if data.get("links"):
         instruction += " Druk op Enter om de gekozen datum te openen."

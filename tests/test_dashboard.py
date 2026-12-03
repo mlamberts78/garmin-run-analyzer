@@ -387,6 +387,64 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
         assert request(server, "/dashboard.css")[0] == 200
 
 
+def test_dashboard_remembers_language_and_preserves_filters(tmp_path, monkeypatch):
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        path = "/health?period=week&date=2026-12-03"
+        status, headers, page = request(server, path + "&lang=en")
+        assert status == 200
+        assert "Content-Language: en" in headers
+        assert "Set-Cookie: gra_language=en;" in headers
+        assert '<html lang="en">' in page
+        assert "<h1>Health and recovery</h1>" in page
+        assert "Week of 30 November 2026" in page
+        assert "Choose period and date" in page
+        assert 'href="/health?period=week&amp;date=2026-12-03&amp;lang=nl"' in page
+
+        english = (("Cookie", "gra_language=en"),)
+        for route, heading in (
+            ("/planner", "Calendar"),
+            ("/activities", "Activities"),
+            ("/summary", "Training"),
+            ("/performance", "Performance"),
+            ("/status", "Status and imports"),
+        ):
+            status, headers, page = request(server, route, request_headers=english)
+            assert status == 200
+            assert f"<h1>{heading}</h1>" in page
+            assert '<html lang="en">' in page and "Set-Cookie:" not in headers
+
+        status, _, page = request(server, "/missing", request_headers=english)
+        assert status == 404 and "<h1>Page not found</h1>" in page
+        _, headers, page = request(server, path + "&lang=nl", request_headers=english)
+        assert '<html lang="nl">' in page and "Set-Cookie: gra_language=nl;" in headers
+        _, headers, page = request(server, path + "&lang=invalid")
+        assert '<html lang="nl">' in page and "Set-Cookie:" not in headers
+
+
+def test_english_activity_localizes_measurements_and_preserves_saved_data(tmp_path, monkeypatch):
+    sample = json.loads(Path("docs/examples/run.json").read_text())
+    run = Run(sample["activity_id"], sample["activity_type"], START, {})
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store:
+            with store.db:
+                store.set_meta("initialized", str(START.timestamp()))
+                store.discover(run, START.timestamp())
+                store.finish(run.id, START.timestamp(), sample)
+            store.export_pending()
+        RunReports(server.config, clock=lambda: START).save_activity_analysis(
+            run.id, "### Gezondheid"
+        )
+        status, _, page = request(server, f"/runs/{run.id}?lang=en")
+        assert status == 200
+        assert "<h2>Measurements</h2>" in page
+        assert 'data-label="Cadence" data-unit="spm"' in page
+        assert "Running dynamics (3 charts)" in page
+        assert "0.36 km" in page
+        assert "<h3>Gezondheid</h3>" in page
+        status, _, payload = request(server, f"/runs/{run.id}.json?lang=en")
+        assert status == 200 and json.loads(payload) == sample
+
+
 def test_dashboard_removes_prompt_editor(tmp_path, monkeypatch):
     with configure(tmp_path, monkeypatch) as server:
         assert "Coaching prompt" not in request(server, "/")[2]

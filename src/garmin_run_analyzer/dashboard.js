@@ -1,5 +1,9 @@
 "use strict";
 
+const english = document.documentElement.lang === "en";
+const dashboardLocale = english ? "en-GB" : "nl-NL";
+const ui = (dutch, englishLabel) => english ? englishLabel : dutch;
+
 for (const button of document.querySelectorAll("button[data-confirm]")) {
   button.form.addEventListener("submit", (event) => {
     if (event.submitter === button && !window.confirm(button.dataset.confirm)) event.preventDefault();
@@ -141,7 +145,7 @@ function clockLabel(seconds) {
 }
 
 function dateTimeFormat(timeZone) {
-  return new Intl.DateTimeFormat("nl-NL", {
+  return new Intl.DateTimeFormat(dashboardLocale, {
     day: "numeric", month: "short", year: "numeric",
     hour: "2-digit", minute: "2-digit", second: "2-digit", timeZoneName: "short", timeZone,
   });
@@ -158,8 +162,10 @@ function showTooltip(canvas, message, x = 0) {
   tooltip.style.left = `${Math.max(0, Math.min(side, width - tooltipWidth))}px`;
 }
 
-const MONTHS_SHORT = ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"];
-const WEEKDAYS_SHORT = ["zo", "ma", "di", "wo", "do", "vr", "za"];
+const MONTHS_SHORT = english
+  ? ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  : ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"];
+const WEEKDAYS_SHORT = english ? ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] : ["zo", "ma", "di", "wo", "do", "vr", "za"];
 const DAY_MS = 86400000;
 
 function isoWeek(ms) {
@@ -242,12 +248,12 @@ function elapsedLabel(seconds, step) {
   if (seconds < 3600 && seconds % 60 === 0) return `${seconds / 60} min`;
   if (seconds < 3600) return `${Math.round(seconds / 60)} min`;
   const minutes = Math.round(seconds / 60);
-  return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")} u`;
+  return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")} ${ui("u", "h")}`;
 }
 
 const chartDialog = document.createElement("dialog");
 chartDialog.className = "chart-dialog";
-chartDialog.innerHTML = '<button type="button" class="secondary chart-close">Sluiten</button>';
+chartDialog.innerHTML = `<button type="button" class="secondary chart-close">${ui("Sluiten", "Close")}</button>`;
 let expandedChart = null;
 let chartCount = 0;
 chartDialog.querySelector(".chart-close").addEventListener("click", () => chartDialog.close());
@@ -267,8 +273,9 @@ function addExpandButton(node, heading) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "secondary chart-expand";
-  button.textContent = "Vergroten";
-  button.setAttribute("aria-label", `${heading.textContent.replace(/\s+/g, " ").trim()} vergroten`);
+  button.textContent = ui("Vergroten", "Enlarge");
+  const title = heading.textContent.replace(/\s+/g, " ").trim();
+  button.setAttribute("aria-label", ui(`${title} vergroten`, `Enlarge ${title}`));
   button.addEventListener("click", () => {
     if (!chartDialog.isConnected) document.body.append(chartDialog);
     const placeholder = document.createComment("expanded chart");
@@ -291,7 +298,7 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
   const specs = Object.fromEntries(tracks.map(({dataset}) => [dataset.track, dataset]));
   const isPace = (track) => specs[track].unit.startsWith("/");
   const formatters = Object.fromEntries(tracks.map(({dataset: {track, decimals}}) => [
-    track, new Intl.NumberFormat("nl-NL", {maximumFractionDigits: Number(decimals)}),
+    track, new Intl.NumberFormat(dashboardLocale, {maximumFractionDigits: Number(decimals)}),
   ]));
   const reading = (track, value) => isPace(track) ? clockLabel(value) : formatters[track].format(value);
   const timestamp = dateTimeFormat(timezone);
@@ -301,7 +308,7 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
   let selected = null;
 
   function label(track, value) {
-    if (value === null) return "niet beschikbaar";
+    if (value === null) return ui("niet beschikbaar", "not available");
     return `${reading(track, value)} ${specs[track].unit}`;
   }
 
@@ -399,9 +406,9 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
     const sample = points.findLast((point) => point[0] <= position);
     const recorded = sample && position < sample[0] + interval;
     const offset = recorded ? sample[0] : position;
-    const when = `${timestamp.format(origin + offset * 1000)} · ${clockLabel(offset)} verstreken`;
+    const when = `${timestamp.format(origin + offset * 1000)} · ${clockLabel(offset)} ${ui("verstreken", "elapsed")}`;
     const track = Number(canvas.dataset.track);
-    const detail = recorded ? `${specs[track].label}: ${label(track, sample[track])}` : "Geen meetpunten";
+    const detail = recorded ? `${specs[track].label}: ${label(track, sample[track])}` : ui("Geen meetpunten", "No readings");
     if (selected !== offset) {
       selected = offset;
       tracks.forEach(draw);
@@ -502,11 +509,12 @@ for (const [chart, data] of healthCharts) {
   const left = 44;
   const rightMargin = 10;
   const steps = Math.max(1, points.length - 1);
-  const date = new Intl.DateTimeFormat("nl-NL", { dateStyle: "medium", timeZone: "UTC" });
+  const date = new Intl.DateTimeFormat(dashboardLocale, { dateStyle: "medium", timeZone: "UTC" });
   const timestamp = timestamps ? dateTimeFormat(timezone) : null;
   const startDay = timestamps ? null : Date.parse(`${start}T00:00:00Z`);
-  const number = new Intl.NumberFormat("nl-NL", { maximumFractionDigits: 2, useGrouping: false });
-  const phases = ["Diepe slaap", "Lichte slaap", "REM-slaap", "Wakker"];
+  const number = new Intl.NumberFormat(dashboardLocale, { maximumFractionDigits: 2, useGrouping: false });
+  const phases = english ? ["Deep sleep", "Light sleep", "REM sleep", "Awake"]
+    : ["Diepe slaap", "Lichte slaap", "REM-slaap", "Wakker"];
   let selected = null;
   let touchSelection = null;
 
@@ -518,7 +526,7 @@ for (const [chart, data] of healthCharts) {
     if (unit === "min/km") return `${clockLabel(value)} /km`;
     if (unit === "h") {
       const minutes = Math.round(value * 60);
-      return `${Math.floor(minutes / 60)} u ${String(minutes % 60).padStart(2, "0")} min`;
+      return `${Math.floor(minutes / 60)} ${ui("u", "h")} ${String(minutes % 60).padStart(2, "0")} min`;
     }
     return unit ? `${number.format(value)} ${unit}` : number.format(value);
   }
@@ -534,7 +542,7 @@ for (const [chart, data] of healthCharts) {
     if (points[index] !== null) {
       values.push(`${label}: ${readingLabel(points[index])}`);
     } else if (group) {
-      values.push(`${label}: Geen meting`);
+      values.push(`${label}: ${ui("Geen meting", "No reading")}`);
     }
     overlays.forEach((series, overlay) => {
       if (series[index] !== null) values.push(`${overlayLabels[overlay]}: ${readingLabel(series[index])}`);
@@ -560,7 +568,7 @@ for (const [chart, data] of healthCharts) {
     context.textAlign = "right";
     const middle = high - low > 0 && (bottom - 10) > 70 ? [(low + high) / 2] : [];
     const range = high - low;
-    const rounded = new Intl.NumberFormat("nl-NL", {
+    const rounded = new Intl.NumberFormat(dashboardLocale, {
       maximumFractionDigits: range >= 10 ? 0 : range >= 1 ? 1 : 2, useGrouping: false,
     });
     for (const tick of readings.length ? new Set([low, ...middle, high]) : []) {
@@ -587,7 +595,7 @@ for (const [chart, data] of healthCharts) {
     }
     if (!readings.length) {
       context.textAlign = "center";
-      context.fillText("Geen metingen in deze periode", (left + right) / 2, bottom / 2);
+      context.fillText(ui("Geen metingen in deze periode", "No readings in this period"), (left + right) / 2, bottom / 2);
     }
 
     context.strokeStyle = "#7994a6";

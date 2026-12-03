@@ -2,20 +2,22 @@
 
 Garmin Training Hub brings your Garmin Connect activities, health trends, and training calendar together in a private dashboard you run on your own server. Use it to compare training weeks, inspect an individual session, or ask ChatGPT Work to analyze a workout alongside recent recovery data.
 
-![Garmin Training Hub dashboard showing weekly training, recovery, and the latest run](docs/screenshots/dashboard.png)
+![Garmin Training Hub dashboard showing weekly training, recovery, and the latest run](docs/screenshots/dashboard-en.png)
 
-The screenshots use synthetic data. The dashboard labels below match the Dutch interface.
+The dashboard opens in Dutch. Select **English** in the header to change languages, or **Nederlands** to switch back. Each browser remembers its choice.
+
+The screenshots use synthetic data. [Dutch dashboard](docs/screenshots/dashboard.png)
 
 ## What you can do
 
 | Open | Use it to |
 | --- | --- |
 | **Dashboard** | Review today's plans, running volume against your recent weeks, recovery signals, and the latest run. |
-| **Activiteiten** (Activities) | Filter by sport and open a run, ride, row, walk, or hike. Inspect recorded laps, charts, and sport-specific measurements such as cycling cadence or rowing pace per 500 m. Running reports can also be downloaded as JSON. |
-| **Training** and **Prestaties** (Training and Performance) | Compare days, weeks, and months by volume, duration, Garmin training load and training effect. Review available heart-rate zone time and running performance trends. |
-| **Gezondheid** (Health) | Browse daily, weekly, monthly, and archived measurements. Open a metric to see its history, including available sleep, HRV, resting heart rate, and body composition. |
-| **Agenda** (Calendar) | With the workout integration enabled, see completed activities, plan sessions, view Garmin events, and open saved analyses. |
-| **Systeem** (System) | See what has synced, check import progress and tunnel status, and request a historical import. |
+| **Activities** | Filter by sport and open a run, ride, row, walk, or hike. Inspect recorded laps, charts, and sport-specific measurements such as cycling cadence or rowing pace per 500 m. Running reports can also be downloaded as JSON. |
+| **Training** and **Performance** | Compare days, weeks, and months by volume, duration, Garmin training load and training effect. Review available heart-rate zone time and running performance trends. |
+| **Health** | Browse daily, weekly, monthly, and archived measurements. Open a metric to see its history, including available sleep, HRV, resting heart rate, and body composition. |
+| **Calendar** | With the workout integration enabled, see completed activities, plan sessions, view Garmin events, and open saved analyses. |
+| **System** | See what has synced, check import progress and tunnel status, and request a historical import. |
 
 ## Install on your server
 
@@ -45,19 +47,23 @@ The first start imports 42 days of activity summaries by default. The database, 
 
 ## After a workout
 
-1. Sync your device with Garmin Connect. The server checks for activities every 15 minutes by default. Choose **Activiteiten → Nu synchroniseren** to request a check sooner.
-2. Open the activity to review the available measurements and charts. Garmin can publish the summary before the FIT recording arrives. A partial report can gain laps and recordings as the server retries. **Systeem → Garmin-imports** shows progress.
-3. For an older archive, use **Systeem → Garmin-imports → 3 jaar importeren** once. The server checks activities and available health history in batches and keeps existing records. In **Gezondheid**, use **Nu bijwerken** to refresh recent health measurements. [History and health details](docs/runbook.md#health-dashboard)
+1. Sync your device with Garmin Connect. The server checks for activities every 15 minutes by default. Choose **Activities → Sync now** to request a check sooner.
+2. Open the activity to review the available measurements and charts. Garmin can publish the summary before the FIT recording arrives. A partial report can gain laps and recordings as the server retries. **System → Garmin imports** shows progress.
+3. For an older archive, use **System → Garmin imports → Import 3 years** once. The server checks activities and available health history in batches and keeps existing records. In **Health**, use **Update now** to refresh recent health measurements. [History and health details](docs/runbook.md#health-dashboard)
 
 ### Example activity
 
-Cycling and rowing show both Garmin training effects when available. Open **Trainingsanalyse → Garmin-zones en diagnose** for recorded time in each heart-rate zone. The analysis uses the sport profile where Garmin provides it and the default profile otherwise.
+Cycling and rowing show both Garmin training effects when available. Open **Training analysis → Garmin zones and diagnostics** for recorded time in each heart-rate zone. The analysis uses the sport profile where Garmin provides it and the default profile otherwise.
 
-![Cycling activity details showing speed, cadence in rpm, power, and a recording timeline](docs/screenshots/cycling-activity.png)
+![Cycling activity details showing speed, cadence in rpm, power, and a recording timeline](docs/screenshots/cycling-activity-en.png)
+
+[Dutch cycling activity](docs/screenshots/cycling-activity.png)
 
 ### Example health overview
 
-![Weekly health view showing recovery, heart rate variability, sleep, and resting heart rate](docs/screenshots/health.png)
+![Weekly health view showing recovery, heart rate variability, sleep, and resting heart rate](docs/screenshots/health-en.png)
+
+[Dutch health overview](docs/screenshots/health.png)
 
 ## Ask ChatGPT Work about your training
 
@@ -67,7 +73,7 @@ Connect the Garmin plugin in the same workspace as your private tunnel, then sel
 - “Compare my recent rides. How did my power and heart rate change?”
 - “How does my recent training load compare with my sleep and recovery?”
 
-The latest-run tool can check Garmin between scheduled polls. ChatGPT presents its interpretation in the conversation and can save the analysis once the activity has been imported locally. Open the activity or its **Analyse** link in the calendar to read the saved result. Asking for a new analysis can replace the saved version. [Saved activity analyses](docs/mcp.md#saved-activity-analyses)
+The latest-run tool can check Garmin between scheduled polls. ChatGPT presents its interpretation in the conversation and can save the analysis once the activity has been imported locally. Open the activity or its **Analysis** link in the calendar to read the saved result. Asking for a new analysis can replace the saved version. [Saved activity analyses](docs/mcp.md#saved-activity-analyses)
 
 ## Manage planned workouts
 
