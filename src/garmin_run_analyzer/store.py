@@ -4,7 +4,7 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -183,6 +183,16 @@ MIGRATIONS = (
     );
     """,
     "ALTER TABLE other_activities ADD COLUMN sport TEXT;",
+    """
+    CREATE TABLE IF NOT EXISTS coaching_updates (
+        period TEXT NOT NULL CHECK(period IN ('week', 'month')),
+        period_start TEXT NOT NULL,
+        markdown TEXT NOT NULL CHECK(length(trim(markdown)) BETWEEN 1 AND 4000),
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (period, period_start)
+    );
+    """,
 )
 
 SUMMARY_ONLY = (
@@ -430,6 +440,33 @@ class Store:
 
     def remove_activity_analysis(self, activity_id: int) -> None:
         self.db.execute("DELETE FROM activity_analyses WHERE activity_id=?", (activity_id,))
+
+    def save_coaching_update(
+        self, period: str, start: date, markdown: str, now: float
+    ) -> sqlite3.Row:
+        row: sqlite3.Row = self.db.execute(
+            """INSERT INTO coaching_updates(period,period_start,markdown,created_at,updated_at)
+               VALUES (?,?,?,?,?)
+               ON CONFLICT(period,period_start) DO UPDATE SET
+               markdown=excluded.markdown, updated_at=max(coaching_updates.updated_at,excluded.updated_at)
+               RETURNING *""",
+            (period, start.isoformat(), markdown, now, now),
+        ).fetchone()
+        return row
+
+    def coaching_update(self, period: str, start: date) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = self.db.execute(
+            "SELECT * FROM coaching_updates WHERE period=? AND period_start=?",
+            (period, start.isoformat()),
+        ).fetchone()
+        return row
+
+    def coaching_updates(self, limit: int) -> list[sqlite3.Row]:
+        return self.db.execute(
+            """SELECT * FROM coaching_updates
+               ORDER BY updated_at DESC, period_start DESC, period LIMIT ?""",
+            (limit,),
+        ).fetchall()
 
     def activity_summary(self, activity_id: int) -> sqlite3.Row | None:
         row: sqlite3.Row | None = self.db.execute(

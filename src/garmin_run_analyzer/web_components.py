@@ -4,15 +4,19 @@ from collections.abc import Iterable, Sequence
 from datetime import date, datetime
 from html import escape
 from itertools import pairwise
+from sqlite3 import Row
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from markdown_it import MarkdownIt
 
 from .config import AthleteProfile
 from .dashboard_language import language, language_url, translate
 from .intelligence import Distribution, assess_distribution
-from .util import compact
+from .util import compact, iso_timestamp
 
 NUMBER_SEPARATORS = str.maketrans(",.", ".,")
+ANALYSIS_MARKDOWN = MarkdownIt("js-default").disable(["link", "autolink", "image"])
 
 
 ZONE_NAMES = ("Herstel", "Duur", "Tempo", "Drempel", "Hoge intensiteit")
@@ -208,6 +212,23 @@ def clock_time(value: str | None, zone: ZoneInfo) -> str:
         return "—"
     when = datetime.fromisoformat(value).astimezone(zone)
     return f"{display_date(when.date())}, {when:%H:%M %Z}"
+
+
+def coaching_update_panel(
+    update: Row | None, zone: ZoneInfo, *, calendar_link: bool = False
+) -> str:
+    if update is None:
+        return ""
+    day = datetime.fromtimestamp(update["updated_at"], zone).date()
+    link = ""
+    if calendar_link:
+        url = text(f"/planner?period={update['period']}&date={update['period_start']}")
+        link = f'<a href="{url}">Naar agenda</a>'
+    return f"""<section class="panel coaching-update">
+<div class="heading"><div><h2>Coachupdate</h2>
+<time class="muted" datetime="{iso_timestamp(update["updated_at"])}">{display_date(day)}</time></div>{link}</div>
+<div class="chatgpt-analysis-content" translate="no">{ANALYSIS_MARKDOWN.render(update["markdown"])}</div>
+</section>"""
 
 
 def days_until(days: int) -> str:

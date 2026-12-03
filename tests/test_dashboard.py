@@ -265,6 +265,44 @@ The pacing stayed **steady** and *controlled*.
         assert "#chatgpt-analysis" not in request(server, "/planner?date=2026-10-25")[2]
 
 
+def test_coaching_update_cards_follow_the_selected_calendar_period(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 2, 23, 30, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        assert 'class="panel coaching-update"' not in request(server, "/")[2]
+        assert 'class="panel coaching-update"' not in request(server, "/planner")[2]
+
+        older = RunReports(server.config, clock=lambda: now - timedelta(days=1))
+        older.save_coaching_update("week", "2026-11-25", "Previous week's progress.")
+        older.save_coaching_update("month", "2026-12-01", "December's training focus.")
+        reports = RunReports(server.config, clock=lambda: now)
+        reports.save_coaching_update(
+            "week",
+            "2026-12-03",
+            "**Rustig** on Thursday.\n\n<script>unsafe()</script>\n\n![image](https://example.invalid/x)",
+        )
+
+        status, _, overview = request(server, "/?lang=en")
+        assert status == 200 and "<h2>Coach Update</h2>" in overview
+        assert ">3 December 2026</time>" in overview
+        assert '<a href="/planner?period=week&amp;date=2026-11-30">Go to calendar</a>' in overview
+        assert "<strong>Rustig</strong> on Thursday." in overview
+        assert "&lt;script&gt;unsafe()&lt;/script&gt;" in overview
+        assert "<script>unsafe()" not in overview and "<img" not in overview
+        assert "Previous week's progress." not in overview
+
+        week = request(server, "/planner?period=week&date=2026-11-30")[2]
+        assert week.index("<h2>Coachupdate</h2>") < week.index('class="planner-calendar"')
+        assert "December's training focus." not in week
+        assert 'href="/planner?date=2026-11-29&amp;period=week"' in week
+        previous = request(server, "/planner?date=2026-11-29&period=week")[2]
+        assert "Previous week's progress." in previous and "on Thursday" not in previous
+        month = request(server, "/planner?period=month&date=2026-12-03")[2]
+        assert "December's training focus." in month and "on Thursday" not in month
+        following = request(server, "/planner?period=week&date=2026-12-07")[2]
+        assert 'class="panel coaching-update"' not in following
+
+
 def test_training_shows_upcoming_calendar_entries_on_the_local_network(tmp_path, monkeypatch):
     now = datetime(2026, 12, 1, 13, tzinfo=UTC)
     monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)

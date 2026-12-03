@@ -29,11 +29,12 @@ from .planner_web import (
 )
 from .sports import stored_sport
 from .store import open_store
-from .util import compact
+from .util import calendar_period_start, compact
 from .web_components import (
     activity_metrics,
     activity_name,
     analysis_link,
+    coaching_update_panel,
     display_date,
     display_month,
     distance,
@@ -466,11 +467,7 @@ def calendar_html(
     if period not in {"week", "month"}:
         raise AppError("invalid_workout_calendar_range")
     compact = period == "month"
-    start = (
-        selected - timedelta(days=selected.weekday())
-        if period == "week"
-        else selected.replace(day=1)
-    )
+    start = calendar_period_start(selected, period)
     days = 7 if period == "week" else monthrange(start.year, start.month)[1]
     end = start + timedelta(days=days - 1)
     report = review_period(service, start, end, activity_limit=None)
@@ -486,27 +483,30 @@ def calendar_html(
     analysis_ids: set[int] = set()
     run_ids: set[int] = set()
     measured: dict[int, tuple[str, dict[str, Any]]] = {}
-    if activity_ids and (service.cfg.data / "analyzer.sqlite3").is_file():
+    update = None
+    if (service.cfg.data / "analyzer.sqlite3").is_file():
         with open_store(service.cfg.data) as store:
-            analysis_ids = store.activity_analysis_ids(activity_ids)
-            first = datetime.combine(start, time.min, service.zone).timestamp()
-            last = datetime.combine(end + timedelta(days=1), time.min, service.zone).timestamp()
-            for row in store.activities_between(first, last):
-                measured[row["id"]] = (
-                    stored_sport(row),
-                    json.loads(row["metrics"] or "{}"),
-                )
-                if row["is_run"]:
-                    run_ids.add(row["id"])
-            for activity_id in activity_ids - set(measured):
-                if (run := store.run_state(activity_id)) is not None:
-                    run_ids.add(activity_id)
-                    measured[activity_id] = ("running", json.loads(run["metrics"] or "{}"))
-                elif (other := store.activity_summary(activity_id)) is not None:
-                    measured[activity_id] = (
-                        stored_sport(other),
-                        json.loads(other["metrics"] or "{}"),
+            update = store.coaching_update(period, start)
+            if activity_ids:
+                analysis_ids = store.activity_analysis_ids(activity_ids)
+                first = datetime.combine(start, time.min, service.zone).timestamp()
+                last = datetime.combine(end + timedelta(days=1), time.min, service.zone).timestamp()
+                for row in store.activities_between(first, last):
+                    measured[row["id"]] = (
+                        stored_sport(row),
+                        json.loads(row["metrics"] or "{}"),
                     )
+                    if row["is_run"]:
+                        run_ids.add(row["id"])
+                for activity_id in activity_ids - set(measured):
+                    if (run := store.run_state(activity_id)) is not None:
+                        run_ids.add(activity_id)
+                        measured[activity_id] = ("running", json.loads(run["metrics"] or "{}"))
+                    elif (other := store.activity_summary(activity_id)) is not None:
+                        measured[activity_id] = (
+                            stored_sport(other),
+                            json.loads(other["metrics"] or "{}"),
+                        )
 
     def completion_links(activity_id: int) -> str:
         return activity_links(
@@ -786,7 +786,7 @@ def calendar_html(
     weekdays = "".join(f"<span>{name}</span>" for name in WEEKDAYS_SHORT[language.get()])
     header = f'<div class="planner-weekdays" aria-hidden="true">{weekdays}</div>' if compact else ""
     return page(f"""<div class="heading"><div><h1>Agenda</h1><p class="planner-period"><strong>{period_name}</strong> <span class="muted">{span}</span></p></div>
-<a class="button" href="/planner/builder">Workout maken</a></div>{controls}{notice}{progress_summary(report, period)}
+<a class="button" href="/planner/builder">Workout maken</a></div>{controls}{notice}{coaching_update_panel(update, service.zone)}{progress_summary(report, period)}
 <section class="panel{" planner-month" if compact else ""}" aria-label="Agenda {text(period_name)}">{event_link}{header}<div class="planner-calendar">{"".join(active_days)}</div></section>{period_progress(report)}{comparisons(entries)}
 <details class="panel"><summary>Publicatie en verzoeken</summary>{waiting}</details>""")
 

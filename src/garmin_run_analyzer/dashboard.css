@@ -219,6 +219,9 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .chatgpt-analysis-content blockquote { margin-inline: 0; padding-inline-start: .85rem; border-inline-start: 3px solid var(--border); color: var(--muted); }
 .analysis-shortcut { margin-top: .45rem; }
 #chatgpt-analysis .chatgpt-analysis-content { margin-block: .9rem 1.1rem; }
+.coaching-update .heading { margin-bottom: .65rem; }
+.coaching-update h2 { margin-bottom: .15rem; }
+.coaching-update time { font-size: .85rem; }
 .analysis-link { display: inline-block; margin-inline-start: .2rem; padding: 0 .4rem; border: 1px solid currentColor; border-radius: .3rem; font-size: .75rem; font-weight: 600; line-height: 1.5; text-decoration: none; vertical-align: middle; }
 .analysis-link:hover { background: #203d39; }
 .workout-recovery, .step-recovery, .step-rest { --workout-color: #9dcaff; }

@@ -7,7 +7,7 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from errno import errorcode
 from pathlib import Path
 
@@ -99,6 +99,14 @@ def utcnow() -> datetime:
 
 def iso_timestamp(value: float) -> str:
     return datetime.fromtimestamp(value, UTC).isoformat()
+
+
+def calendar_period_start(day: date, period: str) -> date:
+    if period == "month":
+        return day.replace(day=1)
+    if period == "week":
+        return day - timedelta(days=day.weekday())
+    raise AppError("invalid_calendar_period")
 
 
 def parse_time(value: object) -> datetime:

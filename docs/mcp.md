@@ -51,6 +51,8 @@ Start a new Work conversation, select the Garmin plugin with `@`, and ask it to 
 | `get_training_context` | Uses `activity_id` from a stored activity or a recent live run report. Returns `lookback_days` preceding calendar days (default 7, up to 90), timestamped health observations on the activity's start date, and an analysis availability flag. For other sports it includes the available stored lap and recording intervals, coverage and truncation counts, matched workout laps, and recorded heart-rate zone time. |
 | `save_activity_analysis` | Saves `markdown` (up to 4,000 characters) against an imported `activity_id` and returns persistence status and ISO timestamps. A new analysis replaces the existing text and keeps its original creation timestamp. |
 | `get_activity_analysis` | Returns the stored Markdown, activity ID, creation and update timestamps, and source. Distinguishes an imported activity with no saved analysis from an unknown activity ID. |
+| `save_coaching_update` | Saves up to 4,000 characters of Markdown for a local calendar `week` or `month`. Supply `period`, any `date` in the period, and `markdown`. Saving again for the same period replaces its message and preserves its creation time. |
+| `get_coaching_updates` | Returns the latest update by default, or up to 20 with `limit`, newest update first. Supply both `period` and `date` to retrieve one specific period. Each result includes the period start, Markdown, and ISO creation and update timestamps. |
 | `list_planned_workouts` | Reads Garmin Connect calendar titles and dates for `days` local calendar days starting today (default 7, up to 30). Returns the last successful fetch time and calendar status. Requires `GARMIN_CALENDAR_URL`. [Calendar setup](runbook.md#upcoming-garmin-workouts) |
 
 Heart-rate zone time for cycling and rowing uses the Garmin profile recorded with the local analysis. It uses Garmin's default profile when a sport profile is unavailable. The six time values start with time below zone 1, followed by zones 1 to 5. The zone result is `null` when a usable profile or recording is unavailable.
@@ -64,6 +66,17 @@ Ask your question in ChatGPT with the plugin enabled. The server includes guidan
 After updating, refresh the existing Garmin connection as described above so ChatGPT discovers both activity analysis tools. Ask ChatGPT to analyze a run or another imported activity. After presenting its analysis, ChatGPT can save it to the same activity in Run Analyzer. If the activity is only available as a live report, wait for the local import or use **Nu synchroniseren** before saving.
 
 Open the activity from the calendar or activity list to read or remove its saved analysis. The calendar indicates availability without showing the analysis itself. The text is stored in the local SQLite database and expires with the activity under the existing retention policy. The activity page renders the supported Markdown formatting and treats raw HTML, links, and images as text.
+
+## Coaching updates for training schedules
+
+Refresh the Garmin connection after upgrading and check that both coaching update tools appear. Use the same workflow in a conversation or in a scheduled Work task that has the Garmin plugin and authorization to publish workouts and save updates. [ChatGPT scheduled tasks](https://learn.chatgpt.com/docs/automations#manage-scheduled-tasks-on-the-web)
+
+1. Review recent training progress, fitness, recovery, and upcoming Garmin race goals. Use `get_coaching_context` and the existing activity and health tools.
+2. Create and publish the requested weekly or monthly schedule with the existing workout tools. Continue any in-progress batches.
+3. Check the batch result with `get_workout_operation` when needed and confirm the calendar with `get_scheduled_workouts`. Identify the workouts confirmed in Garmin, local-only sessions, and any skipped, failed or unverified workouts.
+4. Call `save_coaching_update` once for the scheduled period. In about 100–150 words, or less when little has changed, summarize progress, recovery, race goals, the actual planned focus and volume, and why you made meaningful adjustments. Report any gaps in publication so the message describes what is on the calendar.
+
+The dashboard shows the latest update and links to its week or month in **Calendar**. Use **Previous** and **Next** in the calendar to see updates for other periods. Weeks start on Monday and months on the first day. ChatGPT writes the message. The hub stores it locally and renders it using the same Markdown rules as saved activity analyses.
 
 ## Daily health and recovery
 

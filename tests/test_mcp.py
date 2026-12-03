@@ -189,7 +189,7 @@ def test_concurrent_latest_calls_share_the_live_result(tmp_path, monkeypatch):
 
 def test_activity_analysis_migrates_existing_database_and_persists_across_restarts(tmp_path):
     with sqlite3.connect(tmp_path / "analyzer.sqlite3") as db:
-        for version, migration in enumerate(MIGRATIONS[:-1], 1):
+        for version, migration in enumerate(MIGRATIONS[:12], 1):
             db.executescript(migration)
             db.execute(f"PRAGMA user_version={version}")
         old_store = Store(db, tmp_path / "exports")
@@ -221,6 +221,42 @@ def test_activity_analysis_migrates_existing_database_and_persists_across_restar
         assert store.meta("initialized") == str(NOW.timestamp())
         assert store.run_state(123)["kind"] == "running"
     assert restarted.get_activity_analysis(123)["markdown"] == "**Updated** analysis."
+
+
+def test_coaching_updates_migrate_and_replace_only_the_matching_period(tmp_path):
+    with sqlite3.connect(tmp_path / "analyzer.sqlite3") as db:
+        for version, migration in enumerate(MIGRATIONS[:13], 1):
+            db.executescript(migration)
+            db.execute(f"PRAGMA user_version={version}")
+        db.row_factory = sqlite3.Row
+        Store(db, tmp_path / "exports").save_activity_analysis(
+            123, "Saved activity", NOW.timestamp()
+        )
+    db.close()
+    config = Config(data=tmp_path)
+    reports = RunReports(config, clock=lambda: NOW)
+    week = reports.save_coaching_update("week", "2026-11-05", "Initial weekly update")
+    assert week["period_start"] == "2026-11-02"
+    month = reports.save_coaching_update("month", "2026-11-05", "Monthly update")
+    assert month["period_start"] == "2026-11-01"
+    reports.save_coaching_update("week", "2026-11-01", "Previous weekly update")
+
+    restarted = RunReports(config, clock=lambda: NOW + timedelta(hours=1))
+    revised = restarted.save_coaching_update("week", "2026-11-08", "Revised weekly update")
+    assert revised == week | {"updated_at": (NOW + timedelta(hours=1)).isoformat()}
+    updates = restarted.get_coaching_updates(limit=10)["updates"]
+    assert len(updates) == 3
+    assert updates[0]["markdown"] == "Revised weekly update"
+    assert [row["markdown"] for row in updates[1:]] == ["Monthly update", "Previous weekly update"]
+    assert restarted.get_coaching_updates(period="week", day="2026-11-01")["updates"] == [
+        updates[2]
+    ]
+    assert restarted.get_coaching_updates(period="month", day="2026-11-30")["updates"] == [
+        updates[1]
+    ]
+    with open_store(tmp_path) as store:
+        assert store.activity_analysis(123)["markdown"] == "Saved activity"
+        assert store.db.execute("SELECT COUNT(*) FROM workout_requests").fetchone()[0] == 0
 
 
 def test_saved_chatgpt_analysis_expires_with_its_activity(tmp_path):
@@ -286,6 +322,9 @@ def test_streamable_http_requires_token_and_exposes_activity_analysis_tools(tmp_
             ):
                 initialization = await session.initialize()
                 assert "Label cached results" in initialization.instructions
+                assert "verify the outcome before calling save_coaching_update" in (
+                    initialization.instructions
+                )
                 tools = (await session.list_tools()).tools
                 assert {tool.name for tool in tools} == {
                     "get_latest_run",
@@ -294,6 +333,8 @@ def test_streamable_http_requires_token_and_exposes_activity_analysis_tools(tmp_
                     "get_run",
                     "save_activity_analysis",
                     "get_activity_analysis",
+                    "save_coaching_update",
+                    "get_coaching_updates",
                     "get_daily_health",
                     "get_health_history",
                     "get_recovery_status",
@@ -303,9 +344,31 @@ def test_streamable_http_requires_token_and_exposes_activity_analysis_tools(tmp_
                 }
                 for tool in tools:
                     assert tool.annotations is not None
-                    assert tool.annotations.readOnlyHint is (tool.name != "save_activity_analysis")
+                    assert tool.annotations.readOnlyHint is (
+                        tool.name not in {"save_activity_analysis", "save_coaching_update"}
+                    )
                 status = await session.call_tool("get_workout_management_status", {})
                 assert status.structuredContent["enabled"] is False
+                empty = await session.call_tool("get_coaching_updates", {})
+                assert empty.structuredContent == {"updates": []}
+                incomplete = await session.call_tool("get_coaching_updates", {"period": "week"})
+                assert incomplete.structuredContent["warnings"] == ["invalid_coaching_period"]
+                inputs = {"period": "week", "date": "2026-11-05", "markdown": "Easy volume first."}
+                blank = await session.call_tool("save_coaching_update", inputs | {"markdown": " "})
+                assert blank.structuredContent["warnings"] == ["invalid_coaching_update"]
+                invalid = await session.call_tool(
+                    "save_coaching_update", inputs | {"period": "day"}
+                )
+                assert invalid.isError
+                saved = await session.call_tool("save_coaching_update", inputs)
+                assert saved.structuredContent["status"] == "saved"
+                assert saved.structuredContent["period_start"] == "2026-11-02"
+                read_back = await session.call_tool("get_coaching_updates", {})
+                assert read_back.structuredContent["updates"][0]["markdown"] == inputs["markdown"]
+                missing = await session.call_tool(
+                    "get_coaching_updates", {"period": "month", "date": "2026-11-05"}
+                )
+                assert missing.structuredContent == {"updates": []}
                 assert (await session.call_tool("list_planned_workouts", {"days": 31})).isError
                 plan = (
                     await session.call_tool("list_planned_workouts", {"days": 7})

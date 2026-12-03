@@ -19,8 +19,6 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
-from markdown_it import MarkdownIt
-
 from . import workout_web
 from .calendar_feed import CalendarFeed
 from .config import AppError, AthleteProfile, Config
@@ -92,12 +90,14 @@ from .util import (
     zone_request_path,
 )
 from .web_components import (
+    ANALYSIS_MARKDOWN,
     RUN_NAMES,
     activity_name,
     activity_rate,
     analysis_link,
     chart_series,
     clock_time,
+    coaching_update_panel,
     display_date,
     display_month,
     distance,
@@ -146,7 +146,6 @@ ANALYSIS_PATH = re.compile(r"/(runs|activities)/([1-9][0-9]{0,18})/analysis")
 REMOVE_CHATGPT_ANALYSIS_PATH = re.compile(
     r"/(runs|activities)/([1-9][0-9]{0,18})/chatgpt-analysis/remove"
 )
-ANALYSIS_MARKDOWN = MarkdownIt("js-default").disable(["link", "autolink", "image"])
 WEEK_PATH = re.compile(r"/weeks/([0-9]{4}-[0-9]{2}-[0-9]{2})")
 CALENDAR_PERIODS = ("day", "week", "month")
 ROLLING_PERIODS = {"rolling7": 7, "rolling28": 28, "weeks12": 84}
@@ -2666,6 +2665,7 @@ def athlete_dashboard(
     rows: list[sqlite3.Row] = []
     daily: dict[date, dict[str, Any]] = {}
     latest = None
+    update = None
     if (config.data / "analyzer.sqlite3").is_file():
         with open_store(config.data) as store:
             rows = store.activities_between(
@@ -2676,6 +2676,7 @@ def athlete_dashboard(
             )
             latest = store.latest_run_state()
             latest_analysis = store.training_analysis(latest["id"]) if latest else None
+            update = next(iter(store.coaching_updates(1)), None)
     else:
         latest_analysis = None
     current = [
@@ -2762,6 +2763,7 @@ def athlete_dashboard(
         f'''<div class="heading page-intro"><div><h1>Dashboard</h1>
 <p class="muted">{text(weekday_name(today).capitalize())} {display_date(today)}</p></div></div>{feedback}
 {f'<div class="today-grid">{today_view}</div>' if today_view else ""}
+{coaching_update_panel(update, zone, calendar_link=True)}
 <div class="heading period-heading"><h2>Trainingsperiode</h2><nav class="tabs" aria-label="Dashboardperiode">{tabs}</nav></div>
 <div class="athlete-grid"><section class="panel athlete-training"><div class="heading"><h2>Training</h2><a href="{summary_url(period, anchor)}">Naar training</a></div>{volume}{targets}
 <h3>Trainingsintensiteit</h3>{intensity}</section>
