@@ -158,6 +158,130 @@ function showTooltip(canvas, message, x = 0) {
   tooltip.style.left = `${Math.max(0, Math.min(side, width - tooltipWidth))}px`;
 }
 
+const MONTHS_SHORT = ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"];
+const WEEKDAYS_SHORT = ["zo", "ma", "di", "wo", "do", "vr", "za"];
+const DAY_MS = 86400000;
+
+function isoWeek(ms) {
+  const thursday = new Date(ms);
+  thursday.setUTCDate(thursday.getUTCDate() + 3 - ((thursday.getUTCDay() + 6) % 7));
+  return Math.floor((thursday - Date.UTC(thursday.getUTCFullYear(), 0, 1)) / (7 * DAY_MS)) + 1;
+}
+
+function monthLabel(ms, withYear) {
+  const day = new Date(ms);
+  return withYear ? `${MONTHS_SHORT[day.getUTCMonth()]} ${day.getUTCFullYear()}` : MONTHS_SHORT[day.getUTCMonth()];
+}
+
+function strideFor(count, capacity, options = [1, 2, 3, 4, 6, 8, 12, 13, 26, 52]) {
+  return options.find((stride) => Math.ceil(count / stride) <= capacity) ?? options.at(-1);
+}
+
+// Calendar ticks for daily or weekly series: { index, main, sub } with UTC day timestamps.
+function dateTicks(days, capacity) {
+  if (!days.length) return [];
+  const gaps = days.slice(1).map((day, index) => (day - days[index]) / DAY_MS).sort((a, b) => a - b);
+  const weekly = gaps.length > 0 && gaps[Math.floor(gaps.length / 2)] >= 6;
+  const span = (days.at(-1) - days[0]) / DAY_MS;
+  let candidates;
+  let showSub = "change";
+  if (weekly) {
+    candidates = days.map((day, index) => ({ index, day, main: `wk ${isoWeek(day)}`, sub: monthLabel(day) }));
+  } else if (span <= 14) {
+    candidates = days.map((day, index) => {
+      const value = new Date(day);
+      return { index, day, main: `${WEEKDAYS_SHORT[value.getUTCDay()]} ${value.getUTCDate()}`, sub: monthLabel(day) };
+    });
+  } else if (span <= 120) {
+    showSub = "always";
+    candidates = days.flatMap((day, index) => new Date(day).getUTCDay() === 1
+      ? [{ index, day, main: `wk ${isoWeek(day)}`, sub: `${new Date(day).getUTCDate()} ${monthLabel(day)}` }]
+      : []);
+  } else {
+    candidates = days.flatMap((day, index) => {
+      const value = new Date(day);
+      return value.getUTCDate() === 1 ? [{ index, day, main: monthLabel(day), sub: String(value.getUTCFullYear()) }] : [];
+    });
+    const stride = strideFor(candidates.length, capacity, [1, 2, 3, 6, 12]);
+    return candidates
+      .filter((tick) => new Date(tick.day).getUTCMonth() % stride === 0)
+      .map((tick, position, kept) => ({
+        ...tick,
+        sub: position === 0 || new Date(tick.day).getUTCMonth() < stride || kept[position - 1].sub !== tick.sub ? tick.sub : "",
+      }));
+  }
+  const stride = strideFor(candidates.length, capacity);
+  const kept = candidates.filter((_, position) => (candidates.length - 1 - position) % stride === 0);
+  return kept.map((tick, position) => ({
+    ...tick,
+    sub: showSub === "always" || position === 0 || kept[position - 1].sub !== tick.sub ? tick.sub : "",
+  }));
+}
+
+// Draws two-line axis labels, keeping them inside the plot and skipping collisions.
+function drawAxisTicks(context, ticks, x, left, right, baseline) {
+  context.textAlign = "center";
+  let previousEnd = -Infinity;
+  for (const tick of ticks) {
+    const widths = [tick.main, tick.sub || ""].map((value) => context.measureText(value).width);
+    const half = Math.max(...widths) / 2;
+    const center = Math.min(Math.max(x(tick.index), left + half), right - half);
+    if (center - half < previousEnd + 6) continue;
+    previousEnd = center + half;
+    context.beginPath();
+    context.moveTo(x(tick.index), baseline);
+    context.lineTo(x(tick.index), baseline + 4);
+    context.stroke();
+    context.fillText(tick.main, center, baseline + 16);
+    if (tick.sub) context.fillText(tick.sub, center, baseline + 29);
+  }
+}
+
+function elapsedLabel(seconds, step) {
+  if (step < 60) return seconds < 60 ? `${Math.round(seconds)} s` : clockLabel(seconds);
+  if (seconds < 3600 && seconds % 60 === 0) return `${seconds / 60} min`;
+  if (seconds < 3600) return `${Math.round(seconds / 60)} min`;
+  const minutes = Math.round(seconds / 60);
+  return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")} u`;
+}
+
+const chartDialog = document.createElement("dialog");
+chartDialog.className = "chart-dialog";
+chartDialog.innerHTML = '<button type="button" class="secondary chart-close">Sluiten</button>';
+let expandedChart = null;
+let chartCount = 0;
+chartDialog.querySelector(".chart-close").addEventListener("click", () => chartDialog.close());
+chartDialog.addEventListener("close", () => {
+  if (!expandedChart) return;
+  const { node, placeholder, button } = expandedChart;
+  expandedChart = null;
+  placeholder.replaceWith(node);
+  node.classList.remove("chart-expanded");
+  button.focus();
+});
+
+function addExpandButton(node, heading) {
+  if (!heading || typeof chartDialog.showModal !== "function") return;
+  chartCount += 1;
+  heading.id ||= `chart-title-${chartCount}`;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "secondary chart-expand";
+  button.textContent = "Vergroten";
+  button.setAttribute("aria-label", `${heading.textContent.replace(/\s+/g, " ").trim()} vergroten`);
+  button.addEventListener("click", () => {
+    if (!chartDialog.isConnected) document.body.append(chartDialog);
+    const placeholder = document.createComment("expanded chart");
+    node.before(placeholder);
+    chartDialog.append(node);
+    node.classList.add("chart-expanded");
+    chartDialog.setAttribute("aria-labelledby", heading.id);
+    expandedChart = { node, placeholder, button };
+    chartDialog.showModal();
+  });
+  node.append(button);
+}
+
 for (const timeline of document.querySelectorAll("[data-timeline]")) {
   const { interval, points, laps, start, timezone, intervals = [] } = JSON.parse(timeline.dataset.timeline);
   const output = timeline.querySelector("output");
@@ -225,11 +349,14 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
       const tick = track === 1 ? clockLabel(value) : String(Math.round(value));
       context.fillText(tick, startX - 7, row + 4);
     }
-    for (let tick = 0; tick <= 4; tick += 1) {
-      const seconds = end * tick / 4;
-      context.textAlign = tick === 0 ? "left" : tick === 4 ? "right" : "center";
-      context.fillText(clockLabel(seconds), x(seconds), bottom + 16);
+    const capacity = Math.max(2, Math.floor(width / 64));
+    const step = [15, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600, 5400, 7200, 10800]
+      .find((value) => end / value <= capacity) ?? 14400;
+    const ticks = [];
+    for (let seconds = 0; seconds <= end; seconds += step) {
+      ticks.push({ index: seconds, main: elapsedLabel(seconds, step), sub: "" });
     }
+    drawAxisTicks(context, ticks, x, startX, startX + width, bottom);
 
     context.strokeStyle = "#657784";
     context.setLineDash([3, 4]);
@@ -329,6 +456,7 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
     });
   }
   timeline.hidden = false;
+  addExpandButton(timeline, timeline.querySelector("h2"));
   new ResizeObserver(() => tracks.forEach(draw)).observe(timeline);
 }
 
@@ -416,7 +544,8 @@ for (const [chart, data] of healthCharts) {
     canvas.width = Math.round(width * scale);
     canvas.height = Math.round(height * scale);
     context.scale(scale, scale);
-    const bottom = height - 24;
+    const intraday = Boolean(timestamps);
+    const bottom = height - (intraday ? 24 : 36);
     const right = width - rightMargin;
     const x = (index) => plotX(index, width);
     const y = (value) => bottom - (bottom - 10) * (value - low + padding) / (high - low + 2 * padding);
@@ -424,17 +553,33 @@ for (const [chart, data] of healthCharts) {
     context.fillStyle = "#aebfcb";
     context.strokeStyle = "#34434f";
     context.textAlign = "right";
-    for (const tick of readings.length ? new Set([low, high]) : []) {
-      context.fillText(unit === "min/km" ? clockLabel(tick) : number.format(tick), left - 5, y(tick) + 4);
+    const middle = high - low > 0 && (bottom - 10) > 70 ? [(low + high) / 2] : [];
+    const range = high - low;
+    const rounded = new Intl.NumberFormat("nl-NL", {
+      maximumFractionDigits: range >= 10 ? 0 : range >= 1 ? 1 : 2, useGrouping: false,
+    });
+    for (const tick of readings.length ? new Set([low, ...middle, high]) : []) {
+      const format = middle.includes(tick) ? rounded : number;
+      context.fillText(unit === "min/km" ? clockLabel(tick) : format.format(tick), left - 5, y(tick) + 4);
       context.beginPath();
       context.moveTo(left, y(tick));
       context.lineTo(right, y(tick));
       context.stroke();
     }
-    context.textAlign = "left";
-    context.fillText(start.length === 10 ? `${start.slice(8)}-${start.slice(5, 7)}` : start, left, height - 6);
-    context.textAlign = "right";
-    context.fillText(end.length === 10 ? `${end.slice(8)}-${end.slice(5, 7)}` : end, right, height - 6);
+    const capacity = Math.max(2, Math.floor((right - left) / 56));
+    if (intraday) {
+      const hours = strideFor(24, capacity, [1, 2, 3, 4, 6, 12]);
+      const ticks = [];
+      for (let hour = 0; hour <= 24; hour += hours) {
+        ticks.push({ index: steps * hour / 24, main: `${String(hour).padStart(2, "0")}:00`, sub: "" });
+      }
+      drawAxisTicks(context, ticks, x, left, right, bottom);
+    } else {
+      const days = dates.length
+        ? dates.map((value) => Date.parse(value))
+        : points.map((_, index) => startDay + index * DAY_MS);
+      drawAxisTicks(context, dateTicks(days, capacity), x, left, right, bottom);
+    }
     if (!readings.length) {
       context.textAlign = "center";
       context.fillText("Geen metingen in deze periode", (left + right) / 2, bottom / 2);
@@ -575,6 +720,7 @@ for (const [chart, data] of healthCharts) {
   });
 
   chart.hidden = false;
+  addExpandButton(chart, chart.querySelector("h3"));
   draw();
   new ResizeObserver(draw).observe(chart);
 }

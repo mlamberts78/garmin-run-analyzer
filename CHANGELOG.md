@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Label chart axes with week numbers, dates or months that fit the period and let charts open in an enlarged view.
 - Show today's training and the next Garmin event on the dashboard, add calendar statuses, metrics and weekly progress, and surface stored analyses.
 - Move the training calendar to a top-level Agenda menu item and highlight today.
 - Add on-demand sync, weekly totals, run charts, import retries and MCP report activity to the dashboard.
