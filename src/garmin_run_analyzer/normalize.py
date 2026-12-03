@@ -30,6 +30,36 @@ LIMITS: dict[str, tuple[float, float]] = {
     "anaerobic_training_effect": (0, 5),
     "activity_training_load": (0, 100000),
 }
+ACTIVITY_LIMITS: dict[str, tuple[float, float]] = {
+    **LIMITS,
+    "speed_mps": (0, 55),
+    "max_speed_mps": (0, 55),
+    "calories_kcal": (0, 100000),
+    "steps": (0, 1000000),
+    "cycling_cadence_rpm": (0, 255),
+    "max_cycling_cadence_rpm": (0, 255),
+    "stroke_rate_spm": (0, 350),
+    "max_stroke_rate_spm": (0, 350),
+    "stroke_count": (0, 1000000),
+    "distance_per_stroke_m": (0, 30),
+    "normalized_power_w": (0, 5000),
+    "ftp_w": (1, 1500),
+    "intensity_factor": (0, 5),
+    "training_stress_score": (0, 100000),
+    "total_work_kj": (0, 100000),
+    "left_power_balance_pct": (0, 100),
+}
+CYCLING_METRICS = (
+    "cycling_cadence_rpm",
+    "max_cycling_cadence_rpm",
+    "normalized_power_w",
+    "ftp_w",
+    "intensity_factor",
+    "training_stress_score",
+    "total_work_kj",
+    "left_power_balance_pct",
+)
+ROWING_METRICS = ("stroke_rate_spm", "max_stroke_rate_spm", "stroke_count", "distance_per_stroke_m")
 
 COMMON_REST = {
     "activity_training_load": "activityTrainingLoad",
@@ -96,6 +126,13 @@ FIT_RECORD = {
     "vertical_ratio_pct": "vertical_ratio",
 }
 SAMPLE_METRICS = (*FIT_RECORD, "cadence_spm")
+ACTIVITY_SAMPLE_METRICS = (
+    "speed_mps",
+    "heart_rate_bpm",
+    "power_w",
+    "cycling_cadence_rpm",
+    "stroke_rate_spm",
+)
 
 
 def number(value: object, minimum: float, maximum: float) -> float | None:
@@ -109,11 +146,15 @@ def number(value: object, minimum: float, maximum: float) -> float | None:
 
 
 def normalized(
-    values: dict[str, Any], mapping: dict[str, str], factors: dict[str, float]
+    values: dict[str, Any],
+    mapping: dict[str, str],
+    factors: dict[str, float],
+    *,
+    limits: dict[str, tuple[float, float]] = LIMITS,
 ) -> Metrics:
     result: Metrics = {}
     for metric, key in mapping.items():
-        low, high = LIMITS[metric]
+        low, high = limits[metric]
         factor = factors.get(metric, 1.0)
         value = number(values.get(key), low / factor, high / factor)
         if value is not None:
@@ -129,37 +170,44 @@ def rest_metrics(values: dict[str, Any], *, details: bool = False) -> Metrics:
     )
 
 
-def activity_metrics(values: dict[str, Any], *, rowing: bool, details: bool = False) -> Metrics:
-    mapping = REST_DETAIL if details else REST_LIST
-    keys: tuple[str, ...] = (
-        "distance_m",
-        "timer_s",
-        "heart_rate_bpm",
-        "power_w",
-        *TRAINING_METRICS,
-    )
-    if details:
-        keys += (
-            "elapsed_s",
-            "moving_s",
-            "max_heart_rate_bpm",
-            "max_power_w",
-            "elevation_gain_m",
-            "elevation_loss_m",
+def activity_metrics(values: dict[str, Any], *, sport: str, details: bool = False) -> Metrics:
+    rest = REST_DETAIL if details else REST_LIST
+    mapping = {key: rest[key] for key in (*COMMON_REST, "power_w", "aerobic_training_effect")}
+    mapping.update(max_speed_mps="maxSpeed", calories_kcal="calories")
+    factors = {}
+    if sport == "cycling":
+        mapping.update(
+            cycling_cadence_rpm="averageBikeCadence"
+            if details
+            else "averageBikingCadenceInRevPerMinute",
+            max_cycling_cadence_rpm="maxBikeCadence"
+            if details
+            else "maxBikingCadenceInRevPerMinute",
+            normalized_power_w="normalizedPower" if details else "normPower",
+            ftp_w="functionalThresholdPower" if details else "maxFtp",
+            training_stress_score="trainingStressScore",
         )
-    metrics = normalized(
-        values,
-        {key: mapping[key] for key in keys},
-        {},
-    )
-    stroke_key = "averageStrokeCadence" if details else "avgStrokeCadence"
-    rate = number(values.get(stroke_key), 0, 350) if rowing else None
-    if rate is not None:
-        metrics["stroke_rate_spm"] = round(rate, 4)
-    return metrics
+        if details:
+            mapping["total_work_kj"] = "totalWork"
+            factors["total_work_kj"] = 4.184
+        else:
+            mapping["intensity_factor"] = "intensityFactor"
+    elif sport == "rowing":
+        mapping.update(
+            stroke_rate_spm="averageStrokeCadence" if details else "avgStrokeCadence",
+            max_stroke_rate_spm="maxStrokeCadence",
+            stroke_count="totalNumberOfStrokes" if details else "strokes",
+            distance_per_stroke_m="averageStrokeDistance" if details else "avgStrokeDistance",
+        )
+        factors["distance_per_stroke_m"] = 1 if details else 0.01
+    elif sport in {"walking", "hiking"}:
+        mapping.update(steps="steps", cadence_spm=rest["cadence_spm"])
+    return normalized(values, mapping, factors, limits=ACTIVITY_LIMITS)
 
 
-def fit_metrics(values: dict[str, Any], *, summary: bool, running: bool = True) -> Metrics:
+def fit_metrics(
+    values: dict[str, Any], *, summary: bool, running: bool = True, sport: str = "other"
+) -> Metrics:
     mapping = FIT_SUMMARY if summary else FIT_RECORD
     if not running:
         keys = (
@@ -181,21 +229,61 @@ def fit_metrics(values: dict[str, Any], *, summary: bool, running: bool = True) 
             else ("speed_mps", "heart_rate_bpm", "power_w")
         )
         mapping = {key: mapping[key] for key in keys}
-    result = normalized(values, mapping, {"step_length_m": 0.001})
+        if summary:
+            mapping.update(max_speed_mps="enhanced_max_speed", calories_kcal="total_calories")
+            if sport == "cycling":
+                mapping.update(
+                    normalized_power_w="normalized_power",
+                    ftp_w="threshold_power",
+                    intensity_factor="intensity_factor",
+                    training_stress_score="training_stress_score",
+                    total_work_kj="total_work",
+                )
+            elif sport == "rowing":
+                mapping.update(
+                    stroke_count="total_strokes", distance_per_stroke_m="avg_stroke_distance"
+                )
+    limits = LIMITS if running else ACTIVITY_LIMITS
+    result = normalized(
+        values, mapping, {"step_length_m": 0.001, "total_work_kj": 0.001}, limits=limits
+    )
     if "speed_mps" not in result:
-        result.update(normalized(values, {"speed_mps": "avg_speed" if summary else "speed"}, {}))
-    if not running:
+        result.update(
+            normalized(
+                values, {"speed_mps": "avg_speed" if summary else "speed"}, {}, limits=limits
+            )
+        )
+    if not running and summary and "max_speed_mps" not in result:
+        result.update(normalized(values, {"max_speed_mps": "max_speed"}, {}, limits=limits))
+    if not running and summary and sport == "rowing" and "stroke_count" not in result:
+        result.update(normalized(values, {"stroke_count": "total_cycles"}, {}, limits=limits))
+    if not running and summary and sport == "cycling":
+        balance = values.get("left_right_balance")
+        if type(balance) is int and 0 <= balance < 65535:
+            percent = (balance & 0x3FFF) / 100
+            if percent <= 100:
+                result["left_power_balance_pct"] = round(
+                    100 - percent if balance & 0x8000 else percent, 2
+                )
+
+    rate = (
+        "cadence_spm"
+        if running
+        else {"cycling": "cycling_cadence_rpm", "rowing": "stroke_rate_spm"}.get(sport)
+    )
+    if rate is None:
         return result
     # These are native FIT running RPM fields. REST running cadence is already in steps/min.
-    for prefix, metric in (
-        (("avg_", "cadence_spm"), ("max_", "max_cadence_spm"))
-        if summary
-        else (("", "cadence_spm"),)
-    ):
-        cadence = number(values.get(f"{prefix}cadence"), 0, 175)
+    for prefix, metric in (("avg_", rate), ("max_", f"max_{rate}")) if summary else (("", rate),):
+        base = values.get(f"{prefix}cadence")
+        if sport == "rowing" and summary:
+            base = values.get(f"{prefix}paddlesport_cadence", base)
+        cadence = number(base, 0, 175 if running else 254)
         fraction = number(values.get(f"{prefix}fractional_cadence"), 0, 0.9999)
-        if cadence is not None and (steps := (cadence + (fraction or 0)) * 2) <= 350:
-            result[metric] = round(steps, 4)
+        if cadence is not None:
+            value = (cadence + (fraction or 0)) * (2 if running else 1)
+            if value <= limits[metric][1]:
+                result[metric] = round(value, 4)
     return result
 
 

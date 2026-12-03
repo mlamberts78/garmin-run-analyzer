@@ -11,7 +11,8 @@ from typing import Any
 from .config import AppError
 from .garmin import Activity, Run
 from .normalize import TRAINING_METRICS, Metrics
-from .payload import refresh_activity_type
+from .payload import ACTIVITY_METRICS_VERSION, refresh_activity_type
+from .sports import ENRICHED_SPORTS, SPORT_TYPES
 from .util import atomic_write, compact
 
 MIGRATIONS = (
@@ -181,6 +182,7 @@ MIGRATIONS = (
         source TEXT NOT NULL
     );
     """,
+    "ALTER TABLE other_activities ADD COLUMN sport TEXT;",
 )
 
 SUMMARY_ONLY = (
@@ -298,10 +300,10 @@ class Store:
             return False
         fields = (activity.kind, activity.start.timestamp(), compact(activity.metrics))
         cursor = self.db.execute(
-            """INSERT INTO other_activities(kind, started, metrics, id, discovered, next_attempt)
-               VALUES (?, ?, ?, ?, ?, ?)
+            """INSERT INTO other_activities(kind, started, metrics, id, discovered, next_attempt, sport)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO NOTHING""",
-            (*fields, activity.id, now, now if fetch_details else None),
+            (*fields, activity.id, now, now if fetch_details else None, activity.sport),
         )
         if cursor.rowcount == 1:
             return True
@@ -310,12 +312,11 @@ class Store:
                 "SELECT metrics FROM other_activities WHERE id=?", (activity.id,)
             ).fetchone()[0]
         )
-        training = {key: previous[key] for key in TRAINING_METRICS if key in previous}
-        fields = (*fields[:2], compact({**training, **activity.metrics}))
+        fields = (*fields[:2], compact({**previous, **activity.metrics}))
         self.db.execute(
-            """UPDATE other_activities SET kind=?, started=?, metrics=? WHERE id=?
-               AND (kind, started, metrics) != (?, ?, ?)""",
-            (*fields, activity.id, *fields),
+            """UPDATE other_activities SET kind=?, started=?, metrics=?, sport=COALESCE(?, sport)
+               WHERE id=? AND ((kind, started, metrics) != (?, ?, ?) OR (? IS NOT NULL AND sport IS NOT ?))""",
+            (*fields, activity.sport, activity.id, *fields, activity.sport, activity.sport),
         )
         self.fill_training_metrics(activity.id, activity.metrics, running=False)
         return False
@@ -349,12 +350,12 @@ class Store:
                       json_extract(analysis.payload, '$.threshold_power_w') AS threshold_power_w,
                       json_extract(analysis.payload, '$.race') AS race
                FROM (
-                 SELECT id, kind, started, metrics, 1 AS is_run,
+                 SELECT id, kind, started, metrics, 1 AS is_run, 'running' AS sport,
                         json_extract(payload, '$.trend') AS trend,
                         exported=1 AND payload IS NOT NULL AS report_ready FROM activities
                  WHERE kind!='pruned' AND started>=? AND started<?
                  UNION ALL
-                 SELECT id, kind, started, json_patch(metrics, COALESCE(json_extract(payload, '$.metrics'), '{}')), 0, NULL, 1
+                 SELECT id, kind, started, json_patch(metrics, COALESCE(json_extract(payload, '$.metrics'), '{}')), 0, sport, NULL, 1
                  FROM other_activities WHERE started>=? AND started<?
                ) AS sessions LEFT JOIN training_analysis AS analysis ON analysis.activity_id=sessions.id
                ORDER BY sessions.started DESC, sessions.id DESC""",
@@ -454,10 +455,10 @@ class Store:
         priority = ",".join("?" for _ in priority_ids) or "NULL"
         return self.db.execute(
             f"""SELECT * FROM (
-                 SELECT id,kind,started,metrics,details,discovered,attempts,payload,1 AS is_run
+                 SELECT id,kind,started,metrics,details,discovered,attempts,payload,1 AS is_run,'running' AS sport
                  FROM activities WHERE completed IS NULL AND next_attempt<=?
                  UNION ALL
-                 SELECT id,kind,started,metrics,details,discovered,attempts,payload,0 AS is_run
+                 SELECT id,kind,started,metrics,details,discovered,attempts,payload,0 AS is_run,sport
                  FROM other_activities WHERE next_attempt<=?
                ) ORDER BY id IN ({priority}) DESC, is_run DESC, payload IS NOT NULL,
                CASE WHEN is_run AND payload IS NULL THEN started ELSE -started END,id
@@ -536,13 +537,13 @@ class Store:
         kinds: tuple[str, ...] = (),
     ) -> list[sqlite3.Row]:
         entries = f"""SELECT id, kind, started, metrics, json_extract(payload, '$.partial') AS partial,
-                      {SUMMARY_ONLY} AS summary_only, completed IS NULL AS enriching, 1 AS is_run
+                      {SUMMARY_ONLY} AS summary_only, completed IS NULL AS enriching, 1 AS is_run, 'running' AS sport
                       FROM activities WHERE payload IS NOT NULL AND exported=1"""
         if include_other:
             entries += """ UNION ALL SELECT id, kind, started,
                              json_patch(metrics, COALESCE(json_extract(payload, '$.metrics'), '{}')),
                              json_extract(payload, '$.partial'), payload IS NULL,
-                             next_attempt IS NOT NULL, 0
+                             next_attempt IS NOT NULL, 0, sport
                            FROM other_activities"""
         selected = ",".join("?" for _ in kinds) or "NULL"
         return self.db.execute(
@@ -558,10 +559,10 @@ class Store:
     def activity_kinds(self) -> list[sqlite3.Row]:
         """Return every stored activity type with its number of activities."""
         return self.db.execute(
-            """SELECT kind, 1 AS is_run, count(*) AS activities FROM activities
+            """SELECT kind, 1 AS is_run, count(*) AS activities, 'running' AS sport FROM activities
                WHERE kind!='pruned' GROUP BY kind
                UNION ALL
-               SELECT kind, 0, count(*) FROM other_activities GROUP BY kind"""
+               SELECT kind, 0, count(*), max(NULLIF(sport, 'other')) FROM other_activities GROUP BY kind"""
         ).fetchall()
 
     def enrichable_count(self) -> int:
@@ -597,6 +598,21 @@ class Store:
                 (found, now, limit),
             )
             return cursor.rowcount + activities.rowcount
+
+    def queue_sport_enrichment(self, now: float, limit: int) -> int:
+        kinds = sorted({kind for sport in ENRICHED_SPORTS for kind in SPORT_TYPES[sport]})
+        kind_parameters = ",".join("?" for _ in kinds)
+        sport_parameters = ",".join("?" for _ in ENRICHED_SPORTS)
+        with self.db:
+            return self.db.execute(
+                f"""UPDATE other_activities SET next_attempt=?, attempts=0
+                    WHERE id IN (SELECT id FROM other_activities
+                        WHERE payload IS NOT NULL AND next_attempt IS NULL
+                          AND (kind IN ({kind_parameters}) OR sport IN ({sport_parameters}))
+                          AND COALESCE(json_extract(payload, '$.metrics_version'), 0) < ?
+                        ORDER BY started DESC, id DESC LIMIT ?)""",
+                (now, *kinds, *ENRICHED_SPORTS, ACTIVITY_METRICS_VERSION, limit),
+            ).rowcount
 
     def next_analysis(self, now: float) -> sqlite3.Row | None:
         """Return the newest imported activity whose training analysis is due."""

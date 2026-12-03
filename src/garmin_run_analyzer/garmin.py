@@ -32,21 +32,12 @@ from .health_data import (
     normalize_weights,
 )
 from .normalize import Metrics, activity_metrics, number, rest_metrics
+from .sports import activity_sport
 from .training import workout_steps, zone_settings
 from .util import parse_time, utcnow
 
 PAGE_SIZE = 99
 MAX_PAGES = 100
-RUN_TYPES = {
-    "running": "running",
-    "road_running": "road_running",
-    "treadmill_running": "treadmill_running",
-    "track_running": "track_running",
-    "indoor_track_running": "track_running",
-    "trail_running": "trail_running",
-    "virtual_run": "virtual_run",
-}
-ROWING_TYPES = {"rowing", "indoor_rowing"}
 ACTIVITY_KEY = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
@@ -64,6 +55,7 @@ class Activity:
     kind: str
     start: datetime
     metrics: Metrics
+    sport: str | None = None
 
 
 class Source(Protocol):
@@ -273,9 +265,10 @@ class Garmin:
                 if isinstance(key, str) and key not in hierarchy and not refreshed_hierarchy:
                     hierarchy = self._hierarchy(force=True)
                     refreshed_hierarchy = True
-                if not isinstance(key, str) or key not in hierarchy:
+                if not isinstance(key, str) or not ACTIVITY_KEY.fullmatch(key):
                     raise AppError("unknown_activity_type")
-                is_run = key in RUN_TYPES or hierarchy[key] == "running"
+                sport = activity_sport(key, parent=hierarchy.get(key))
+                is_run = sport == "running"
                 when = item.get("startTimeGMT")
                 if when is None:
                     epoch_ms = number(item.get("beginTimestamp"), 0, 253402300799000)
@@ -293,15 +286,14 @@ class Garmin:
                         found.append(
                             Run(
                                 activity_id,
-                                RUN_TYPES.get(key, "running"),
+                                key,
                                 timestamp,
                                 rest_metrics(item),
                             )
                         )
                     else:
-                        kind = key if ACTIVITY_KEY.fullmatch(key) else "other"
-                        metrics = activity_metrics(item, rowing=key in ROWING_TYPES)
-                        found.append(Activity(activity_id, kind, timestamp, metrics))
+                        metrics = activity_metrics(item, sport=sport)
+                        found.append(Activity(activity_id, key, timestamp, metrics, sport))
             offset += len(page)
         raise AppError("activity_page_limit_reached")
 
@@ -322,7 +314,7 @@ class Garmin:
     def details(self, activity_id: int, *, activity_kind: str | None = None) -> Metrics:
         summary, _ = self.activity_fields(activity_id)
         if activity_kind is not None:
-            return activity_metrics(summary, rowing=activity_kind in ROWING_TYPES, details=True)
+            return activity_metrics(summary, sport=activity_sport(activity_kind), details=True)
         return rest_metrics(summary, details=True)
 
     def activity_lactate_threshold(self, activity_id: int) -> float | None:
@@ -445,10 +437,13 @@ def activity_hierarchy(value: object) -> dict[str, str]:
     for key in parents:
         current = key
         visited = {current}
-        while current != "running" and (parent := parents[current]) not in (None, ""):
+        category = None
+        while (parent := parents[current]) not in (None, ""):
+            if category is None and activity_sport(current) != "other":
+                category = current
             if parent in visited or parent not in parents:
                 raise AppError("invalid_activity_hierarchy")
             visited.add(parent)
             current = parent
-        roots[key] = current
+        roots[key] = category or current
     return roots

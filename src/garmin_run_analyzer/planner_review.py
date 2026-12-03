@@ -12,9 +12,9 @@ from .intelligence import aerobic_sample, classify, distribution, running_surfac
 from .planner_events import event_context
 from .planner_preferences import rule_for_day
 from .planner_reconciliation import reconciliation_status
+from .sports import stored_sport
 from .store import Store, open_store
 from .util import iso_timestamp
-from .workout_completion import activity_sport
 from .workout_model import StructuredWorkout, local_day, sport_capabilities, workout_summary
 
 if TYPE_CHECKING:
@@ -150,7 +150,7 @@ def activity_review(
         intensity = []
         activities = []
         for row in records:
-            sport = activity_sport(row["kind"], bool(row["is_run"]))
+            sport = stored_sport(row)
             metrics = json.loads(row["metrics"] or "{}")
             activity = {
                 "activity_id": row["id"],
@@ -159,6 +159,10 @@ def activity_review(
                 "started_at": datetime.fromtimestamp(row["started"], service.zone).isoformat(),
                 "distance_m": metrics.get("distance_m"),
                 "duration_s": metrics.get("timer_s"),
+                "speed_mps": metrics.get("speed_mps"),
+                "heart_rate_bpm": metrics.get("heart_rate_bpm"),
+                "power_w": metrics.get("power_w"),
+                "stroke_rate_spm": metrics.get("stroke_rate_spm"),
                 "training_load": metrics.get("activity_training_load"),
             }
             by_sport.setdefault(sport, []).append(activity)

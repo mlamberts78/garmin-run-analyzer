@@ -26,6 +26,8 @@ from .health_data import (
     weigh_in_time,
 )
 from .normalize import pace, rounded
+from .payload import bounded_activity_report
+from .sports import stored_sport
 from .store import Store, open_store
 from .util import compact, parse_time, process_lock
 
@@ -482,6 +484,8 @@ class HealthReports:
         report = run_result.get("report")
         source = run_result["source"]
         running = report is not None
+        sport = "running"
+        recording = None
         if report:
             start = parse_time(report["start_time"]).astimezone(self.zone)
             kind = report["activity_type"]
@@ -498,11 +502,13 @@ class HealthReports:
                 raise AppError("training_activity_not_found")
             source = "stored"
             running = run is not None
+            sport = stored_sport(row, is_run=running)
             start = datetime.fromtimestamp(row["started"], self.zone)
             kind = row["kind"]
             metrics = json.loads(row["metrics"] or "{}")
             if row["payload"] and not running:
-                metrics = json.loads(row["payload"])["metrics"]
+                recording = bounded_activity_report(json.loads(row["payload"]), 45 * 1024)
+                metrics.update(recording["metrics"])
         started = start.astimezone(UTC)
         elapsed = metrics.get("elapsed_s")
         ended = (
@@ -529,17 +535,39 @@ class HealthReports:
                 store.training_activities(earliest.timestamp(), cutoff.timestamp()) if store else []
             )
             has_analysis = bool(store and store.activity_analysis_ids({activity_id}))
+            execution = store.training_analysis(activity_id) if store and not running else None
         result.update(
             {
                 "activity": {
                     "activity_id": activity_id,
                     "activity_type": kind,
+                    "sport": sport,
                     "source": source,
                     "start_time": start.isoformat(),
                     "end_time": ended.astimezone(self.zone).isoformat() if ended else None,
                     "outcome_metrics": metrics,
                     "activity_analysis_available": has_analysis,
                     "average_pace_s_per_km": pace(metrics.get("speed_mps")) if running else None,
+                    **(
+                        {
+                            "recording": recording,
+                            "recording_status": (
+                                "summary_only"
+                                if recording is None
+                                else "partial"
+                                if recording["partial"]
+                                else "available"
+                            ),
+                            "workout_execution": {
+                                "matched_laps": execution["matched_laps"][:40],
+                                "matched_laps_omitted": max(0, len(execution["matched_laps"]) - 40),
+                            }
+                            if execution and execution.get("matched_laps")
+                            else None,
+                        }
+                        if not running
+                        else {}
+                    ),
                 },
                 "lookback_days": lookback_days,
                 "prior_days": days,

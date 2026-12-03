@@ -17,6 +17,8 @@ def synthetic_fit(
     pauses: bool = False,
     sport: str = "running",
     workout_laps: bool = False,
+    summary_fields: dict | None = None,
+    record_fields: dict | None = None,
 ) -> bytes:
     encoder = Encoder()
     encoder.on_mesg(
@@ -54,6 +56,7 @@ def synthetic_fit(
         }
         if not pauses or n != 50:
             readings["heart_rate"] = 140 if n < seconds / 2 else 150
+        readings.update(record_fields or {})
         encoder.on_mesg(20, readings)
     finish = start + timedelta(seconds=seconds)
     encoder.on_mesg(21, {"timestamp": finish, "event": "timer", "event_type": "stop_all"})
@@ -71,6 +74,7 @@ def synthetic_fit(
         "total_descent": 2,
         "avg_step_length": 1060,
     }
+    summary.update(summary_fields or {})
     if workout_laps:
         split = seconds // 2
         for lap, index in enumerate((0, 0)):
@@ -86,6 +90,11 @@ def synthetic_fit(
                     "avg_heart_rate": 150,
                     "avg_power": 230,
                     "wkt_step_index": index,
+                    **{
+                        key: summary_fields[key]
+                        for key in ("avg_cadence", "avg_fractional_cadence", "avg_speed")
+                        if summary_fields and key in summary_fields
+                    },
                 },
             )
     encoder.on_mesg(19, summary)

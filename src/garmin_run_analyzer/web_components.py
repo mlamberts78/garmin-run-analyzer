@@ -95,7 +95,9 @@ RUN_NAMES = {
     "trail_running": "Trailrun",
     "treadmill_running": "Hardlopen op de loopband",
     "track_running": "Hardlopen op de atletiekbaan",
+    "indoor_track_running": "Hardlopen op een indoorbaan",
     "virtual_run": "Virtueel hardlopen",
+    "ultra_run": "Ultrahardlopen",
 }
 ACTIVITY_NAMES = {
     "walking": "Wandelen",
@@ -103,14 +105,24 @@ ACTIVITY_NAMES = {
     "hiking": "Trektocht",
     "cycling": "Fietsen",
     "road_biking": "Wielrennen",
+    "gravel_cycling": "Gravelfietsen",
     "mountain_biking": "Mountainbiken",
     "indoor_cycling": "Binnen fietsen",
     "virtual_ride": "Virtueel fietsen",
+    "e_bike_fitness": "Elektrisch fietsen",
+    "e_bike_mountain": "Elektrisch mountainbiken",
+    "cyclocross": "Veldrijden",
+    "bmx": "BMX",
+    "downhill_biking": "Downhill mountainbiken",
+    "recumbent_cycling": "Ligfietsen",
+    "track_cycling": "Baanwielrennen",
     "swimming": "Zwemmen",
     "lap_swimming": "Zwembadzwemmen",
     "open_water_swimming": "Openwaterzwemmen",
     "rowing": "Roeien",
     "indoor_rowing": "Binnen roeien",
+    "outdoor_rowing": "Buiten roeien",
+    "speed_walking": "Snelwandelen",
     "strength_training": "Krachttraining",
     "fitness_equipment": "Fitness",
     "indoor_cardio": "Cardiotraining",
@@ -179,6 +191,16 @@ def days_until(days: int) -> str:
     return f"over {days} dagen{weeks}"
 
 
+def activity_rate(speed: float | None, sport: str) -> str:
+    if speed is None or speed < 0.1:
+        return "—"
+    if sport in {"running", "walking", "hiking"}:
+        return per_km(1000 / speed)
+    if sport == "rowing":
+        return f"{duration(500 / speed)} /500 m"
+    return measure(speed * 3.6, "km/u", 1)
+
+
 def activity_metrics(sport: str, metrics: dict[str, Any]) -> list[str]:
     """Return the available summary values for one stored activity, by sport."""
     seconds = metrics.get("timer_s")
@@ -186,22 +208,20 @@ def activity_metrics(sport: str, metrics: dict[str, Any]) -> list[str]:
     speed = metrics.get("speed_mps")
     if speed is None and seconds and metres:
         speed = metres / seconds
-    rate = ""
-    if speed is not None and speed >= 0.1:
-        if sport == "running":
-            rate = per_km(1000 / speed)
-        elif sport == "cycling":
-            rate = measure(speed * 3.6, "km/u", 1)
-        elif sport == "rowing":
-            rate = f"{duration(500 / speed)} /500 m"
     values = (
         [duration(seconds) if seconds else "", distance(metres) if metres else ""]
         if sport == "rowing"
         else [distance(metres) if metres else "", duration(seconds) if seconds else ""]
     )
     heart = metrics.get("heart_rate_bpm")
-    values += [rate, measure(heart, "bpm") if heart else ""]
-    return [value for value in values if value]
+    if sport != "other":
+        values.append(activity_rate(speed, sport))
+    values.append(measure(heart, "bpm") if heart else "")
+    if sport == "cycling":
+        values.append(measure(metrics.get("power_w"), "W"))
+    elif sport == "rowing":
+        values.append(measure(metrics.get("stroke_rate_spm"), "spm"))
+    return [value for value in values if value and value != "—"]
 
 
 def analysis_link(path: str) -> str:

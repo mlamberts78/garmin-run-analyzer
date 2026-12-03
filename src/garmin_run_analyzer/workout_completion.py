@@ -7,19 +7,9 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .config import AppError
+from .sports import stored_sport
 from .store import Store
 from .workout_model import Repeat, Step, StructuredWorkout, expanded, workout_summary
-
-
-def activity_sport(kind: str, is_run: bool) -> str:
-    if is_run:
-        return "running"
-    normalized = kind.casefold()
-    if any(key in normalized for key in ("cycling", "biking", "bicycle")):
-        return "cycling"
-    if "row" in normalized:
-        return "rowing"
-    return "other"
 
 
 def signature(steps: list[Step]) -> list[tuple[str, int | None]]:
@@ -121,7 +111,9 @@ def interval_execution(workout: StructuredWorkout, analysis: dict[str, Any]) -> 
             "pace": lap.get("pace_s_per_km"),
             "heart_rate": lap.get("heart_rate_bpm"),
             "power": lap.get("power_w"),
-            "cadence": lap.get("cadence_spm"),
+            "cadence": lap.get(
+                "cycling_cadence_rpm" if workout.sport_type == "cycling" else "cadence_spm"
+            ),
             "speed": speed * 3.6 if speed is not None else None,
             "rowing_pace": 500 / speed if speed else None,
             "stroke_rate": lap.get("stroke_rate_spm"),
@@ -152,7 +144,8 @@ def interval_execution(workout: StructuredWorkout, analysis: dict[str, Any]) -> 
             "speed_mps": speed,
             "heart_rate_bpm": measured["heart_rate"],
             "power_w": measured["power"],
-            "cadence_spm": measured["cadence"],
+            "cadence_spm": lap.get("cadence_spm"),
+            "cycling_cadence_rpm": lap.get("cycling_cadence_rpm"),
             "stroke_rate_spm": measured["stroke_rate"],
             "end_heart_rate_bpm": end_heart,
             "recovery_heart_rate_drop_bpm": round(before_heart - end_heart, 1)
@@ -220,7 +213,7 @@ def save_association(
         actual = activity or other
         if actual is None:
             raise AppError("training_activity_not_found")
-        sport = activity_sport(actual["kind"], bool(activity))
+        sport = stored_sport(actual, is_run=bool(activity))
         if sport != json.loads(planned["definition"])["sport_type"] and (
             not substitution or not reason.strip()
         ):
@@ -308,7 +301,7 @@ def compare_period(
             for row in actual.get(entry["day"], [])
             if entry["state"] == "published"
             and row["id"] not in reserved
-            and activity_sport(row["kind"], bool(row["is_run"])) == workout.sport_type
+            and stored_sport(row) == workout.sport_type
             and row["report_ready"]
         ]
         explicit = [
@@ -331,7 +324,7 @@ def compare_period(
                 if row["id"] not in known_ids
                 and row["id"] not in reserved
                 and row["report_ready"]
-                and activity_sport(row["kind"], bool(row["is_run"])) == workout.sport_type
+                and stored_sport(row) == workout.sport_type
             )
         inferred = [
             row
@@ -398,7 +391,7 @@ def compare_period(
                 if role != "optional"
                 and entry["id"] not in suppressed
                 and not any(
-                    activity_sport(item["kind"], bool(item["is_run"])) == workout.sport_type
+                    stored_sport(item) == workout.sport_type
                     for item in actual.get(entry["day"], ())
                 )
                 and covered

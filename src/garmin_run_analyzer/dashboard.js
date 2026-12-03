@@ -287,8 +287,9 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
   const output = timeline.querySelector("output");
   const instructions = output.textContent;
   const tracks = Array.from(timeline.querySelectorAll("canvas"));
-  const colors = ["", "#74efbf", "#f4a8ab", "#ffda8f", "#9ebdff"];
-  const names = ["", "Tempo", "Hartslag", "Vermogen", "Hoogte"];
+  const colors = ["", "#74efbf", "#f4a8ab", "#ffda8f", "#9ebdff", "#dfbaff"];
+  const specs = Object.fromEntries(tracks.map(({dataset}) => [dataset.track, dataset]));
+  const isPace = (track) => specs[track].unit.startsWith("/");
   const timestamp = dateTimeFormat(timezone);
   const origin = Date.parse(start);
   const end = points.at(-1)[0] + interval;
@@ -297,8 +298,10 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
 
   function label(track, value) {
     if (value === null) return "niet beschikbaar";
-    if (track === 1) return `${clockLabel(value)} /km`;
-    return `${Math.round(value)} ${["", "", "bpm", "W", "m"][track]}`;
+    const {unit} = specs[track];
+    if (isPace(track)) return `${clockLabel(value)} ${unit}`;
+    const formatted = unit === "km/u" ? value.toLocaleString("nl-NL", {maximumFractionDigits: 1}) : Math.round(value);
+    return `${formatted} ${unit}`;
   }
 
   function draw(canvas) {
@@ -319,13 +322,13 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
     const observed = points.map((point) => point[track]).filter((value) => value !== null);
     const lower = Math.min(...observed);
     const upper = Math.max(...observed);
-    const padding = Math.max(track === 1 ? 5 : 2, (upper - lower) * 0.1);
+    const padding = Math.max(isPace(track) ? 5 : 2, (upper - lower) * 0.1);
     const min = track === 4 ? lower - padding : Math.max(0, lower - padding);
     const max = upper + padding;
     const x = (seconds) => startX + width * seconds / end;
     const y = (value) => {
       const fraction = (value - min) / (max - min);
-      return margin.top + height * (track === 1 ? fraction : 1 - fraction);
+      return margin.top + height * (isPace(track) ? fraction : 1 - fraction);
     };
 
     function line(x1, y1, x2, y2) {
@@ -346,7 +349,7 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
     for (const value of [min, (min + max) / 2, max]) {
       const row = y(value);
       line(startX, row, startX + width, row);
-      const tick = track === 1 ? clockLabel(value) : String(Math.round(value));
+      const tick = isPace(track) ? clockLabel(value) : String(Math.round(value));
       context.fillText(tick, startX - 7, row + 4);
     }
     const capacity = Math.max(2, Math.floor(width / 64));
@@ -396,14 +399,14 @@ for (const timeline of document.querySelectorAll("[data-timeline]")) {
     const offset = recorded ? sample[0] : position;
     const when = `${timestamp.format(origin + offset * 1000)} · ${clockLabel(offset)} verstreken`;
     const track = Number(canvas.dataset.track);
-    const detail = recorded ? `${names[track]}: ${label(track, sample[track])}` : "Geen meetpunten";
+    const detail = recorded ? `${specs[track].label}: ${label(track, sample[track])}` : "Geen meetpunten";
     if (selected !== offset) {
       selected = offset;
       tracks.forEach(draw);
       output.textContent = recorded
         ? `${when} · ${tracks.map((view) => {
           const index = Number(view.dataset.track);
-          return `${names[index]} ${label(index, sample[index])}`;
+          return `${specs[index].label} ${label(index, sample[index])}`;
         }).join(" · ")}`
         : `${when} · ${detail}`;
     }

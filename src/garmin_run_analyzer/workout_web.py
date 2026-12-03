@@ -26,6 +26,7 @@ from .planner_web import (
     preferences_page,
     reconciliation_page,
 )
+from .sports import stored_sport
 from .store import open_store
 from .util import compact
 from .web_components import (
@@ -41,7 +42,7 @@ from .web_components import (
     table,
     text,
 )
-from .workout_completion import activity_sport, compare_period
+from .workout_completion import compare_period
 from .workout_model import Repeat, Step, StructuredWorkout, local_day, parse_model, workout_summary
 from .workout_service import WorkoutManager, positive_id
 
@@ -150,7 +151,7 @@ def next_event_panel(service: WorkoutManager) -> str:
 def workout_targets(workout: StructuredWorkout) -> str:
     labels = list(
         dict.fromkeys(
-            target_label(step)
+            target_label(step, sport=workout.sport_type)
             for item in workout.steps
             for step in (item.steps if isinstance(item, Repeat) else [item])
             if step.kind == "run" and step.target is not None
@@ -322,7 +323,7 @@ def planned_volume(totals: dict[str, Any]) -> str:
     return " · ".join(entries) or "Open duur"
 
 
-def target_label(step: Step) -> str:
+def target_label(step: Step, *, sport: str = "running") -> str:
     if step.target is None:
         return "Vrij"
     low, high = int(step.target.low), int(step.target.high)
@@ -335,7 +336,7 @@ def target_label(step: Step) -> str:
     unit = {
         "heart_rate": "bpm",
         "power": "W",
-        "cadence": "per min",
+        "cadence": "rpm" if sport == "cycling" else "spm",
         "stroke_rate": "slagen/min",
         "speed": "km/u",
     }[step.target.type]
@@ -372,7 +373,7 @@ def workout_view(workout: StructuredWorkout) -> str:
                 else "Lap-knop"
             )
             kind = SPORT_LABELS[workout.sport_type] if step.kind == "run" else KINDS[step.kind]
-            rows.append((step_number, kind, value, target_label(step)))
+            rows.append((step_number, kind, value, target_label(step, sport=workout.sport_type)))
     notes = "".join(
         f'<p class="workout-text">{text(value)}</p>'
         for value in (workout.description, workout.purpose, workout.notes)
@@ -486,7 +487,7 @@ def calendar_html(
             last = datetime.combine(end + timedelta(days=1), time.min, service.zone).timestamp()
             for row in store.activities_between(first, last):
                 measured[row["id"]] = (
-                    activity_sport(row["kind"], bool(row["is_run"])),
+                    stored_sport(row),
                     json.loads(row["metrics"] or "{}"),
                 )
                 if row["is_run"]:
@@ -497,7 +498,7 @@ def calendar_html(
                     measured[activity_id] = ("running", json.loads(run["metrics"] or "{}"))
                 elif (other := store.activity_summary(activity_id)) is not None:
                     measured[activity_id] = (
-                        activity_sport(other["kind"], False),
+                        stored_sport(other),
                         json.loads(other["metrics"] or "{}"),
                     )
 
@@ -1240,7 +1241,7 @@ def builder(
     return page(content)
 
 
-def execution_target(step: Step, average: float | None) -> str:
+def execution_target(step: Step, average: float | None, *, sport: str = "running") -> str:
     if average is None or step.target is None:
         return "—"
     target_type = step.target.type
@@ -1251,7 +1252,7 @@ def execution_target(step: Step, average: float | None) -> str:
     unit = {
         "heart_rate": "bpm",
         "power": "W",
-        "cadence": "/min",
+        "cadence": "rpm" if sport == "cycling" else "spm",
         "stroke_rate": "slagen/min",
         "speed": "km/u",
     }[target_type]
@@ -1299,8 +1300,8 @@ def execution_page(service: WorkoutManager, occurrence_id: int | str, csrf: str)
                 KINDS[step["kind"]],
                 amount,
                 f"{duration(step.get('actual_duration_s'))} · {distance(step.get('actual_distance_m'))}",
-                target_label(planned),
-                execution_target(planned, step.get("actual_target_value")),
+                target_label(planned, sport=item["sport"]),
+                execution_target(planned, step.get("actual_target_value"), sport=item["sport"]),
                 "Binnen bereik"
                 if step.get("target_achieved_by_average") is True
                 else "Buiten bereik"

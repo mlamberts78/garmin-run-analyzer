@@ -23,7 +23,15 @@ from .web_components import (
 from .workout_model import StructuredWorkout, local_day, parse_model, workout_summary
 from .workout_service import WorkoutManager, positive_id
 
-SPORT_LABELS = {"running": "Hardlopen", "cycling": "Fietsen", "rowing": "Roeien", "other": "Overig"}
+SPORT_LABELS = {
+    "running": "Hardlopen",
+    "cycling": "Fietsen",
+    "rowing": "Roeien",
+    "walking": "Wandelen",
+    "hiking": "Trektocht",
+    "swimming": "Zwemmen",
+    "other": "Overig",
+}
 DAY_LABELS: dict[str, str] = dict(
     zip(
         WEEKDAYS,
@@ -529,7 +537,15 @@ def library_page(service: WorkoutManager, query: dict[str, list[str]]) -> str:
     filters = (
         '<form class="controls" method="get" action="/planner/library">'
         + input_field("name", "Naam", name)
-        + options("sport", "Sport", {"": "Alle sporten", **SPORT_LABELS}, sport)
+        + options(
+            "sport",
+            "Sport",
+            {
+                "": "Alle sporten",
+                **{key: SPORT_LABELS[key] for key in ("running", "cycling", "rowing", "other")},
+            },
+            sport,
+        )
         + options(
             "ownership",
             "Beheer",

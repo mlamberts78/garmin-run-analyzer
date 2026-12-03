@@ -15,9 +15,12 @@ from .config import AppError, Config
 from .fit import FitRun
 from .garmin import Activity, Run
 from .normalize import LIMITS, Metrics, pace, rounded
+from .sports import INDOOR_TYPES, activity_sport
+from .training import elevation_bins
 from .util import compact
 
 VERSION = 1
+ACTIVITY_METRICS_VERSION = 1
 
 
 @lru_cache(maxsize=1)
@@ -31,6 +34,11 @@ def validator() -> Draft202012Validator:
 def validate(value: dict[str, Any]) -> None:
     if not validator().is_valid(value):
         raise AppError("invalid_payload_schema")
+
+
+def validate_activity(value: dict[str, Any]) -> None:
+    if not validator().evolve(schema={"$ref": "#/$defs/sportActivity"}).is_valid(value):
+        raise AppError("invalid_activity_payload_schema")
 
 
 def fit_laps(fit: FitRun | None) -> list[dict[str, Any]]:
@@ -54,18 +62,68 @@ def build_activity(
 ) -> dict[str, Any]:
     laps = fit_laps(fit)
     bins = analyze(fit, bin_seconds, None)["series"] if fit else []
+    if fit and fit.elevations and activity.kind not in INDOOR_TYPES:
+        by_offset = {row["offset_s"]: row for row in bins}
+        for offset, height in elevation_bins(fit, bin_seconds).items():
+            index = int(offset)
+            row = by_offset.setdefault(index, {"offset_s": index, "values": {}, "covered_s": {}})
+            row["values"]["elevation_m"] = height
+        bins = [by_offset[offset] for offset in sorted(by_offset)]
     warnings = list(warnings)
     if fit is not None and not (
         any(row["values"] for row in bins) or any(lap["metrics"] for lap in laps)
     ):
         warnings.append("no_fit_records")
-    return {
-        "metrics": {**(fit.summary if fit else {}), **activity.metrics, **details},
+    metrics = {**(fit.summary if fit else {}), **activity.metrics, **details}
+    if fit and "total_work_kj" in fit.summary:
+        metrics["total_work_kj"] = fit.summary["total_work_kj"]
+    if activity.kind in INDOOR_TYPES:
+        for key in ("elevation_gain_m", "elevation_loss_m"):
+            if not metrics.get(key):
+                metrics.pop(key, None)
+    derived = {}
+    if activity_sport(activity.kind, parent=activity.sport) == "rowing":
+        distance = metrics.get("distance_m", 0)
+        speed = metrics.get("speed_mps", 0)
+        if speed < 0.1 and distance > 0 and metrics.get("timer_s", 0) > 0:
+            speed = distance / metrics["timer_s"]
+        if speed >= 0.1:
+            derived["rowing_pace_s_per_500_m"] = rounded(500 / speed)
+        if (
+            "distance_per_stroke_m" not in metrics
+            and distance > 0
+            and metrics.get("stroke_count", 0) > 0
+        ):
+            per_stroke = distance / metrics["stroke_count"]
+            if per_stroke <= 30:
+                derived["distance_per_stroke_m"] = rounded(per_stroke)
+    payload = {
+        "metrics_version": ACTIVITY_METRICS_VERSION,
+        "metrics": metrics,
+        "derived_metrics": derived,
         "partial": fit is None or bool(warnings),
         "warnings": warnings,
         "laps": laps,
         "time_series": {"bin_s": bin_seconds, "bins": bins},
     }
+    return payload
+
+
+def bounded_activity_report(payload: dict[str, Any], limit: int) -> dict[str, Any]:
+    validate_activity(payload)
+    result = payload | {"truncation": {"time_series_bins_omitted": 0, "laps_omitted": 0}}
+    bins = payload["time_series"]["bins"]
+    laps = payload["laps"]
+    stride = 1
+    while len(compact(result).encode("utf-8")) > limit and result["time_series"]["bins"]:
+        stride *= 2
+        kept = bins[::stride] if stride <= len(bins) else []
+        result["time_series"] = payload["time_series"] | {"bins": kept}
+        result["truncation"]["time_series_bins_omitted"] = len(bins) - len(kept)
+    while len(compact(result).encode("utf-8")) > limit and result["laps"]:
+        result["laps"] = result["laps"][: len(result["laps"]) // 2]
+        result["truncation"]["laps_omitted"] = len(laps) - len(result["laps"])
+    return result
 
 
 def build(

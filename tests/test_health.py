@@ -13,6 +13,7 @@ from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Activity, Run
 from garmin_run_analyzer.health import HealthReports, calendar_days, partition_day
 from garmin_run_analyzer.health_data import DATASETS, HISTORY_DATASETS, normalize_health
+from garmin_run_analyzer.mcp_server import RunReports
 from garmin_run_analyzer.store import MIGRATIONS, open_store
 from garmin_run_analyzer.util import process_lock
 
@@ -296,6 +297,53 @@ def test_training_context_separates_measurement_and_cache_time(tmp_path):
     daily = report.get_daily_health(None)["day"]
     unknown_end = partition_day(daily, activity_start, None)
     assert unknown_end["after_end"] == [] and unknown_end["at_or_after_start_end_unknown"]
+
+
+def test_activity_tools_expose_cycling_measurements_and_recording(tmp_path):
+    _, health = setup(tmp_path)
+    ride = Activity(100, "virtual_ride", NOW - timedelta(hours=2), {"distance_m": 20000})
+    with open_store(tmp_path, write=True) as store, store.db:
+        store.discover_activity(ride, NOW.timestamp())
+        store.finish_activity(
+            ride.id,
+            {
+                "metrics": {"cycling_cadence_rpm": 93, "speed_mps": 11},
+                "partial": False,
+                "warnings": [],
+                "laps": [
+                    {
+                        "index": 1,
+                        "offset_s": 0,
+                        "source": "garmin_fit",
+                        "metrics": {"cycling_cadence_rpm": 94},
+                    }
+                ],
+                "time_series": {
+                    "bin_s": 60,
+                    "bins": [
+                        {
+                            "offset_s": 0,
+                            "values": {"cycling_cadence_rpm": 92},
+                            "covered_s": {"cycling_cadence_rpm": 60},
+                        }
+                    ],
+                },
+            },
+            (None, None),
+        )
+        store.save_training_analysis(
+            ride.id, NOW.timestamp(), {"matched_laps": [{"step": 0, "cycling_cadence_rpm": 94}]}
+        )
+    listed = RunReports(Config(data=tmp_path)).list_recent_activities(10, "virtual_ride")[
+        "activities"
+    ][0]
+    assert listed["sport"] == "cycling" and listed["activity_type"] == "virtual_ride"
+    assert listed["cycling_cadence_rpm"] == 93
+    result = health.get_training_context(ride.id, 1)["activity"]
+    assert result["sport"] == "cycling" and result["recording_status"] == "available"
+    assert result["recording"]["laps"][0]["metrics"]["cycling_cadence_rpm"] == 94
+    assert result["recording"]["time_series"]["bins"][0]["values"]["cycling_cadence_rpm"] == 92
+    assert result["workout_execution"]["matched_laps"][0]["cycling_cadence_rpm"] == 94
 
 
 def test_backoff_and_failed_refresh_keep_stale_values_and_share_the_worker_lock(tmp_path):

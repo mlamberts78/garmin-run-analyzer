@@ -18,7 +18,7 @@ from time import monotonic
 from typing import Any
 
 from .config import AppError, Config
-from .normalize import Metrics, fit_metrics, number
+from .normalize import CYCLING_METRICS, ROWING_METRICS, Metrics, fit_metrics, number
 
 MAX_MESSAGES = 100_000
 MAX_LAPS = 2000
@@ -74,7 +74,12 @@ def unpack(data: bytes, limit: int) -> bytes:
 
 
 def parse(
-    data: bytes, config: Config, wait: Callable[[float], None], *, running: bool = True
+    data: bytes,
+    config: Config,
+    wait: Callable[[float], None],
+    *,
+    running: bool = True,
+    sport: str = "other",
 ) -> FitRun:
     if len(data) > config.max_download:
         raise AppError("fit_download_limit")
@@ -89,6 +94,7 @@ def parse(
                 str(config.max_fit),
                 str(config.fit_timeout),
                 "run" if running else "activity",
+                sport,
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -149,14 +155,15 @@ def parse_activity(
     wait: Callable[[float], None],
     *,
     running: bool = True,
+    sport: str = "other",
 ) -> FitRun:
-    fit = parse(data, config, wait, running=running)
+    fit = parse(data, config, wait, running=running, sport=sport)
     if abs(fit.start - expected_start) > 120:
         raise AppError("fit_activity_mismatch")
     return fit
 
 
-def decode(data: bytes, *, running: bool = True) -> FitRun:
+def decode(data: bytes, *, running: bool = True, sport: str = "other") -> FitRun:
     from garmin_fit_sdk import Decoder, Stream
 
     stream = Stream.from_byte_array(bytearray(data))
@@ -164,7 +171,7 @@ def decode(data: bytes, *, running: bool = True) -> FitRun:
     if not decoder.check_integrity():
         raise AppError("fit_invalid")
     stream.seek(0)
-    sessions: list[tuple[float, Metrics, bool]] = []
+    sessions: list[tuple[float, Metrics, str | None]] = []
     laps: list[tuple[float, Metrics]] = []
     lap_step_indexes: list[int | None] = []
     records: list[tuple[float, Metrics]] = []
@@ -182,25 +189,23 @@ def decode(data: bytes, *, running: bool = True) -> FitRun:
             sessions.append(
                 (
                     start,
-                    fit_metrics(message, summary=True, running=running),
-                    message.get("sport") == "running",
+                    fit_metrics(message, summary=True, running=running, sport=sport),
+                    message.get("sport"),
                 )
             )
         elif kind == 19 and (start := timestamp(message.get("start_time"))) is not None:
-            laps.append((start, fit_metrics(message, summary=True, running=running)))
+            laps.append((start, fit_metrics(message, summary=True, running=running, sport=sport)))
             index = message.get("wkt_step_index")
             lap_step_indexes.append(index if type(index) is int and 0 <= index < 4096 else None)
         elif kind == 20 and (when := timestamp(message.get("timestamp"))) is not None:
-            records.append((when, fit_metrics(message, summary=False, running=running)))
-            if (
-                running
-                and (
-                    height := number(
-                        message.get("enhanced_altitude", message.get("altitude")), -500, 9500
-                    )
+            records.append(
+                (when, fit_metrics(message, summary=False, running=running, sport=sport))
+            )
+            if (running or sport in {"cycling", "walking", "hiking"}) and (
+                height := number(
+                    message.get("enhanced_altitude", message.get("altitude")), -500, 9500
                 )
-                is not None
-            ):
+            ) is not None:
                 elevations.append((when, height))
         elif kind == 21:
             when = timestamp(message.get("timestamp"))
@@ -221,9 +226,15 @@ def decode(data: bytes, *, running: bool = True) -> FitRun:
         ):
             raise AppError("fit_resource_limit")
         raise AppError("fit_invalid")
-    if len(sessions) != 1 or (running and not sessions[0][2]):
+    if len(sessions) != 1 or (running and sessions[0][2] != "running"):
         raise AppError("fit_unsupported_session")
-    start, summary, _ = sessions[0]
+    start, summary, recorded_sport = sessions[0]
+    if not running and sport in {"cycling", "rowing"} and recorded_sport != sport:
+        # A mismatched session can still supply generic measurements.
+        sport_fields = CYCLING_METRICS if sport == "cycling" else ROWING_METRICS
+        for metrics in (summary, *(value for _, value in laps), *(value for _, value in records)):
+            for key in sport_fields:
+                metrics.pop(key, None)
     if not all(key in summary for key in ("elapsed_s", "timer_s")):
         raise AppError("fit_invalid")
     return FitRun(start, summary, laps, records, events, workout, lap_step_indexes, elevations)
@@ -233,7 +244,8 @@ if __name__ == "__main__":
     from dataclasses import asdict
 
     limit, timeout = map(int, sys.argv[1:3])
-    running = sys.argv[3:] != ["activity"]
+    running = sys.argv[3] != "activity"
+    sport = sys.argv[4] if len(sys.argv) > 4 else "other"
     if sys.platform.startswith("linux"):
         import resource
 
@@ -245,7 +257,7 @@ if __name__ == "__main__":
             raise AppError("fit_resource_limit")
         print(
             json.dumps(
-                asdict(decode(unpack(raw, limit), running=running)),
+                asdict(decode(unpack(raw, limit), running=running, sport=sport)),
                 separators=(",", ":"),
                 allow_nan=False,
             )

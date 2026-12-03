@@ -14,7 +14,7 @@ import requests
 from conftest import START
 
 from garmin_run_analyzer.config import AppError, Config
-from garmin_run_analyzer.garmin import Garmin, activity_hierarchy, retry_after
+from garmin_run_analyzer.garmin import Activity, Garmin, Run, activity_hierarchy, retry_after
 from garmin_run_analyzer.normalize import fit_metrics
 
 
@@ -591,7 +591,7 @@ def test_paginated_hierarchy_and_documented_shapes(synthetic_key, monkeypatch):
         ("{}", "invalid_activity_page"),
         ("[false]", "invalid_activity_entry"),
         ('[{"activityId":false}]', "invalid_activity_id"),
-        (json.dumps([activity(1, "unknown")]), "unknown_activity_type"),
+        (json.dumps([activity(1, "invalid type key")]), "unknown_activity_type"),
         (
             json.dumps([activity(1, "running"), activity(1, "running")]),
             "unstable_activity_pagination",
@@ -616,6 +616,51 @@ def test_bad_activity_page(synthetic_key, monkeypatch, page, code):
 def test_invalid_hierarchy():
     with pytest.raises(AppError, match="invalid_activity_hierarchy"):
         activity_hierarchy([*HIERARCHY, {"key": "circle", "parent": "circle"}])
+
+
+def test_sport_hierarchy_and_unknown_activity_types_keep_the_original_identifiers(
+    synthetic_key, monkeypatch
+):
+    hierarchy = [
+        *HIERARCHY,
+        {"key": "virtual_ride", "parent": None},
+        {"key": "gravel_cycling", "parent": "cycling"},
+        {"key": "synthetic_bike_variant", "parent": "gravel_cycling"},
+        {"key": "synthetic_run_variant", "parent": "running"},
+        {"key": "indoor_cycling", "parent": "cycling"},
+        {"key": "e_bike_mountain", "parent": "cycling"},
+    ]
+    kinds = (
+        "virtual_ride",
+        "gravel_cycling",
+        "synthetic_bike_variant",
+        "indoor_cycling",
+        "e_bike_mountain",
+        "synthetic_run_variant",
+        "synthetic_unknown",
+    )
+    items = [
+        activity(index, kind) | {"averageBikingCadenceInRevPerMinute": 92, "maxSpeed": 25}
+        for index, kind in enumerate(kinds, 1)
+    ]
+    source, _ = fake_garmin(
+        synthetic_key.parent,
+        monkeypatch,
+        [
+            response(200, jwt(time() + 9999)),
+            response(200, json.dumps(hierarchy)),
+            response(200, json.dumps(items)),
+            response(200, json.dumps(hierarchy)),
+            response(200, "[]"),
+        ],
+    )
+    results = source.list_activities(START, START)
+    assert tuple(row.kind for row in results) == kinds
+    for row in results[:5]:
+        assert isinstance(row, Activity) and row.sport == "cycling"
+        assert row.metrics == {"cycling_cadence_rpm": 92, "max_speed_mps": 25}
+    assert isinstance(results[5], Run)
+    assert isinstance(results[6], Activity) and results[6].sport == "other"
 
 
 def test_invalid_hierarchy_does_not_poison_sdk_cache(synthetic_key, monkeypatch):

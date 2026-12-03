@@ -1485,6 +1485,40 @@ def test_activity_metrics_omit_unavailable_values_and_use_sport_units():
     assert activity_metrics("running", {}) == []
 
 
+def test_sport_detail_charts_and_calendar_use_recorded_units(tmp_path, monkeypatch):
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        started = START
+        with open_store(tmp_path, write=True) as store, store.db:
+            for ident, kind, sport, rate in (
+                (400, "virtual_ride", "cycling", 86),
+                (401, "indoor_rowing", "rowing", 29),
+                (402, "hiking", "hiking", 80),
+            ):
+                activity = Activity(ident, kind, started, {"power_w": 210})
+                record = {"cadence": rate, "fractional_cadence": 0, "enhanced_altitude": 48}
+                fit = decode(
+                    synthetic_fit(sport=sport, record_fields=record), running=False, sport=sport
+                )
+                store.discover_activity(activity, started.timestamp())
+                store.finish_activity(
+                    ident, build_activity(activity, {}, fit, 60, []), (None, None)
+                )
+        cycle = request(server, "/activities/400")[2]
+        assert 'data-label="Snelheid" data-unit="km/u"' in cycle
+        assert 'data-label="Cadans" data-unit="rpm"' in cycle and "86 rpm" in cycle
+        assert "Looppas" not in cycle and 'data-label="Hoogte"' not in cycle
+        row = request(server, "/activities/401")[2]
+        assert 'data-label="Tempo" data-unit="/500 m"' in row
+        assert 'data-label="Slagfrequentie" data-unit="spm"' in row and "29 spm" in row
+        hike = request(server, "/activities/402")[2]
+        assert 'data-label="Tempo" data-unit="/km"' in hike
+        assert 'data-label="Hoogte" data-unit="m"' in hike
+        assert 'data-label="Cadans"' not in hike
+        calendar = request(server, "/planner?date=2026-10-25")[2]
+        assert "Virtueel fietsen" in calendar and "210 W" in calendar and "km/u" in calendar
+        assert "Binnen roeien" in calendar and "/500 m" in calendar
+
+
 def test_activity_pages_show_automatic_analysis_status_and_status_progress(tmp_path, monkeypatch):
     sample = json.loads(Path("docs/examples/run.json").read_text())
     retry_at = utcnow() + timedelta(hours=2)

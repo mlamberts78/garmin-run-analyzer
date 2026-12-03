@@ -17,9 +17,10 @@ from .garmin import Activity, Run, Source, garmin_source
 from .health import HealthReports, LiveSource, previous_date
 from .health_data import DETAIL_DATASETS, HISTORY_DATASETS
 from .normalize import Metrics
-from .payload import build, build_activity
+from .payload import build, build_activity, validate_activity
 from .planner_events import refresh_events
 from .planner_reconciliation import reconcile
+from .sports import INDOOR_TYPES, activity_sport, stored_sport
 from .store import Store
 from .training import (
     elevation_bins,
@@ -75,6 +76,18 @@ def temporary_error(code: str) -> bool:
         "garmin_http_403",
         "garmin_http_408",
     } or code.startswith("garmin_http_5")
+
+
+def activity_from_row(row: sqlite3.Row, *, running: bool) -> Run | Activity:
+    fields = (
+        row["id"],
+        row["kind"],
+        datetime.fromtimestamp(row["started"], UTC),
+        json.loads(row["metrics"] or "{}"),
+    )
+    if running:
+        return Run(*fields)
+    return Activity(*fields, sport=stored_sport(row))
 
 
 class Worker:
@@ -194,6 +207,9 @@ class Worker:
             self.cfg,
             self.wait,
             running=isinstance(activity, Run),
+            sport=activity_sport(activity.kind, parent=activity.sport)
+            if isinstance(activity, Activity)
+            else "running",
         )
 
     def imports(self, now: float, priority_ids: tuple[int, ...] = ()) -> bool:
@@ -203,12 +219,7 @@ class Worker:
         for row in self.store.import_due(now, self.cfg.batch, priority_ids):
             self.wait(0)
             running = bool(row["is_run"])
-            activity = (Run if running else Activity)(
-                row["id"],
-                row["kind"],
-                datetime.fromtimestamp(row["started"], UTC),
-                json.loads(row["metrics"]),
-            )
+            activity = activity_from_row(row, running=running)
             expired = now >= row["discovered"] + self.cfg.grace
             details = json.loads(row["details"]) if row["details"] is not None else None
             fit = None
@@ -224,7 +235,9 @@ class Worker:
                         if running:
                             details, context = self.source.run_details(activity.id)
                         else:
-                            details = self.source.details(activity.id, activity_kind=activity.kind)
+                            details = self.source.details(
+                                activity.id, activity_kind=row["sport"] or activity.kind
+                            )
                             context = {}
                     except AppError as exc:
                         if not expired or exc.status in {401, 403, 429} or exc.retry_after:
@@ -284,9 +297,25 @@ class Worker:
                         failure=failure,
                     )
                 else:
+                    old = json.loads(row["payload"] or "{}")
                     payload = build_activity(
-                        activity, details or {}, fit, self.cfg.bin_seconds, warnings
+                        activity,
+                        {**old.get("metrics", {}), **(details or {})}
+                        if fit is None
+                        else details or {},
+                        fit,
+                        self.cfg.bin_seconds,
+                        warnings,
                     )
+                    payload["metrics"] = old.get("metrics", {}) | payload["metrics"]
+                    if activity.kind in INDOOR_TYPES:
+                        for key in ("elevation_gain_m", "elevation_loss_m"):
+                            if not payload["metrics"].get(key):
+                                payload["metrics"].pop(key, None)
+                    if fit is None and (old.get("time_series", {}).get("bins") or old.get("laps")):
+                        for key in ("time_series", "laps", "partial", "warnings"):
+                            payload[key] = old[key]
+                    validate_activity(payload)
                     self.store.finish_activity(activity.id, payload, failure)
             self.analyze(
                 activity,
@@ -409,7 +438,14 @@ class Worker:
             details = fetch(
                 "activity",
                 lambda: self.source.details(
-                    activity.id, activity_kind=None if running else activity.kind
+                    activity.id,
+                    activity_kind=None
+                    if running
+                    else (
+                        activity.sport
+                        if isinstance(activity, Activity) and activity.sport
+                        else activity.kind
+                    ),
                 ),
             )
         if details:
@@ -438,7 +474,7 @@ class Worker:
             timer = report.get("heart_rate_timer_s")
         self.add_zone_results(activity, report, snapshot, histogram, timer)
         if fit is not None and not zones_only:
-            matched = workout_laps(fit, plans)
+            matched = workout_laps(fit, plans, running=running)
         elif plans == previous.get("workouts"):
             matched = previous.get("matched_laps", [])
         else:
@@ -488,7 +524,11 @@ class Worker:
         timer: float | None,
     ) -> None:
         profiles = snapshot["profiles"] if snapshot else {}
-        sport = zone_sport(activity.kind, isinstance(activity, Run))
+        sport = zone_sport(
+            activity.kind,
+            isinstance(activity, Run),
+            activity.sport if isinstance(activity, Activity) else None,
+        )
         selected = sport if sport in profiles else "DEFAULT"
         report.setdefault("zones", None)
         if snapshot and selected in profiles and histogram:
@@ -856,9 +896,7 @@ class Worker:
         if row is None:
             marker.unlink(missing_ok=True)
             return
-        activity = (Run if run is not None else Activity)(
-            activity_id, row["kind"], datetime.fromtimestamp(row["started"], UTC), {}
-        )
+        activity = activity_from_row(row, running=run is not None)
         if not self.analyze(activity, json.loads(row["metrics"] or "{}"), zones_only=zones_only):
             self.training_retry_at = self.store.garmin_retry_at()
             return
@@ -879,8 +917,12 @@ class Worker:
         if (retry := self.store.garmin_retry_at()) > now:
             self.analysis_retry_at = retry
             return
-        if self.store.import_due(now, 1) or self.store.queue_enrichment(
-            now, limit=self.cfg.batch, discovered=now - self.cfg.grace
+        if (
+            self.store.import_due(now, 1)
+            or self.store.queue_enrichment(
+                now, limit=self.cfg.batch, discovered=now - self.cfg.grace
+            )
+            or self.store.queue_sport_enrichment(now, self.cfg.batch)
         ):
             # Summaries need their FIT recording, which the import also analyzes.
             self.imports(now)
@@ -890,9 +932,7 @@ class Worker:
             summary = started or self.store.activity_summary(row["id"])
             if summary is None:
                 return
-            activity = (Run if started else Activity)(
-                row["id"], summary["kind"], datetime.fromtimestamp(summary["started"], UTC), {}
-            )
+            activity = activity_from_row(summary, running=started is not None)
             if not self.analyze(activity, json.loads(summary["metrics"] or "{}")):
                 self.analysis_retry_at = self.store.garmin_retry_at()
                 return

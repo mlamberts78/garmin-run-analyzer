@@ -704,6 +704,44 @@ def test_interval_analysis_detects_average_target_and_partial_execution():
     assert execution["steps"][2]["status"] == "unmatched"
 
 
+@pytest.mark.parametrize(
+    ("sport", "target", "metric", "rate"),
+    [
+        ("cycling", "cadence", "cycling_cadence_rpm", 91),
+        ("rowing", "stroke_rate", "stroke_rate_spm", 28),
+    ],
+)
+def test_workout_execution_uses_sport_specific_cadence_targets(sport, target, metric, rate):
+    workout = StructuredWorkout.model_validate(
+        {
+            "name": "Cadence drill",
+            "sport_type": sport,
+            "steps": [
+                step("run", value=180, target={"type": target, "low": rate - 1, "high": rate + 1})
+            ],
+        }
+    )
+    execution = interval_execution(
+        workout,
+        {
+            "workouts": [
+                {
+                    "name": workout.name,
+                    "sport": sport.upper(),
+                    "steps": [
+                        {"index": 0, "duration_type": "TIME", "duration": 180},
+                    ],
+                }
+            ],
+            "matched_laps": [
+                {"step": 0, "lap": 1, "timer_s": 180, metric: rate, "cadence_spm": 180}
+            ],
+        },
+    )
+    assert execution["steps"][0]["actual_target_value"] == rate
+    assert execution["steps"][0]["target_achieved_by_average"] is True
+
+
 def test_manual_association_is_unique_and_can_be_removed(tmp_path):
     service, _ = setup(tmp_path)
     first = service.submit_workout("create_schedule", threshold(DAY))["occurrence_id"]

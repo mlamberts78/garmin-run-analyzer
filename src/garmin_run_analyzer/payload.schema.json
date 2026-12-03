@@ -15,14 +15,8 @@
       "maximum": 9223372036854775807
     },
     "activity_type": {
-      "enum": [
-        "running",
-        "road_running",
-        "track_running",
-        "trail_running",
-        "treadmill_running",
-        "virtual_run"
-      ]
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
     },
     "start_time": {
       "type": "string",
@@ -328,10 +322,19 @@
         "activity_training_load": {
           "type": "object",
           "properties": {
-            "value": {"type": "number", "minimum": 0, "maximum": 100000},
-            "source": {"const": "garmin_rest"}
+            "value": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100000
+            },
+            "source": {
+              "const": "garmin_rest"
+            }
           },
-          "required": ["value", "source"],
+          "required": [
+            "value",
+            "source"
+          ],
           "additionalProperties": false
         },
         "distance_m": {
@@ -2104,6 +2107,358 @@
         "sample_count",
         "median_pace_s_per_km",
         "median_hr_bpm"
+      ]
+    },
+    "sportMetrics": {
+      "type": "object",
+      "properties": {
+        "distance_m": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2000000
+        },
+        "moving_s": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 604800
+        },
+        "timer_s": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 604800
+        },
+        "elapsed_s": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 604800
+        },
+        "speed_mps": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 55
+        },
+        "elevation_gain_m": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 30000
+        },
+        "elevation_loss_m": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 30000
+        },
+        "heart_rate_bpm": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 255
+        },
+        "max_heart_rate_bpm": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 255
+        },
+        "power_w": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5000
+        },
+        "max_power_w": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5000
+        },
+        "cadence_spm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 350
+        },
+        "aerobic_training_effect": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "anaerobic_training_effect": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "activity_training_load": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "max_speed_mps": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 55
+        },
+        "calories_kcal": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "steps": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "cycling_cadence_rpm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "max_cycling_cadence_rpm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "stroke_rate_spm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 350
+        },
+        "max_stroke_rate_spm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 350
+        },
+        "stroke_count": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "distance_per_stroke_m": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 30
+        },
+        "normalized_power_w": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5000
+        },
+        "ftp_w": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 1500
+        },
+        "intensity_factor": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "training_stress_score": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "total_work_kj": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "left_power_balance_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        }
+      },
+      "additionalProperties": false
+    },
+    "sportLap": {
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000
+        },
+        "offset_s": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 604800
+        },
+        "metrics": {
+          "$ref": "#/$defs/sportMetrics"
+        },
+        "source": {
+          "const": "garmin_fit"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "index",
+        "offset_s",
+        "metrics",
+        "source"
+      ]
+    },
+    "sportBin": {
+      "type": "object",
+      "properties": {
+        "offset_s": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 604800
+        },
+        "values": {
+          "type": "object",
+          "properties": {
+            "speed_mps": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 55
+            },
+            "heart_rate_bpm": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 255
+            },
+            "power_w": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 5000
+            },
+            "cycling_cadence_rpm": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 255
+            },
+            "stroke_rate_spm": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 350
+            },
+            "elevation_m": {
+              "type": "number",
+              "minimum": -500,
+              "maximum": 9500
+            }
+          },
+          "additionalProperties": false
+        },
+        "covered_s": {
+          "type": "object",
+          "properties": {
+            "speed_mps": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3600
+            },
+            "heart_rate_bpm": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3600
+            },
+            "power_w": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3600
+            },
+            "cycling_cadence_rpm": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3600
+            },
+            "stroke_rate_spm": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3600
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "offset_s",
+        "values",
+        "covered_s"
+      ]
+    },
+    "sportActivity": {
+      "type": "object",
+      "properties": {
+        "metrics_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "metrics": {
+          "$ref": "#/$defs/sportMetrics"
+        },
+        "derived_metrics": {
+          "type": "object",
+          "properties": {
+            "rowing_pace_s_per_500_m": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 5000
+            },
+            "distance_per_stroke_m": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 30
+            }
+          },
+          "additionalProperties": false
+        },
+        "partial": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "bootstrap_summary",
+              "details_unavailable",
+              "fit_unavailable",
+              "core_measurements_missing",
+              "duration_inconsistent",
+              "no_fit_records",
+              "timer_events_missing",
+              "limited_record_coverage",
+              "decoupling_ineligible"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "laps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/sportLap"
+          },
+          "maxItems": 2000
+        },
+        "time_series": {
+          "type": "object",
+          "properties": {
+            "bin_s": {
+              "type": "integer",
+              "minimum": 15,
+              "maximum": 3600
+            },
+            "bins": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/sportBin"
+              },
+              "maxItems": 40321
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "bin_s",
+            "bins"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "metrics",
+        "partial",
+        "warnings",
+        "laps",
+        "time_series"
       ]
     }
   }

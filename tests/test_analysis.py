@@ -14,9 +14,16 @@ from conftest import START, synthetic_fit
 from garmin_run_analyzer.analysis import analyze, history_for
 from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.fit import decode, parse, unpack
-from garmin_run_analyzer.garmin import Run
-from garmin_run_analyzer.normalize import rest_metrics
-from garmin_run_analyzer.payload import bounded_report, build, validate, validator
+from garmin_run_analyzer.garmin import Activity, Run
+from garmin_run_analyzer.normalize import activity_metrics, fit_metrics, rest_metrics
+from garmin_run_analyzer.payload import (
+    bounded_report,
+    build,
+    build_activity,
+    validate,
+    validate_activity,
+    validator,
+)
 from garmin_run_analyzer.util import compact
 
 
@@ -26,6 +33,83 @@ def zipped(*members: tuple[str, bytes]) -> bytes:
         for filename, value in members:
             archive.writestr(filename, value)
     return data.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("sport", "metric", "rate"),
+    [
+        ("cycling", "cycling_cadence_rpm", 87.5),
+        ("rowing", "stroke_rate_spm", 27.5),
+    ],
+)
+def test_sport_cadence_from_fit_session_laps_and_records(sport, metric, rate):
+    speed = 25.0 if sport == "cycling" else 4.0
+    fields = {
+        "avg_cadence": int(rate),
+        "avg_fractional_cadence": 0.5,
+        "avg_speed": speed,
+        "enhanced_max_speed": speed + 1,
+        **(
+            {"normalized_power": 242, "threshold_power": 274, "total_work": 26000}
+            if sport == "cycling"
+            else {"total_cycles": 54, "avg_stroke_distance": 2.4}
+        ),
+    }
+    data = synthetic_fit(
+        sport=sport,
+        workout_laps=True,
+        summary_fields=fields,
+        record_fields={"cadence": int(rate), "enhanced_speed": speed},
+    )
+    fit = decode(data, running=False, sport=sport)
+    assert fit.summary[metric] == fit.laps[0][1][metric] == fit.records[0][1][metric] == rate
+    assert fit.summary["max_speed_mps"] == speed + 1
+    assert "cadence_spm" not in fit.records[0][1] and "step_length_m" not in fit.summary
+    report = build_activity(Activity(123, sport, START, {}), {}, fit, 60, [])
+    validate_activity(report)
+    assert report["time_series"]["bins"][0]["values"][metric] == rate
+    assert report["time_series"]["bins"][0]["covered_s"][metric] == 60
+    if sport == "cycling":
+        assert fit.summary["normalized_power_w"] == 242
+        assert fit.summary["ftp_w"] == 274 and fit.summary["total_work_kj"] == 26
+    else:
+        assert fit.summary["stroke_count"] == 54
+        assert report["derived_metrics"]["rowing_pace_s_per_500_m"] == 125
+    assert metric not in fit_metrics({"power": 200}, summary=False, running=False, sport=sport)
+    assert "position_lat" not in json.dumps(report)
+
+
+def test_rest_sport_units_and_running_speed_limit_remain_independent():
+    assert activity_metrics(
+        {
+            "averageBikeCadence": 91,
+            "maxBikeCadence": 115,
+            "functionalThresholdPower": 260,
+            "normalizedPower": 244,
+            "trainingStressScore": 69,
+            "maxSpeed": 27,
+        },
+        sport="cycling",
+        details=True,
+    ) == {
+        "cycling_cadence_rpm": 91,
+        "max_cycling_cadence_rpm": 115,
+        "ftp_w": 260,
+        "normalized_power_w": 244,
+        "training_stress_score": 69,
+        "max_speed_mps": 27,
+    }
+    assert activity_metrics({"avgStrokeDistance": 240, "strokes": 500}, sport="rowing") == {
+        "distance_per_stroke_m": 2.4,
+        "stroke_count": 500,
+    }
+    assert activity_metrics(
+        {"steps": 755, "averageRunCadence": 112}, sport="walking", details=True
+    ) == {
+        "steps": 755,
+        "cadence_spm": 112,
+    }
+    assert fit_metrics({"cadence": 85, "speed": 25}, summary=False) == {"cadence_spm": 170}
 
 
 def test_real_synthetic_fit_cli_worker_and_privacy():

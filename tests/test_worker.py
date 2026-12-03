@@ -22,6 +22,7 @@ from garmin_run_analyzer.cli import main
 from garmin_run_analyzer.config import AppError, Config
 from garmin_run_analyzer.garmin import Activity, Run
 from garmin_run_analyzer.health_data import HISTORY_DATASETS
+from garmin_run_analyzer.sports import activity_sport
 from garmin_run_analyzer.store import MIGRATIONS, open_store
 from garmin_run_analyzer.training import workout_steps, zone_settings
 from garmin_run_analyzer.util import (
@@ -90,7 +91,7 @@ class Source:
         if self.bad_file == "corrupt":
             return b"not a fit file"
         activity = next(run for run in self.runs if run.id == activity_id)
-        sport = "walking" if isinstance(activity, Activity) else "running"
+        sport = activity_sport(activity.kind, isinstance(activity, Run))
         return synthetic_fit(activity.start, sport=sport)
 
 
@@ -1006,6 +1007,37 @@ def drain_backfill(worker, limit=20):
             return
         worker.clock.now += timedelta(seconds=ARCHIVE_STEP_SECONDS)
     pytest.fail("backfill did not finish")
+
+
+def test_sport_enrichment_updates_legacy_reports_once_and_preserves_chatgpt_analyses(tmp_path):
+    source, clock = Source(), Clock(START)
+    ride = Activity(70, "virtual_ride", START - timedelta(days=14), {"distance_m": 8000})
+    source.runs = [ride]
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(Config(data=tmp_path), store, source, lambda _: None, clock)
+        with store.db:
+            store.discover_activity(ride, ride.start.timestamp())
+            store.finish_activity(
+                70,
+                {
+                    "metrics": {"distance_m": 8000, "calories_kcal": 300},
+                    "partial": False,
+                    "warnings": [],
+                    "laps": [],
+                    "time_series": {"bin_s": 60, "bins": []},
+                },
+                (None, None),
+            )
+            store.save_activity_analysis(70, "Synthetic saved coaching", START.timestamp())
+        drain_backfill(worker)
+        row = store.activity_summary(70)
+        report = json.loads(row["payload"])
+        assert report["metrics"]["cycling_cadence_rpm"] == 85.5
+        assert report["metrics"]["calories_kcal"] == 300
+        assert row["discovered"] == ride.start.timestamp()
+        assert store.activity_analysis(70)["markdown"] == "Synthetic saved coaching"
+        drain_backfill(worker)
+        assert source.downloads == [70]
 
 
 def test_new_imports_complete_analysis_with_garmin_workouts_without_local_plan(tmp_path):

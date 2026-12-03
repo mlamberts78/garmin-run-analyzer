@@ -33,6 +33,7 @@ from .garmin import Run, garmin_source
 from .health import HealthReports, LiveSource
 from .normalize import TRAINING_EFFECTS, Metrics, pace
 from .payload import bounded_report, build, refresh_activity_type
+from .sports import stored_sport
 from .store import Store, open_store
 from .tunnel_status import LAST_REPORT_FILE, monitor_tunnel
 from .util import atomic_write, iso_timestamp, operational_error_code, process_lock, utcnow
@@ -198,6 +199,7 @@ class RunReports:
                 {
                     "activity_id": row["id"],
                     "activity_type": row["kind"],
+                    "sport": stored_sport(row),
                     "start_time": datetime.fromtimestamp(row["started"], UTC)
                     .astimezone(zone)
                     .isoformat(),
@@ -221,6 +223,7 @@ class RunReports:
                 {
                     "activity_id": row["id"],
                     "activity_type": row["kind"],
+                    "sport": stored_sport(row),
                     "start_time": datetime.fromtimestamp(row["started"], UTC)
                     .astimezone(zone)
                     .isoformat(),
@@ -229,6 +232,8 @@ class RunReports:
                     "heart_rate_bpm": metrics.get("heart_rate_bpm"),
                     "power_w": metrics.get("power_w"),
                     "stroke_rate_spm": metrics.get("stroke_rate_spm"),
+                    "cycling_cadence_rpm": metrics.get("cycling_cadence_rpm"),
+                    "speed_mps": metrics.get("speed_mps"),
                     **{key: metrics.get(key) for key in TRAINING_EFFECTS},
                 }
             )

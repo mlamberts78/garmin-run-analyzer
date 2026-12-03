@@ -11,6 +11,7 @@ from .analysis import recorded_intervals
 from .config import AppError, AthleteProfile
 from .fit import FitRun
 from .normalize import number, pace, rounded
+from .sports import activity_sport
 
 ZONE_SPORTS = {"DEFAULT", "RUNNING", "CYCLING", "SWIMMING", "ROWING"}
 FRIEL_ZONE_LABELS = ("Zone 1", "Zone 2", "Zone 3", "Zone 4", "Zone 5a", "Zone 5b", "Zone 5c")
@@ -47,16 +48,9 @@ def zone_settings(raw: object) -> tuple[dict[str, list[int]], dict[str, float]]:
     return profiles, running_reference
 
 
-def zone_sport(kind: str, running: bool) -> str:
-    if running:
-        return "RUNNING"
-    if "cycling" in kind or kind.endswith("_biking"):
-        return "CYCLING"
-    if "swimming" in kind:
-        return "SWIMMING"
-    if kind in {"rowing", "indoor_rowing"}:
-        return "ROWING"
-    return "DEFAULT"
+def zone_sport(kind: str, running: bool, sport: str | None = None) -> str:
+    category = activity_sport(kind, running, parent=sport).upper()
+    return category if category in ZONE_SPORTS else "DEFAULT"
 
 
 def heart_rate_time(fit: FitRun) -> dict[int, float]:
@@ -201,7 +195,9 @@ def workout_steps(raw: object) -> list[dict[str, Any]]:
     return workouts
 
 
-def workout_laps(fit: FitRun, workouts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def workout_laps(
+    fit: FitRun, workouts: list[dict[str, Any]], *, running: bool = True
+) -> list[dict[str, Any]]:
     if len(workouts) != 1:
         return []
     steps = {
@@ -244,12 +240,17 @@ def workout_laps(fit: FitRun, workouts: list[dict[str, Any]]) -> list[dict[str, 
                 "elapsed_s": metrics.get("elapsed_s"),
                 "timer_s": elapsed,
                 "distance_m": metrics.get("distance_m"),
-                "pace_s_per_km": pace(speed),
+                "pace_s_per_km": pace(speed) if running else None,
                 "speed_mps": speed,
                 "heart_rate_bpm": metrics.get("heart_rate_bpm"),
                 "max_heart_rate_bpm": metrics.get("max_heart_rate_bpm"),
                 "end_heart_rate_bpm": end_heart,
                 "cadence_spm": metrics.get("cadence_spm"),
+                **(
+                    {"cycling_cadence_rpm": metrics["cycling_cadence_rpm"]}
+                    if "cycling_cadence_rpm" in metrics
+                    else {}
+                ),
                 "stroke_rate_spm": metrics.get("stroke_rate_spm"),
                 "power_w": metrics.get("power_w"),
             }
