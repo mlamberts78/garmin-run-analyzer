@@ -49,6 +49,8 @@ class Source:
         self.downloads = []
         self.requested = []
         self.details_count = 0
+        self.workout_requests = []
+        self.missing = set()
 
     def list_activities(self, start, end):
         self.requested.append((start, end))
@@ -77,9 +79,13 @@ class Source:
     def heart_rate_zones(self):
         return {}, {}
 
+    def workouts(self, activity_id):
+        self.workout_requests.append(activity_id)
+        return []
+
     def download(self, activity_id):
         self.downloads.append(activity_id)
-        if self.bad_file == "missing":
+        if self.bad_file == "missing" or activity_id in self.missing:
             raise AppError("garmin_http_404", status=404)
         if self.bad_file == "corrupt":
             return b"not a fit file"
@@ -111,7 +117,7 @@ def test_synthetic_ingest_repoll_and_restart(tmp_path):
             Run(3, "treadmill_running", START + timedelta(minutes=10), {}),
         ]
         assert worker.once()
-        assert src.downloads == [2, 3]
+        assert src.downloads == [2, 3, 1]  # New runs first, then the historical summary.
         previous_watermark = store.meta("watermark")
         assert worker.bootstrap(42) == 0 and previous_watermark == store.meta("watermark")
     with open_store(tmp_path, write=True) as store:
@@ -119,7 +125,7 @@ def test_synthetic_ingest_repoll_and_restart(tmp_path):
         worker = Worker(cfg, store, src, lambda _: None, clock)
         src.runs.append(Run(4, "track_running", START - timedelta(days=2), {}))
         assert worker.once()  # A newly uploaded older run falls inside the overlap.
-        assert src.downloads == [2, 3, 4]
+        assert src.downloads == [2, 3, 1, 4]
         latest = json.loads((tmp_path / "exports" / "3.json").read_text())
         assert latest["history"]["windows"][0]["run_count"] == 2
 
@@ -152,7 +158,7 @@ def test_history_refresh_corrects_virtual_type_and_keeps_run_volume_separate(tmp
             Run(4, "treadmill_running", START + timedelta(minutes=15), {}),
         ]
         assert worker.once()
-        assert source.downloads == [4, 3]
+        assert source.downloads == [4, 3, 1, 2]  # New activities before historical summaries.
         assert [row["id"] for row in store.recent_activities(10, 0, include_other=True)] == [
             4,
             3,
@@ -171,6 +177,7 @@ def test_activity_summary_upgrades_to_full_or_partial_through_detail_requests(tm
         Activity(1, "walking", START, {"distance_m": 300}),
         Activity(2, "indoor_rowing", START, {"stroke_rate_spm": 27}),
     ]
+    source.missing = {2}
     with open_store(tmp_path, write=True) as store:
         worker = Worker(config, store, source, lambda _: None, clock)
         assert worker.bootstrap(42) == 2
@@ -183,11 +190,8 @@ def test_activity_summary_upgrades_to_full_or_partial_through_detail_requests(tm
         assert all(
             key not in json.dumps(full) for key in ("position_lat", "cadence_spm", "step_length_m")
         )
-        assert source.downloads == [1]
-
-        source.bad_file = "missing"
-        (tmp_path / ENRICHMENT_REQUEST).touch()
-        worker.process_dashboard_requests()
+        # The automatic backfill enriches the remaining summary in the same step.
+        assert source.downloads == [1, 2]
         rowing = store.activity_summary(2)
         partial = json.loads(rowing["payload"])
         assert partial["partial"] and "fit_unavailable" in partial["warnings"]
@@ -292,11 +296,11 @@ def test_training_analysis_reuses_zones_and_matches_fit_laps_to_workout_steps(tm
         marker.touch()
         worker.process_dashboard_requests()
         assert source.zone_calls == 1
-        assert source.workout_calls == 2
+        assert source.workout_calls == 3  # Request, automatic summary import, repeated request.
         zones = zone_request_path(tmp_path, 7)
         zones.touch()
         worker.process_dashboard_requests()
-        assert not zones.exists() and source.zone_calls == 1 and source.workout_calls == 2
+        assert not zones.exists() and source.zone_calls == 1 and source.workout_calls == 3
         rechecked = store.training_analysis(7)
         assert (
             rechecked["workouts"] == report["workouts"]
@@ -396,7 +400,7 @@ def test_compose_watch_bootstraps_only_empty_state(tmp_path, monkeypatch, capsys
     with open_store(tmp_path) as store:
         state = store.status(utcnow().timestamp())
         assert state["initialized"] and state["counts"]["stored"] == 1
-    assert source.downloads == []
+    assert source.downloads == [41]  # The first scheduled cycle enriches the summary.
 
 
 def test_watch_processes_dashboard_requests_during_poll_sleep(tmp_path, monkeypatch):
@@ -433,10 +437,10 @@ def test_watch_processes_dashboard_requests_during_poll_sleep(tmp_path, monkeypa
 
     assert waits == [cli.REQUEST_CHECK_SECONDS, cli.REQUEST_CHECK_SECONDS]
     assert len(source.requested) == 3  # Bootstrap, scheduled listing, and manual history.
-    assert source.downloads == [3, 2]
+    assert source.downloads == [3, 2, 1]
     status = cli.read_status(cfg)
     assert status["requests"] == {"details": False, "history": [], "sync": False}
-    assert status["counts"]["awaiting_details"] == 1
+    assert status["counts"]["awaiting_details"] == 0
 
 
 @pytest.mark.parametrize(
@@ -622,6 +626,7 @@ def test_default_retention_preserves_old_archive_entries(tmp_path, monkeypatch):
         clock.now += timedelta(days=3650)
         assert Worker(cfg, store, source, lambda _: None, clock).once()
         assert store.run_payload(2)
+        clock.now += timedelta(days=181)
         assert Worker(
             Config(data=tmp_path, retain=180), store, source, lambda _: None, clock
         ).once()
@@ -801,7 +806,9 @@ def test_historical_import_replays_and_keeps_newer_runs_for_normal_poll(tmp_path
         clock.now += timedelta(minutes=2)
         worker.process_dashboard_requests()
         assert not request.exists() and store.run_payload(2) is None
-        assert "bootstrap_summary" in json.loads(store.run_payload(1))["warnings"]
+        # The added summary is enriched automatically after the history import.
+        assert source.downloads == [1]
+        assert "bootstrap_summary" not in json.loads(store.run_payload(1))["warnings"]
         assert store.status(clock.now.timestamp())["history_request_result"]["added"] == 1
         assert (
             worker.once()
@@ -842,14 +849,16 @@ def test_manual_sync_waits_for_backoff_and_retry_updates_one_run(tmp_path):
         assert state["partial"] and state["import_stage"] == "fit"
         assert state["import_error"] == "garmin_http_404"
         source.bad_file = None
+        older = Run(1, "running", START - timedelta(days=1), {})
+        source.runs.append(older)
         with store.db:
-            store.discover(Run(1, "running", START - timedelta(days=1), {}), clock.now.timestamp())
+            store.discover(older, clock.now.timestamp())
         path = run_retry_path(tmp_path, run.id)
         path.touch()
         worker.process_dashboard_requests()
         assert not path.exists() and not store.run_state(run.id)["partial"]
-        assert store.run_state(run.id)["import_error"] is None and source.downloads == [55, 55]
-        assert store.run_state(1)["completed"] is None
+        assert store.run_state(run.id)["import_error"] is None
+        assert source.downloads == [55, 55, 1]
 
 
 def test_upgrade_removes_outbox_and_preserves_existing_report(tmp_path):
@@ -915,3 +924,286 @@ def test_watch_sigterm(tmp_path: Path):
         if child.poll() is None:
             child.kill()
             child.wait()
+
+
+ZONES = [
+    {
+        "sport": sport,
+        "lactateThresholdHeartRateUsed": 160,
+        "maxHeartRateUsed": 181,
+        "restingHeartRateUsed": 52,
+        **{f"zone{i}Floor": floor for i, floor in enumerate((90, 110, 130, 145, 165), 1)},
+    }
+    for sport in ("RUNNING", "DEFAULT")
+]
+COACH_WORKOUT = [
+    {
+        "sport": "RUNNING",
+        "workoutName": "Base",
+        "steps": [
+            {
+                "stepIndex": 0,
+                "intensity": "ACTIVE",
+                "durationType": "TIME",
+                "durationValue": 60,
+                "targetType": "SPEED",
+                "targetValueLow": 2.8,
+                "targetValueHigh": 3.2,
+            }
+        ],
+    }
+]
+
+
+class AnalysisSource(Source):
+    """Synthetic Garmin source that records every training analysis request."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+        self.plans = {}
+        self.failures = {}
+
+    def fail(self, label, activity_id):
+        if error := self.failures.get((label, activity_id)):
+            raise error
+
+    def heart_rate_zones(self):
+        self.calls.append(("zones", None))
+        self.fail("zones", None)
+        return zone_settings(ZONES)
+
+    def workouts(self, activity_id):
+        self.calls.append(("workout", activity_id))
+        self.fail("workout", activity_id)
+        if activity_id not in self.plans:
+            raise AppError("garmin_http_404", status=404)
+        return workout_steps(self.plans[activity_id])
+
+    def run_details(self, activity_id):
+        self.calls.append(("run_details", activity_id))
+        self.fail("run_details", activity_id)
+        return {"activity_training_load": 64.0}, {"activity_lthr": 158, "race": False}
+
+    def details(self, activity_id, *, activity_kind=None):
+        self.calls.append(("details", activity_id))
+        self.fail("details", activity_id)
+        return {"activity_training_load": 21.0}
+
+    def download(self, activity_id):
+        self.calls.append(("fit", activity_id))
+        self.fail("fit", activity_id)
+        self.downloads.append(activity_id)
+        activity = next(run for run in self.runs if run.id == activity_id)
+        sport = "walking" if isinstance(activity, Activity) else "running"
+        return synthetic_fit(activity.start, sport=sport, workout_laps=activity_id in self.plans)
+
+
+def drain_backfill(worker, limit=20):
+    for _ in range(limit):
+        worker.backfill_analyses()
+        if not worker.analysis_retry_at:
+            return
+        worker.clock.now += timedelta(seconds=ARCHIVE_STEP_SECONDS)
+    pytest.fail("backfill did not finish")
+
+
+def test_new_imports_complete_analysis_with_garmin_workouts_without_local_plan(tmp_path):
+    source, clock = AnalysisSource(), Clock(START)
+    run = Run(7, "running", START + timedelta(minutes=1), {})
+    walk = Activity(8, "walking", START + timedelta(minutes=30), {"timer_s": 120})
+    source.plans[7] = COACH_WORKOUT  # A Garmin Coach or daily suggested workout.
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(Config(data=tmp_path), store, source, lambda _: None, clock)
+        worker.bootstrap(42)
+        source.runs = [run, walk]
+        clock.now += timedelta(hours=1)
+        assert worker.once()
+        report = store.training_analysis(7)
+        assert report["status"] == "complete" and report["errors"] == {}
+        assert report["workouts"][0]["name"] == "Base"
+        assert [lap["step"] for lap in report["matched_laps"]] == [0, 0]
+        assert report["zones"]["sport"] == "RUNNING" and sum(report["zones"]["seconds"]) == 120
+        assert report["friel"]["source"] == "garmin_activity"
+        assert report["friel"]["confidence"] == "recorded" and report["activity_lthr"] == 158
+        assert report["elevation"] is not None and report["race"] is False
+        other = store.training_analysis(8)
+        assert other["status"] == "complete" and other["workouts"] == []
+        assert other["zones"]["sport"] == "DEFAULT" and "friel" not in other
+        assert "elevation" not in other
+        # Each recording is downloaded once and complete analyses are not requested again.
+        assert source.downloads == [7, 8]
+        assert source.calls.count(("run_details", 7)) == 1
+        assert source.calls.count(("workout", 7)) == 1
+        requests = len(source.calls)
+        clock.now += timedelta(hours=1)
+        assert worker.once()
+        drain_backfill(worker)
+        assert len(source.calls) == requests
+        assert store.analysis_progress() == {
+            "total": 2,
+            "complete": 2,
+            "remaining": 0,
+            "failed": 0,
+            "retry_at": None,
+        }
+
+
+def test_backfill_completes_partial_and_missing_analyses_and_keeps_valid_data(tmp_path):
+    source, clock = AnalysisSource(), Clock(START)
+    partial = Run(1, "running", START - timedelta(days=3), {})
+    complete = Run(2, "running", START - timedelta(days=2), {})
+    walk = Activity(3, "walking", START - timedelta(days=1), {"timer_s": 120})
+    summary = Run(4, "running", START - timedelta(days=4), {"distance_m": 5000})
+    source.runs = [partial, complete, walk]
+    source.plans[1] = COACH_WORKOUT
+    config = Config(data=tmp_path)
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(config, store, source, lambda _: None, clock)
+        with store.db:
+            for activity in source.runs:
+                if isinstance(activity, Run):
+                    store.discover(activity, START.timestamp())
+                else:
+                    store.discover_activity(activity, START.timestamp(), fetch_details=True)
+        worker.imports(START.timestamp())
+        with store.db:
+            # Data written by an earlier release: partial zone time without workout evidence.
+            legacy = store.training_analysis(1)
+            for key in ("status", "workouts", "matched_laps"):
+                legacy.pop(key)
+            legacy["friel"]["confidence"] = "recorded"
+            store.save_training_analysis(1, START.timestamp(), legacy)
+            store.db.execute("DELETE FROM training_analysis WHERE activity_id=3")
+            store.save_activity_analysis(1, "Saved ChatGPT review", START.timestamp())
+        source.runs.append(summary)
+        worker.bootstrap(42)
+        source.calls.clear()
+        source.downloads.clear()
+        before = store.training_analysis(2)
+
+        restarted = Worker(config, store, source, lambda _: None, clock)
+        drain_backfill(restarted)
+
+        assert store.training_analysis(2) == before  # Complete analyses are skipped.
+        assert all(activity_id != 2 for _, activity_id in source.calls)
+        upgraded = store.training_analysis(1)
+        assert upgraded["status"] == "complete" and upgraded["workouts"][0]["name"] == "Base"
+        assert upgraded["friel"] == legacy["friel"] and upgraded["zones"] == legacy["zones"]
+        assert [lap["step"] for lap in upgraded["matched_laps"]] == [0, 0]
+        missing = store.training_analysis(3)
+        assert missing["status"] == "complete" and missing["zones"]["sport"] == "DEFAULT"
+        # The summary is enriched through its import, the others reuse saved data or one FIT.
+        assert sorted(source.downloads) == [1, 3, 4]
+        assert "bootstrap_summary" not in json.loads(store.run_payload(4))["warnings"]
+        assert store.training_analysis(4)["status"] == "complete"
+        assert store.activity_analysis(1)["markdown"] == "Saved ChatGPT review"
+        assert store.analysis_progress()["remaining"] == 0
+        requests = len(source.calls)
+        drain_backfill(restarted)
+        assert len(source.calls) == requests
+
+
+def test_backfill_retries_temporary_failures_and_respects_garmin_limits(tmp_path):
+    source, clock = AnalysisSource(), Clock(START)
+    older = Run(1, "running", START - timedelta(days=2), {})
+    newer = Run(2, "running", START - timedelta(days=1), {})
+    source.runs = [older, newer]
+    config = Config(data=tmp_path)
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(config, store, source, lambda _: None, clock)
+        with store.db:
+            for run in source.runs:
+                store.discover(run, START.timestamp())
+        worker.imports(START.timestamp())
+        with store.db:
+            store.db.execute("DELETE FROM training_analysis")
+        source.calls.clear()
+
+        source.failures[("workout", 2)] = AppError("garmin_http_429", status=429, retry_after=90)
+        worker.backfill_analyses()
+        retry = START.timestamp() + 90
+        assert store.garmin_retry_at() == retry and worker.analysis_retry_at == retry
+        assert store.training_analysis(2) is None and ("workout", 1) not in source.calls
+        worker.backfill_analyses()
+        assert worker.analysis_retry_at == retry and len(source.calls) == 1
+
+        clock.now += timedelta(seconds=91)
+        source.failures = {("workout", 2): AppError("garmin_http_503", status=503)}
+        source.failures[("fit", 1)] = AppError("garmin_http_404", status=404)
+        started = clock.now.timestamp()  # The newest activity is analyzed in the first step.
+        drain_backfill(worker)
+        failed = store.training_analysis(2)
+        assert failed["status"] == "retry" and failed["attempts"] == 1
+        assert failed["retry_at"] == started + 3600
+        assert failed["errors"] == {"workout": "garmin_http_503"}
+        unavailable = store.training_analysis(1)
+        assert unavailable["status"] == "complete"
+        assert unavailable["errors"] == {"recording": "garmin_http_404"}
+        assert unavailable["zones"] is None and "friel" in unavailable
+        assert store.analysis_progress() == {
+            "total": 2,
+            "complete": 1,
+            "remaining": 1,
+            "failed": 1,
+            "retry_at": failed["retry_at"],
+        }
+        requests = len(source.calls)
+        drain_backfill(worker)
+        assert len(source.calls) == requests  # Waits for the retry time.
+
+    clock.now += timedelta(hours=1)
+    source.failures = {("workout", 2): AppError("garmin_http_500", status=500)}
+    with open_store(tmp_path, write=True) as store:
+        started = clock.now.timestamp()
+        drain_backfill(Worker(config, store, source, lambda _: None, clock))
+        again = store.training_analysis(2)
+        assert again["status"] == "retry" and again["attempts"] == 2
+        assert again["retry_at"] == started + 4 * 3600
+        assert again["heart_rate_time"] == failed["heart_rate_time"]  # Saved data is kept.
+        assert ("fit", 2) not in source.calls[requests:]  # The saved recording is reused.
+        clock.now += timedelta(hours=4)
+        source.failures = {}
+        drain_backfill(Worker(config, store, source, lambda _: None, clock))
+        recovered = store.training_analysis(2)
+        assert recovered["status"] == "complete" and recovered["errors"] == {}
+        assert "attempts" not in recovered and "retry_at" not in recovered
+        complete = dict(recovered)
+        marker = training_request_path(tmp_path, 2)
+        marker.touch()
+        source.failures[("workout", 2)] = AppError("garmin_http_429", status=429, retry_after=60)
+        worker = Worker(config, store, source, lambda _: None, clock)
+        worker.process_training_request()
+        assert marker.exists() and store.training_analysis(2) == complete
+
+
+def test_backfill_waits_for_new_imports_and_garmin_authentication(tmp_path):
+    source, clock = AnalysisSource(), Clock(START)
+    source.runs = [Run(i, "running", START - timedelta(days=10 - i), {}) for i in (1, 2, 3)]
+    config = Config(data=tmp_path, batch=1)
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(config, store, source, lambda _: None, clock)
+        worker.bootstrap(42)
+        source.runs.append(Run(9, "running", START + timedelta(minutes=5), {}))
+        clock.now += timedelta(hours=1)
+        assert worker.once()
+        # The new run is imported first and historical summaries follow newest first.
+        assert source.downloads[:2] == [9, 3]
+        with store.db:
+            store.set_meta("listing_error", "garmin_http_401")
+        requests = len(source.calls)
+        worker.backfill_analyses()
+        assert len(source.calls) == requests and worker.analysis_retry_at == 0
+        with store.db:
+            store.db.execute("DELETE FROM meta WHERE key='listing_error'")
+        source.failures[("fit", 2)] = AppError("garmin_http_401", status=401)
+        worker.backfill_analyses()
+        assert store.run_state(2)["completed"] is None and worker.analysis_retry_at == 0
+        assert store.meta("listing_error") == "garmin_http_401"
+        source.failures = {}
+        with store.db:
+            store.db.execute("DELETE FROM meta WHERE key='listing_error'")
+        clock.now += timedelta(hours=2)
+        drain_backfill(worker)
+        assert sorted(source.downloads) == [1, 2, 3, 9]
+        assert store.analysis_progress()["remaining"] == 0

@@ -355,6 +355,7 @@ def watch(cfg: Config, stop: Stop, *, bootstrap_if_needed: bool = False) -> None
                                     worker.health_retry_at,
                                     worker.archive_retry_at,
                                     worker.training_retry_at,
+                                    worker.analysis_retry_at,
                                 )
                                 if at
                             ),

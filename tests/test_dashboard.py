@@ -365,7 +365,7 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
         assert status == 200 and "Cache-Control: no-store" in headers
         assert '<html lang="nl">' in overview and "Gegevens van Garmin." in overview
         assert f"/runs/{run.id}" in overview and "Laatste hardlooptraining" in overview
-        assert "Geschiedenis importeren of details" in request(server, "/activities")[2]
+        assert "Geschiedenis importeren en analysevoortgang" in request(server, "/activities")[2]
         assert "Werkt normaal" in request(server, "/status")[2]
         detail = request(server, f"/runs/{run.id}")[2]
         assert "Metingen" in detail and "Meetreeks" in detail and "Afstand" in detail
@@ -405,7 +405,10 @@ def test_dashboard_queues_summary_details_without_hiding_run(tmp_path, monkeypat
         _, headers, page = request(server, "/activities")
         assert "Referrer-Policy: same-origin" in headers
         assert "Alleen samenvatting" in page
-        assert "Loopdetails ophalen (1)" in request(server, "/status")[2]
+        status_page = request(server, "/status")[2]
+        assert "Ontbrekende trainingsanalyses worden automatisch aangevuld" in status_page
+        assert "<td>1</td><td>0</td><td>1</td><td>0</td>" in status_page
+        assert 'action="/enrich"' not in status_page  # Enrichment runs automatically.
         form = {"csrf": server.csrf}
         assert request(server, "/enrich", peer="8.8.8.8", body=form)[0] == 403
         assert request(server, "/enrich", body=form, origin="null")[0] == 403
@@ -890,7 +893,8 @@ def test_health_metric_week_and_similar_run_links_use_local_activity_types(tmp_p
         assert marker.is_file() and (marker, marker.stat().st_mtime_ns) in dashboard_requests(
             tmp_path
         )
-        assert "Analyse staat in de wachtrij" in request(server, "/runs/100")[2]
+        page = request(server, "/runs/100")[2]
+        assert "Analyse wordt verwerkt" in page and "Trainingsanalyse ophalen" not in page
 
 
 def test_sparse_health_chart_keeps_missing_dates_and_links(tmp_path, monkeypatch):
@@ -1479,3 +1483,47 @@ def test_activity_metrics_omit_unavailable_values_and_use_sport_units():
     ]
     assert activity_metrics("other", {"distance_m": 0, "timer_s": None, "heart_rate_bpm": 0}) == []
     assert activity_metrics("running", {}) == []
+
+
+def test_activity_pages_show_automatic_analysis_status_and_status_progress(tmp_path, monkeypatch):
+    sample = json.loads(Path("docs/examples/run.json").read_text())
+    retry_at = utcnow() + timedelta(hours=2)
+    base = {"zones": None, "workouts": [], "matched_laps": [], "checked_at": START.isoformat()}
+    with configure(tmp_path, monkeypatch) as server:
+        with open_store(tmp_path, write=True) as store:
+            with store.db:
+                store.set_meta("initialized", str(START.timestamp()))
+                for ident in (100, 101):
+                    store.discover(Run(ident, "running", START, {}), START.timestamp())
+                    store.finish(ident, START.timestamp(), sample | {"activity_id": ident})
+                store.discover_activity(Activity(102, "walking", START, {}), START.timestamp())
+                store.save_training_analysis(
+                    100,
+                    START.timestamp(),
+                    base
+                    | {
+                        "status": "retry",
+                        "attempts": 1,
+                        "retry_at": retry_at.timestamp(),
+                        "errors": {"workout": "garmin_http_503"},
+                    },
+                )
+                store.save_training_analysis(
+                    101,
+                    START.timestamp(),
+                    base | {"status": "complete", "errors": {"recording": "garmin_http_404"}},
+                )
+            store.export_pending()
+        failed = request(server, "/runs/100")[2].split('id="training-analysis"', 1)[1]
+        assert "Garmin-gegevens konden tijdelijk niet worden opgehaald" in failed
+        assert "Automatische nieuwe poging na" in failed
+        assert 'action="/runs/100/analysis"' in failed and "Nu opnieuw proberen" in failed
+        unavailable = request(server, "/runs/101")[2].split('id="training-analysis"', 1)[1]
+        assert "Niet alle gegevens zijn beschikbaar bij Garmin" in unavailable
+        assert "/analysis" not in unavailable.split("</section>", 1)[0]
+        pending = request(server, "/activities/102")[2].split('id="training-analysis"', 1)[1]
+        assert "Analyse wacht op automatische verwerking" in pending
+        assert "Trainingsanalyse ophalen" not in pending
+        status = request(server, "/status")[2].split('id="garmin-imports"', 1)[1]
+        assert "<td>3</td><td>1</td><td>2</td><td>1</td>" in status
+        assert "Tijdelijk mislukte analyses worden opnieuw geprobeerd na" in status

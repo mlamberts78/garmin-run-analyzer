@@ -400,12 +400,10 @@ def system_status(
     config: Config, status: dict[str, Any], csrf: str, feedback: str, workouts: str = ""
 ) -> str:
     zone = ZoneInfo(config.timezone)
-    summary_count = 0
-    activity_summary_count = 0
+    progress = ""
     if status["initialized"]:
         with open_store(config.data) as store:
-            summary_count = store.enrichable_count()
-            activity_summary_count = store.activity_enrichable_count()
+            progress = analysis_progress(store.analysis_progress(), store.garmin_retry_at(), zone)
     condition = status["worker"] if status["initialized"] else "bootstrap_required"
     tone = "good" if condition == "healthy" else "caution"
     counts, requests = status["counts"], status["requests"]
@@ -453,15 +451,9 @@ def system_status(
             for item in status["recent_errors"]
         ]
         problems += f'<details class="panel errors"><summary>Recente fouten ({len(errors)})</summary>{table(("Tijd", "Fase", "Fout"), errors)}</details>'
-    action = ""
+    action = progress
     if requests["details"]:
-        action = '<p class="muted" role="status">Details van oudere activiteiten aangevraagd. De verwerking moet nog beginnen.</p>'
-    elif summary_count or activity_summary_count:
-        label = "Activiteitsdetails ophalen" if activity_summary_count else "Loopdetails ophalen"
-        action = f'''<form method="post" action="/enrich">
-<input type="hidden" name="csrf" value="{text(csrf)}">
-<button type="submit">{label} ({summary_count + activity_summary_count})</button></form>
-<p class="muted">Haal beschikbare rondes en meetpunten op voor oudere activiteiten.</p>'''
+        action += '<p class="muted" role="status">Details van oudere activiteiten aangevraagd. De verwerking moet nog beginnen.</p>'
     if counts["awaiting_details"]:
         action += f'<p class="muted" role="status">Oudere hardloopactiviteiten die wachten op details: {counts["awaiting_details"]}. Open een hardloopactiviteit om de status te zien.</p>'
     message = f'<p class="message" role="status">{text(feedback)}</p>' if feedback else ""
@@ -544,7 +536,7 @@ def overview(
 <section class="panel activity"><div class="heading"><h2>Recente activiteiten</h2>
 <form class="controls" method="get" action="/activities"><label>Gegevens <select name="quality">{quality_options}</select></label>
 <label>Rijen <select name="size">{size_options}</select></label><button class="secondary" type="submit">Toepassen</button></form></div>
-{recent}{pagination}<p class="muted"><a href="/status#garmin-imports">Geschiedenis importeren of details in bulk ophalen</a></p></section>""",
+{recent}{pagination}<p class="muted"><a href="/status#garmin-imports">Geschiedenis importeren en analysevoortgang</a></p></section>""",
     )
 
 
@@ -1554,6 +1546,29 @@ def archive_panel(status: dict[str, Any], csrf: str, zone: ZoneInfo) -> str:
 {activity_and_health}{form}<p class="muted">Dagdetails zoals hartslag haal je per datum op.</p></div>"""
 
 
+def analysis_progress(progress: dict[str, Any], garmin_retry_at: float, zone: ZoneInfo) -> str:
+    if not progress["total"]:
+        return '<p class="muted">Er zijn nog geen activiteiten om te analyseren.</p>'
+    message = (
+        "Alle activiteiten hebben een trainingsanalyse."
+        if not progress["remaining"]
+        else "Ontbrekende trainingsanalyses worden automatisch aangevuld, nieuwste activiteiten eerst."
+    )
+    notes = []
+    if progress["failed"] and (retry := retry_time(progress["retry_at"] or 0, zone)):
+        notes.append(f"Tijdelijk mislukte analyses worden opnieuw geprobeerd na {retry}.")
+    if progress["remaining"] and (retry := retry_time(garmin_retry_at, zone)):
+        notes.append(f"Garmin-aanvragen worden hervat na {retry}.")
+    rows = [
+        tuple(format_number(progress[key]) for key in ("total", "complete", "remaining", "failed"))
+    ]
+    return (
+        f'<p role="status">{text(message)}</p>'
+        + table(("Activiteiten", "Verwerkt", "Te gaan", "Tijdelijk mislukt"), rows)
+        + "".join(f'<p class="muted">{text(note)}</p>' for note in notes)
+    )
+
+
 def history_panel(status: dict[str, Any], csrf: str, zone: ZoneInfo, details: str) -> str:
     if not status["initialized"]:
         return ""
@@ -1573,7 +1588,7 @@ def history_panel(status: dict[str, Any], csrf: str, zone: ZoneInfo, details: st
         note = f"{note} {outcome} · {when}".strip()
     return f"""<section class="panel" id="garmin-imports"><h2>Garmin-imports</h2>
 {archive_panel(status, csrf, zone)}<div class="import-tools">
-<div><h3>Activiteitsdetails</h3>{details or '<p class="muted">Er staan geen oudere activiteiten in de wachtrij voor details.</p>'}</div>
+<div><h3>Trainingsanalyse</h3>{details or '<p class="muted">Er staan geen oudere activiteiten in de wachtrij voor details.</p>'}</div>
 <p class="muted" role="status">{text(note)}</p>
 </div></section>"""
 
@@ -3283,15 +3298,28 @@ def training_panel(
     retry_at: float = 0,
 ) -> str:
     base = "runs" if running else "activities"
-    action = f'''<form method="post" action="/{base}/{activity_id}/analysis">
-<input type="hidden" name="csrf" value="{text(csrf)}"><button type="submit"{" disabled" if pending else ""}>Trainingsanalyse ophalen</button></form>'''
-    header = f'<div class="heading"><h2>Trainingsanalyse</h2>{action}</div>'
+    state = (report or {}).get("status")
+    action = ""
+    notes = []
     if pending:
-        header += '<p class="muted" role="status">Analyse staat in de wachtrij. Vernieuw de pagina om de voortgang te zien.</p>'
-        if retry := retry_time(retry_at, zone):
-            header += f'<p class="muted">Garmin-aanvragen worden hervat na {text(retry)}.</p>'
+        notes.append("Analyse wordt verwerkt. Vernieuw de pagina om de voortgang te zien.")
+    elif state == "retry" and report:
+        notes.append("Garmin-gegevens konden tijdelijk niet worden opgehaald.")
+        if retry := retry_time(report["retry_at"], zone):
+            notes.append(f"Automatische nieuwe poging na {retry}.")
+        action = f'''<form method="post" action="/{base}/{activity_id}/analysis">
+<input type="hidden" name="csrf" value="{text(csrf)}"><button class="secondary" type="submit">Nu opnieuw proberen</button></form>'''
+    elif state != "complete":
+        notes.append("Analyse wacht op automatische verwerking.")
+    elif report and report["errors"]:
+        notes.append("Niet alle gegevens zijn beschikbaar bij Garmin.")
+    if state != "complete" and (retry := retry_time(retry_at, zone)):
+        notes.append(f"Garmin-aanvragen worden hervat na {retry}.")
+    header = f'<div class="heading"><h2>Trainingsanalyse</h2>{action}</div>'
+    if notes:
+        header += f'<p class="muted" role="status">{text(" ".join(notes))}</p>'
     if not report:
-        return f'<section class="panel" id="training-analysis">{header}<p class="muted">Haal de tijd per Garmin-hartslagzone en eventuele trainingsstappen op.</p></section>'
+        return f'<section class="panel" id="training-analysis">{header}<p class="muted">Tijd per hartslagzone en eventuele trainingsstappen verschijnen hier na de automatische analyse.</p></section>'
     body = ""
     zones = report["zones"]
     if zones and zones["seconds"] is not None and sum(zones["seconds"]) > 0:

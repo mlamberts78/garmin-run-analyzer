@@ -37,7 +37,7 @@ The optional **Agenda** (training planner) supports reusable running and cycling
 An optional Garmin Connect calendar export adds upcoming workouts to **Training** and the **list_planned_workouts** MCP tool. [Set up the Garmin calendar](docs/runbook.md#upcoming-garmin-workouts)
 
 1. **Garmin Connect** receives the activity when your watch syncs. The analyzer checks Garmin every 15 minutes by default. It imports each new run and calculates the available measurements, trends, and training comparisons locally. Garmin can take longer to make the FIT file available. The analyzer retries delayed data and can publish a partial report if data is still missing.
-2. **Activiteiten** shows the newest discovered run and lets you choose **Nu synchroniseren** after your watch syncs. **Recente activiteiten** shows runs, walks, rowing sessions and other Garmin activities. Open an activity for its import status and available measurements, laps, and recording charts. Runs also offer pace analysis and JSON download. Virtual runs and treadmill runs are labeled by their Garmin activity type. Open **Status → Garmin-imports** to fetch details in bulk or import more history.
+2. **Activiteiten** shows the newest discovered run and lets you choose **Nu synchroniseren** after your watch syncs. **Recente activiteiten** shows runs, walks, rowing sessions and other Garmin activities. Open an activity for its import status and available measurements, laps, and recording charts. Runs also offer pace analysis and JSON download. Virtual runs and treadmill runs are labeled by their Garmin activity type. Training analyses are completed automatically, also for historical activities. Open **Status → Garmin-imports** to follow their progress or import more history.
 
 ## Commands
 

@@ -191,6 +191,13 @@ RETRYABLE = """(completed IS NULL OR EXISTS (
     SELECT 1 FROM json_each(payload,'$.warnings')
     WHERE value IN ('bootstrap_summary','details_unavailable','fit_unavailable','no_fit_records')
 ))"""
+# Activities that can receive a training analysis. Imported rows have their Garmin details or
+# a final partial report, so the analysis no longer waits for the activity import.
+ANALYZABLE = f"""SELECT id, started, 1 AS is_run,
+        completed IS NOT NULL AND payload IS NOT NULL AND NOT {SUMMARY_ONLY} AS imported
+    FROM activities WHERE kind!='pruned'
+    UNION ALL SELECT id, started, 0, payload IS NOT NULL AND next_attempt IS NULL
+    FROM other_activities"""
 RUN_STATE = f"""id, kind, started, metrics, payload, exported, completed, attempts,
                 next_attempt AS details_retry_at, import_stage, import_error, {RETRYABLE} AS retryable,
                 {SUMMARY_ONLY} AS summary_only, json_extract(payload, '$.partial') AS partial"""
@@ -557,20 +564,58 @@ class Store:
             ).fetchone()[0]
         )
 
-    def queue_enrichment(self, now: float) -> int:
+    def queue_enrichment(
+        self, now: float, *, limit: int = -1, discovered: float | None = None
+    ) -> int:
         # Keep the current export available and give the detail fetch a new retry window.
+        # Automatic backfill passes a bounded newest-first batch and an expired retry window.
+        found = now if discovered is None else discovered
         with self.db:
             cursor = self.db.execute(
                 f"""UPDATE activities SET completed=NULL, discovered=?, attempts=0, next_attempt=0
-                    WHERE {ENRICHABLE}""",
-                (now,),
+                    WHERE id IN (SELECT id FROM activities WHERE {ENRICHABLE}
+                                 ORDER BY started DESC, id DESC LIMIT ?)""",
+                (found, limit),
             )
             activities = self.db.execute(
                 """UPDATE other_activities SET discovered=?, next_attempt=?
-                    WHERE payload IS NULL AND next_attempt IS NULL""",
-                (now, now),
+                    WHERE id IN (SELECT id FROM other_activities
+                                 WHERE payload IS NULL AND next_attempt IS NULL
+                                 ORDER BY started DESC, id DESC LIMIT ?)""",
+                (found, now, limit),
             )
             return cursor.rowcount + activities.rowcount
+
+    def next_analysis(self, now: float) -> sqlite3.Row | None:
+        """Return the newest imported activity whose training analysis is due."""
+        row: sqlite3.Row | None = self.db.execute(
+            f"""SELECT sessions.id, sessions.is_run FROM ({ANALYZABLE}) AS sessions
+               LEFT JOIN training_analysis AS analysis ON analysis.activity_id=sessions.id
+               WHERE sessions.imported AND (analysis.payload IS NULL OR (
+                   json_extract(analysis.payload, '$.status') IS NOT 'complete'
+                   AND COALESCE(json_extract(analysis.payload, '$.retry_at'), 0) <= ?))
+               ORDER BY sessions.started DESC, sessions.id DESC LIMIT 1""",
+            (now,),
+        ).fetchone()
+        return row
+
+    def analysis_progress(self) -> dict[str, Any]:
+        total, complete, failed, retry_at = self.db.execute(
+            f"""SELECT count(*),
+                   count(*) FILTER (WHERE json_extract(analysis.payload, '$.status')='complete'),
+                   count(*) FILTER (WHERE json_extract(analysis.payload, '$.status')='retry'),
+                   min(json_extract(analysis.payload, '$.retry_at'))
+                       FILTER (WHERE json_extract(analysis.payload, '$.status')='retry')
+               FROM ({ANALYZABLE}) AS sessions
+               LEFT JOIN training_analysis AS analysis ON analysis.activity_id=sessions.id"""
+        ).fetchone()
+        return {
+            "total": total,
+            "complete": complete,
+            "remaining": total - complete,
+            "failed": failed,
+            "retry_at": retry_at,
+        }
 
     def queue_run_retry(self, activity_id: int, now: float) -> bool:
         with self.db:
@@ -715,7 +760,6 @@ class Store:
     def prune(self, before: float) -> None:
         with self.db:
             self.db.execute("DELETE FROM health_cache WHERE fetched<?", (before,))
-            self.db.execute("DELETE FROM training_analysis WHERE fetched<?", (before,))
             self.db.execute(
                 """DELETE FROM activity_analyses WHERE activity_id IN (
                        SELECT id FROM other_activities WHERE discovered<?
@@ -734,6 +778,13 @@ class Store:
                     (row[0],),
                 )
                 self.remove_activity_analysis(row[0])
+        # Keep analyses of retained activities so the automatic backfill does not repeat them.
+        with self.db:
+            self.db.execute(
+                """DELETE FROM training_analysis WHERE activity_id NOT IN (
+                       SELECT id FROM activities WHERE kind!='pruned'
+                       UNION ALL SELECT id FROM other_activities)"""
+            )
 
     def status(self, now: float) -> dict[str, Any]:
         def iso(value: str | None) -> str | None:

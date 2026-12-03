@@ -60,6 +60,21 @@ ARCHIVE_ACTIVITY_DAYS = 90
 ARCHIVE_HEALTH_DAYS = 30
 ARCHIVE_STEP_SECONDS = 2
 ARCHIVE_STOP_ERRORS = {"garmin_http_401", "garmin_token_expired", "missing_garmin_api_key"}
+# Garmin failures that stop every further analysis request until the shared backoff or next poll.
+ANALYSIS_BLOCKERS = {"garmin_http_401", "garmin_http_429", *ARCHIVE_STOP_ERRORS}
+ANALYSIS_RETRY_SECONDS = 3600
+ANALYSIS_MAX_RETRY_SECONDS = 7 * 86400
+
+
+def temporary_error(code: str) -> bool:
+    """Return whether a stored Garmin error code may succeed on a later attempt."""
+    # A 403 may come from a temporary permission problem, so it is retried with a long backoff.
+    return code in {
+        "garmin_connection_error",
+        "garmin_cache_io_error",
+        "garmin_http_403",
+        "garmin_http_408",
+    } or code.startswith("garmin_http_5")
 
 
 class Worker:
@@ -82,6 +97,7 @@ class Worker:
         self.health_retry_at = 0.0
         self.archive_retry_at = 0.0
         self.training_retry_at = 0.0
+        self.analysis_retry_at = 0.0
 
     def report(self, stage: str, code: str) -> None:
         now = self.clock().timestamp()
@@ -199,6 +215,9 @@ class Worker:
             warnings = []
             stage = "details"
             failure: tuple[str | None, str | None] = (None, None)
+            # Saved details imply their context was stored with the analysis before a FIT retry.
+            context: dict[str, Any] | None = None if details is None else {}
+            checked: dict[str, str] = {}
             try:
                 if details is None:
                     try:
@@ -212,6 +231,7 @@ class Worker:
                             raise
                         warnings.append("details_unavailable")
                         failure = (stage, exc.code)
+                        checked["activity"] = exc.code
                         self.report(stage, exc.code)
                     else:
                         with self.store.db:
@@ -254,15 +274,7 @@ class Worker:
                         break
                     continue
                 warnings.append("fit_unavailable")
-            auto = (
-                self.automatic_zones(activity, fit) if isinstance(activity, Run) and fit else None
-            )
-            if (
-                fit
-                and not running
-                and (evidence := self.activity_workout_evidence(activity, fit, self.clock()))
-            ):
-                auto = {**(self.store.training_analysis(activity.id) or {}), **evidence}
+                checked["recording"] = exc.code
             with self.store.db:
                 if isinstance(activity, Run):
                     self.store.finish(
@@ -276,8 +288,13 @@ class Worker:
                         activity, details or {}, fit, self.cfg.bin_seconds, warnings
                     )
                     self.store.finish_activity(activity.id, payload, failure)
-                if auto is not None:
-                    self.store.save_training_analysis(activity.id, now, auto)
+            self.analyze(
+                activity,
+                activity.metrics,
+                fit=fit,
+                context=context if context is not None else {},
+                checked=checked,
+            )
             if self.store.garmin_retry_at() > self.clock().timestamp():
                 break
         return successful
@@ -307,78 +324,160 @@ class Worker:
             self.store.set_meta("heart_rate_zones_snapshot", compact(snapshot))
         return snapshot
 
-    def automatic_zones(self, activity: Run, fit: FitRun) -> dict[str, Any]:
-        now = self.clock()
-        report = self.store.training_analysis(activity.id) or {}
-        histogram = heart_rate_time(fit)
+    def analyze(
+        self,
+        activity: Run | Activity,
+        metrics: Metrics,
+        *,
+        zones_only: bool = False,
+        fit: FitRun | None = None,
+        context: dict[str, Any] | None = None,
+        checked: dict[str, str] | None = None,
+    ) -> bool:
+        """Save every available training analysis field and return False when Garmin blocks.
 
-        def fetch() -> tuple[dict[str, list[int]], dict[str, float]] | None:
-            if self.store.garmin_retry_at() > now.timestamp():
+        Imports pass their FIT recording, activity context and import errors so the same data is
+        not requested twice. A full analysis is complete when every remaining error is permanent.
+        """
+        now = self.clock()
+        running = isinstance(activity, Run)
+        known = dict(checked or {})
+        errors: dict[str, str] = {}
+        blocked = False
+
+        def fetch[T](label: str, action: Callable[[], T]) -> T | None:
+            nonlocal blocked
+            if blocked or label in known:
                 return None
             try:
-                return self.source.heart_rate_zones()
+                self.wait(0)
+                return action()
             except AppError as exc:
-                with self.store.db:
-                    self.store.defer_garmin(now.timestamp(), exc)
-                    self.store.set_meta(
-                        "heart_rate_zones_snapshot",
-                        compact(
-                            {
-                                "fetched": now.timestamp(),
-                                "profiles": {},
-                                "running_reference": {},
-                                "error": exc.code,
-                            }
-                        ),
-                    )
+                if exc.code in ANALYSIS_BLOCKERS or exc.status == 429 or exc.retry_after:
+                    with self.store.db:
+                        self.store.defer_garmin(self.clock().timestamp(), exc)
+                    blocked = True
+                elif label != "workout" or exc.status != 404:
+                    errors[label] = exc.code
                 return None
 
-        snapshot = self.zone_snapshot(now, fetch) if histogram else None
-        self.add_zone_results(activity, report, snapshot, histogram, fit.summary["timer_s"])
-        report.setdefault("workouts", [])
-        report.setdefault("matched_laps", [])
-        report.setdefault("errors", {})
-        report["checked_at"] = now.isoformat()
-        report["interval_workout"] = fit.interval_workout
-        report["heart_rate_time"] = {str(bpm): seconds for bpm, seconds in histogram.items()}
-        report["heart_rate_timer_s"] = fit.summary["timer_s"]
-        report["elevation"] = elevation_bins(fit, self.cfg.bin_seconds)
-        report["elevation_bin_s"] = self.cfg.bin_seconds
-        report.update(self.activity_workout_evidence(activity, fit, now))
-        return report
-
-    def activity_workout_evidence(
-        self, activity: Run | Activity, fit: FitRun, now: datetime
-    ) -> dict[str, Any]:
-        if not self.cfg.workouts.enabled or self.store.garmin_retry_at() > now.timestamp():
-            return {}
-        day = (
-            activity.start.astimezone(ZoneInfo(self.cfg.workouts.timezone or self.cfg.timezone))
-            .date()
-            .isoformat()
-        )
-        if not self.store.db.execute(
-            "SELECT 1 FROM workout_occurrences WHERE day=? AND state='published' LIMIT 1",
-            (day,),
-        ).fetchone():
-            return {}
-        try:
-            plans = self.source.workouts(activity.id)
-        except AppError as exc:
-            if exc.status == 429 or exc.retry_after:
+        def zones() -> tuple[dict[str, list[int]], dict[str, float]] | None:
+            settings = fetch("zones", self.source.heart_rate_zones)
+            if settings is None and "zones" in errors:
+                # Reuse the failed lookup briefly instead of repeating it for every activity.
+                failed = {"profiles": {}, "running_reference": {}, "error": errors.pop("zones")}
                 with self.store.db:
-                    self.store.defer_garmin(now.timestamp(), exc)
-            return {}
-        return (
-            {
-                "workouts": plans,
-                "matched_laps": workout_laps(fit, plans),
-                "checked_at": now.isoformat(),
-                "errors": {},
-            }
-            if plans
-            else {}
+                    self.store.set_meta(
+                        "heart_rate_zones_snapshot", compact({"fetched": now.timestamp(), **failed})
+                    )
+            return settings
+
+        snapshot = self.zone_snapshot(now, zones)
+        if snapshot is None and not blocked:
+            snapshot = json.loads(self.store.meta("heart_rate_zones_snapshot") or "null")
+        if snapshot and snapshot.get("error"):
+            errors["zones"] = snapshot["error"]
+        previous = self.store.training_analysis(activity.id) or {}
+        report = {**previous, **(context or {})}
+        plans = previous.get("workouts", [])
+        found = None
+        if not zones_only:
+            found = fetch("workout", lambda: self.source.workouts(activity.id))
+            if found is not None:
+                plans = found
+            elif not blocked and "workout" not in errors:
+                plans = []  # Garmin confirmed that the activity has no structured workout.
+        details = None
+        if running and context is None and not report.get("activity_lthr"):
+            known_threshold = report.get("friel") or {}
+            if not (
+                known_threshold.get("confidence") in {"recorded", "configured"}
+                and known_threshold.get("seconds")
+            ):
+                found_context = fetch(
+                    "lactate_threshold", lambda: self.source.run_details(activity.id)
+                )
+                if found_context is not None:
+                    details = found_context[0]
+                    report.update(found_context[1])
+        if (
+            not zones_only
+            and context is None
+            and details is None
+            and "activity_training_load" not in metrics
+        ):
+            details = fetch(
+                "activity",
+                lambda: self.source.details(
+                    activity.id, activity_kind=None if running else activity.kind
+                ),
+            )
+        if details:
+            with self.store.db:
+                self.store.fill_training_metrics(activity.id, details, running=running)
+            self.store.export_pending()
+        saved_histogram = report.get("heart_rate_time")
+        # Download the recording again only for new workout steps that still need FIT laps.
+        unmatched = bool(found) and (
+            found != previous.get("workouts") or not previous.get("matched_laps")
         )
+        if fit is None and (saved_histogram is None or unmatched):
+            fit = fetch("recording", lambda: self.fetch_fit(activity))
+        timer: float | None
+        if fit is not None:
+            histogram = heart_rate_time(fit)
+            timer = fit.summary["timer_s"]
+            report["interval_workout"] = fit.interval_workout
+            report["heart_rate_time"] = {str(bpm): seconds for bpm, seconds in histogram.items()}
+            report["heart_rate_timer_s"] = timer
+            if running:
+                report["elevation"] = elevation_bins(fit, self.cfg.bin_seconds)
+                report["elevation_bin_s"] = self.cfg.bin_seconds
+        else:
+            histogram = {int(bpm): seconds for bpm, seconds in (saved_histogram or {}).items()}
+            timer = report.get("heart_rate_timer_s")
+        self.add_zone_results(activity, report, snapshot, histogram, timer)
+        if fit is not None and not zones_only:
+            matched = workout_laps(fit, plans)
+        elif plans == previous.get("workouts"):
+            matched = previous.get("matched_laps", [])
+        else:
+            matched = []
+        errors = {**known, **errors}
+        if zones_only:
+            errors = {
+                **{
+                    key: code
+                    for key, code in previous.get("errors", {}).items()
+                    if key not in {"zones", "recording", "lactate_threshold"}
+                },
+                **errors,
+            }
+        report.update(
+            checked_at=now.isoformat(), workouts=plans, matched_laps=matched, errors=errors
+        )
+        report.setdefault("zones", None)
+        if blocked:
+            # Keep a finished analysis unchanged and keep newly downloaded data of an unfinished one.
+            if previous.get("status") != "complete" and (fit is not None or context):
+                report.pop("status", None)
+                with self.store.db:
+                    self.store.save_training_analysis(activity.id, now.timestamp(), report)
+            return False
+        if not zones_only:
+            report.pop("retry_at", None)
+            if any(temporary_error(code) for code in errors.values()):
+                attempts = int(previous.get("attempts", 0)) + 1
+                delay = min(
+                    ANALYSIS_MAX_RETRY_SECONDS, ANALYSIS_RETRY_SECONDS * 4 ** (attempts - 1)
+                )
+                report.update(status="retry", attempts=attempts, retry_at=now.timestamp() + delay)
+            else:
+                report.pop("attempts", None)
+                report["status"] = "complete"
+        with self.store.db:
+            self.store.save_training_analysis(activity.id, now.timestamp(), report)
+        return True
 
     def add_zone_results(
         self,
@@ -457,6 +556,7 @@ class Worker:
         self.process_health_request()
         self.process_training_request()
         self.process_archive()
+        self.backfill_analyses()
 
     def queue_run_retries(self, now: float) -> tuple[int, ...]:
         queued: list[int] = []
@@ -756,102 +856,53 @@ class Worker:
         if row is None:
             marker.unlink(missing_ok=True)
             return
-        running = run is not None
-        activity = (Run if running else Activity)(
+        activity = (Run if run is not None else Activity)(
             activity_id, row["kind"], datetime.fromtimestamp(row["started"], UTC), {}
         )
-        errors: dict[str, str] = {}
-        rate_limited = False
-
-        def fetch[T](label: str, action: Callable[[], T]) -> T | None:
-            nonlocal rate_limited
-            if rate_limited:
-                return None
-            try:
-                self.wait(0)
-                return action()
-            except AppError as exc:
-                if label != "workout" or exc.status != 404:
-                    errors[label] = exc.code
-                if exc.status == 429 or exc.retry_after:
-                    with self.store.db:
-                        self.store.defer_garmin(self.clock().timestamp(), exc)
-                    rate_limited = True
-                return None
-
-        snapshot = self.zone_snapshot(now, lambda: fetch("zones", self.source.heart_rate_zones))
-        if snapshot and snapshot.get("error"):
-            errors["zones"] = snapshot["error"]
-        previous = self.store.training_analysis(activity_id) or {}
-        plans = (
-            previous.get("workouts", [])
-            if zones_only
-            else (fetch("workout", lambda: self.source.workouts(activity_id)) or [])
-        )
-        report = {**previous}
-        if running and not report.get("activity_lthr"):
-            known = report.get("friel") or {}
-            if not (known.get("confidence") in {"recorded", "configured"} and known.get("seconds")):
-                context = fetch("lactate_threshold", lambda: self.source.run_details(activity_id))
-                if context is not None:
-                    report.update(context[1])
-        saved_histogram = report.get("heart_rate_time")
-        timer: float | None
-        fit = None
-        if saved_histogram is None or (not zones_only and plans):
-            fit = fetch("recording", lambda: self.fetch_fit(activity))
-        if fit is not None:
-            histogram = heart_rate_time(fit)
-            timer = fit.summary["timer_s"]
-            report["interval_workout"] = fit.interval_workout
-            report["heart_rate_time"] = {str(bpm): seconds for bpm, seconds in histogram.items()}
-            report["heart_rate_timer_s"] = timer
-            if running:
-                report["elevation"] = elevation_bins(fit, self.cfg.bin_seconds)
-                report["elevation_bin_s"] = self.cfg.bin_seconds
-        else:
-            histogram = {int(bpm): seconds for bpm, seconds in (saved_histogram or {}).items()}
-            timer = report.get("heart_rate_timer_s")
-        self.add_zone_results(activity, report, snapshot, histogram, timer)
-        if not zones_only and "activity_training_load" not in json.loads(row["metrics"] or "{}"):
-            details = fetch(
-                "activity",
-                lambda: self.source.details(
-                    activity_id, activity_kind=None if running else activity.kind
-                ),
-            )
-            if details:
-                with self.store.db:
-                    self.store.fill_training_metrics(activity_id, details, running=running)
-                self.store.export_pending()
-        if not rate_limited:
-            previous_errors = previous.get("errors", {}) if zones_only else {}
-            report.update(
-                checked_at=now.isoformat(),
-                workouts=plans,
-                matched_laps=workout_laps(fit, plans)
-                if fit and not zones_only
-                else previous.get("matched_laps", []),
-                errors={
-                    **{
-                        key: code
-                        for key, code in previous_errors.items()
-                        if key not in {"zones", "recording", "lactate_threshold"}
-                    },
-                    **errors,
-                },
-            )
-            with self.store.db:
-                self.store.save_training_analysis(activity_id, now.timestamp(), report)
-            marker.unlink(missing_ok=True)
-            if not zones_only:
-                zone_request_path(self.cfg.data, activity_id).unlink(missing_ok=True)
-            elif next_zone_request(self.cfg.data):
-                self.training_retry_at = self.clock().timestamp() + 2
-                with self.store.db:
-                    self.store.set_meta("zone_queue_retry_at", str(self.training_retry_at))
-        else:
+        if not self.analyze(activity, json.loads(row["metrics"] or "{}"), zones_only=zones_only):
             self.training_retry_at = self.store.garmin_retry_at()
+            return
+        marker.unlink(missing_ok=True)
+        if not zones_only:
+            zone_request_path(self.cfg.data, activity_id).unlink(missing_ok=True)
+        elif next_zone_request(self.cfg.data):
+            self.training_retry_at = self.clock().timestamp() + 2
+            with self.store.db:
+                self.store.set_meta("zone_queue_retry_at", str(self.training_retry_at))
+
+    def backfill_analyses(self) -> None:
+        """Complete one bounded step of the historical training analysis backfill."""
+        self.analysis_retry_at = 0.0
+        now = self.clock().timestamp()
+        if self.store.meta("listing_error") in GARMIN_IMPORT_BLOCKERS:
+            return  # The next successful poll clears the Garmin block.
+        if (retry := self.store.garmin_retry_at()) > now:
+            self.analysis_retry_at = retry
+            return
+        if self.store.import_due(now, 1) or self.store.queue_enrichment(
+            now, limit=self.cfg.batch, discovered=now - self.cfg.grace
+        ):
+            # Summaries need their FIT recording, which the import also analyzes.
+            self.imports(now)
+            self.store.export_pending()
+        elif row := self.store.next_analysis(now):
+            started = self.store.run_state(row["id"]) if row["is_run"] else None
+            summary = started or self.store.activity_summary(row["id"])
+            if summary is None:
+                return
+            activity = (Run if started else Activity)(
+                row["id"], summary["kind"], datetime.fromtimestamp(summary["started"], UTC), {}
+            )
+            if not self.analyze(activity, json.loads(summary["metrics"] or "{}")):
+                self.analysis_retry_at = self.store.garmin_retry_at()
+                return
+        else:
+            return
+        if self.store.meta("listing_error") in GARMIN_IMPORT_BLOCKERS:
+            return  # An import hit an authentication or rate limit block.
+        self.analysis_retry_at = max(
+            self.store.garmin_retry_at(), self.clock().timestamp() + ARCHIVE_STEP_SECONDS
+        )
 
     def once(self) -> bool:
         now = self.clock()
@@ -870,6 +921,7 @@ class Worker:
         self.process_health_request()
         self.process_training_request()
         self.process_archive()
+        self.backfill_analyses()
         if self.cfg.workouts.enabled and not self.cfg.workouts.error:
             self.refresh_planner()
         if self.cfg.retain:
