@@ -4,6 +4,9 @@ const english = document.documentElement.lang === "en";
 const dashboardLocale = english ? "en-GB" : "nl-NL";
 const ui = (dutch, englishLabel) => english ? englishLabel : dutch;
 
+const languageSwitch = document.querySelector(".language-switch");
+languageSwitch?.addEventListener("change", () => window.location.assign(languageSwitch.value));
+
 for (const button of document.querySelectorAll("button[data-confirm]")) {
   button.form.addEventListener("submit", (event) => {
     if (event.submitter === button && !window.confirm(button.dataset.confirm)) event.preventDefault();

@@ -4,7 +4,7 @@ Garmin Training Hub brings your Garmin Connect activities, health trends, and tr
 
 ![Garmin Training Hub dashboard showing weekly training, recovery, and the latest run](docs/screenshots/dashboard-en.png)
 
-The dashboard opens in Dutch. Select **English** in the header to change languages, or **Nederlands** to switch back. Each browser remembers its choice.
+The dashboard opens in Dutch. Use the language dropdown in the top-right corner to choose **ENG** or **NLD**. Each browser remembers its choice.
 
 The screenshots use synthetic data. [Dutch dashboard](docs/screenshots/dashboard.png)
 

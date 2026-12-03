@@ -284,13 +284,18 @@ def layout(title: str, body: str, *, section: str = "") -> str:
         for href, name in navigation
     )
     selected = language.get()
-    alternative, alternative_name = ("en", "English") if selected == "nl" else ("nl", "Nederlands")
+    languages = "".join(
+        f'<option value="{text(language_url(code))}" lang="{code}" aria-label="{name}"'
+        f"{' selected' if code == selected else ''}>{short}</option>"
+        for code, name, short in (("nl", "Nederlands", "NLD"), ("en", "English", "ENG"))
+    )
     return f"""<!doctype html>
 <html lang="{selected}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{text(translate(title))} · Garmin Training Hub</title><link rel="stylesheet" href="/dashboard.css"></head>
 <body><a class="skip" href="#main">Naar de inhoud</a><header class="top"><div class="shell">
 <a class="brand" href="/"><span class="mark" aria-hidden="true">G</span> Garmin Training Hub</a>
-<nav aria-label="Hoofdnavigatie">{links}<a class="language-switch" href="{text(language_url(alternative))}" lang="{alternative}" hreflang="{alternative}" translate="no">{alternative_name}</a></nav>
+<nav aria-label="Hoofdnavigatie">{links}</nav>
+<select class="language-switch" aria-label="Taal">{languages}</select>
 </div></header>
 <main id="main" class="shell">{body}</main><footer class="shell">Gegevens van Garmin. Afgeleide waarden worden lokaal berekend.</footer>
 <script src="/dashboard.js" defer></script></body></html>"""

@@ -398,7 +398,9 @@ def test_dashboard_remembers_language_and_preserves_filters(tmp_path, monkeypatc
         assert "<h1>Health and recovery</h1>" in page
         assert "Week of 30 November 2026" in page
         assert "Choose period and date" in page
-        assert 'href="/health?period=week&amp;date=2026-12-03&amp;lang=nl"' in page
+        assert '<select class="language-switch" aria-label="Language">' in page
+        assert 'value="/health?period=week&amp;date=2026-12-03&amp;lang=nl"' in page
+        assert 'lang="en" aria-label="English" selected>ENG</option>' in page
 
         english = (("Cookie", "gra_language=en"),)
         for route, heading in (
@@ -417,6 +419,7 @@ def test_dashboard_remembers_language_and_preserves_filters(tmp_path, monkeypatc
         assert status == 404 and "<h1>Page not found</h1>" in page
         _, headers, page = request(server, path + "&lang=nl", request_headers=english)
         assert '<html lang="nl">' in page and "Set-Cookie: gra_language=nl;" in headers
+        assert 'lang="nl" aria-label="Nederlands" selected>NLD</option>' in page
         _, headers, page = request(server, path + "&lang=invalid")
         assert '<html lang="nl">' in page and "Set-Cookie:" not in headers
 
