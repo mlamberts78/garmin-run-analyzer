@@ -16,6 +16,20 @@ PreviewId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 Classification = Literal[
     "recovery", "easy", "long", "tempo", "threshold", "interval", "race", "other"
 ]
+Sport = Literal["running", "cycling", "rowing"]
+WorkoutTarget = Literal[
+    "pace", "heart_rate", "power", "cadence", "speed", "rowing_pace", "stroke_rate"
+]
+SPORT_TARGETS: dict[str, set[str]] = {
+    "running": {"pace", "heart_rate", "power", "cadence"},
+    "cycling": {"speed", "heart_rate", "power", "cadence"},
+    "rowing": {"rowing_pace", "heart_rate", "power", "stroke_rate"},
+}
+SPORT_SUBTYPES = {
+    "running": {"outdoor", "indoor", "treadmill", "virtual", "trail"},
+    "cycling": {"indoor", "outdoor", "virtual"},
+    "rowing": {"indoor", "outdoor"},
+}
 
 
 def local_day(value: str) -> date:
@@ -46,7 +60,7 @@ class Duration(Model):
 
 
 class Target(Model):
-    type: Literal["pace", "heart_rate", "power", "cadence"]
+    type: WorkoutTarget
     low: Annotated[int, Field(strict=True)] | str
     high: Annotated[int, Field(strict=True)] | str
 
@@ -57,11 +71,14 @@ class Target(Model):
             "heart_rate": (25, 255),
             "power": (1, 2000),
             "cadence": (10, 300),
+            "speed": (1, 150),
+            "rowing_pace": (45, 600),
+            "stroke_rate": (5, 80),
         }[self.type]
         normalized = []
         for value in (self.low, self.high):
             if (
-                self.type == "pace"
+                self.type in {"pace", "rowing_pace"}
                 and isinstance(value, str)
                 and re.fullmatch(r"[0-9]{1,2}:[0-5][0-9]", value)
             ):
@@ -80,6 +97,7 @@ class Step(Model):
     kind: Literal["warmup", "run", "recovery", "rest", "cooldown"]
     duration: Duration
     target: Target | None = None
+    intensity: Literal["easy", "moderate", "high", "unclassified"] | None = None
 
 
 class Repeat(Model):
@@ -95,10 +113,11 @@ class Repeat(Model):
 WorkoutStep = Annotated[Step | Repeat, Field(discriminator="kind")]
 
 
-class RunningWorkout(Model):
+class StructuredWorkout(Model):
     name: Annotated[str, Field(min_length=1, max_length=80)]
     description: Annotated[str, Field(max_length=700)] = ""
-    sport_type: Literal["running"] = "running"
+    sport_type: Sport = "running"
+    activity_type: Literal["outdoor", "indoor", "treadmill", "virtual", "trail"] | None = None
     classification: Classification = "other"
     purpose: Annotated[str, Field(max_length=200)] = ""
     notes: Annotated[str, Field(max_length=500)] = ""
@@ -119,10 +138,34 @@ class RunningWorkout(Model):
             raise ValueError("Too many workout steps")
         if self.scheduled_date is not None:
             local_day(self.scheduled_date)
+        if (
+            self.activity_type is not None
+            and self.activity_type not in SPORT_SUBTYPES[self.sport_type]
+        ):
+            raise ValueError("Unsupported activity type for this sport")
+        if any(
+            step.target is not None and step.target.type not in SPORT_TARGETS[self.sport_type]
+            for step in expanded(self)
+        ):
+            raise ValueError("Unsupported target for this sport")
         return self
 
     def definition(self) -> dict[str, Any]:
-        return self.model_dump(exclude={"scheduled_date"}, mode="json")
+        excluded = (
+            {"scheduled_date", "activity_type"}
+            if self.activity_type is None
+            else {"scheduled_date"}
+        )
+        result = self.model_dump(exclude=excluded, mode="json")
+        for item in result["steps"]:
+            for step in item["steps"] if item["kind"] == "repeat" else [item]:
+                if step["intensity"] is None:
+                    del step["intensity"]
+        return result
+
+
+class RunningWorkout(StructuredWorkout):
+    sport_type: Literal["running"] = "running"
 
 
 DayPreference = Annotated[str, Field(min_length=1, max_length=300)] | None
@@ -184,6 +227,75 @@ class TrainingPlan(Model):
         return self
 
 
+SessionRole = Literal["required", "optional", "alternative"]
+
+
+class PlannedWorkout(Model):
+    workout: StructuredWorkout
+    role: SessionRole = "required"
+    alternative_group: Annotated[str, Field(min_length=1, max_length=50)] | None = None
+    selected: bool | None = None
+
+    @model_validator(mode="after")
+    def valid_selection(self):
+        if self.workout.scheduled_date is None:
+            raise ValueError("Every workout in a plan needs a date")
+        if (self.role == "alternative") != (self.alternative_group is not None):
+            raise ValueError("Alternative workouts need an alternative group")
+        if self.role == "required" and self.selected is False:
+            raise ValueError("Required workouts must be selected")
+        return self
+
+    def is_selected(self) -> bool:
+        return self.role == "required" if self.selected is None else self.selected
+
+
+class MultisportPlan(Model):
+    name: Annotated[str, Field(min_length=1, max_length=80)]
+    start_date: Day
+    end_date: Day
+    strategy_id: PreviewId | None = None
+    rest_days: Annotated[list[Day], Field(max_length=90)] = Field(default_factory=list)
+    sessions: Annotated[list[PlannedWorkout], Field(min_length=1, max_length=30)]
+
+    @model_validator(mode="after")
+    def valid_calendar(self):
+        start, end = local_day(self.start_date), local_day(self.end_date)
+        if not 0 <= (end - start).days < 90:
+            raise ValueError("A plan spans between one and ninety days")
+        if any(not start <= local_day(day) <= end for day in self.rest_days):
+            raise ValueError("Rest days must fall within the plan")
+        selections: set[tuple[str, str]] = set()
+        for session in self.sessions:
+            day = session.workout.scheduled_date
+            assert day is not None
+            if not start <= local_day(day) <= end or day in self.rest_days:
+                raise ValueError(
+                    "Training days must fall within the plan and be separate from rest days"
+                )
+            if session.is_selected() and session.alternative_group:
+                key = (day, session.alternative_group)
+                if key in selections:
+                    raise ValueError("Choose one workout for each group of alternatives")
+                selections.add(key)
+        return self
+
+
+def sport_capabilities() -> dict[str, Any]:
+    return {
+        sport: {
+            "target_types": sorted(targets),
+            "activity_types": sorted(SPORT_SUBTYPES[sport]),
+            "structured_garmin_publication": sport in {"running", "cycling"},
+            "garmin_calendar_scheduling": sport in {"running", "cycling"},
+            "local_planning": True,
+            "garmin_preserves_activity_subtype": False,
+            "device_sync_verification": "unavailable",
+        }
+        for sport, targets in SPORT_TARGETS.items()
+    }
+
+
 def parse_model[T: Model](model: type[T], raw: object) -> T:
     try:
         return model.model_validate(raw)
@@ -232,7 +344,7 @@ def parse_model[T: Model](model: type[T], raw: object) -> T:
         raise AppError("invalid_workout_definition:" + ",".join(locations[:5])) from None
 
 
-def expanded(workout: RunningWorkout) -> list[Step]:
+def expanded(workout: StructuredWorkout) -> list[Step]:
     result = []
     for step in workout.steps:
         if isinstance(step, Repeat):
@@ -244,7 +356,9 @@ def expanded(workout: RunningWorkout) -> list[Step]:
     return result
 
 
-def workout_summary(workout: RunningWorkout) -> dict[str, Any]:
+def workout_summary(
+    workout: StructuredWorkout, references: dict[str, Any] | None = None
+) -> dict[str, Any]:
     steps = expanded(workout)
     time_s = sum((step.duration.value or 0) for step in steps if step.duration.type == "time")
     distance_m = sum(
@@ -254,25 +368,48 @@ def workout_summary(workout: RunningWorkout) -> dict[str, Any]:
     estimated_distance: list[float] | None = [float(distance_m), float(distance_m)]
     time_only = all(step.duration.type == "time" for step in steps)
     distance_only = all(step.duration.type == "distance" for step in steps)
+    duration_coverage = distance_coverage = 0
+    partial_times = 0.0
+    partial_distances = 0.0
+    intensity = {category: 0.0 for category in ("easy", "moderate", "high", "unclassified")}
+    unresolved_intensity = 0
     for step in steps:
         duration, target = step.duration, step.target
+        speeds = target_speeds(target)
+        duration_value = float(duration.value or 0) if duration.type == "time" else None
+        distance_value = float(duration.value or 0) if duration.type == "distance" else None
+        if speeds and duration_value is not None:
+            distance_value = sum(duration_value * speed for speed in speeds) / 2
+        if speeds and duration.type == "distance" and distance_value is not None:
+            duration_value = sum(distance_value / speed for speed in speeds) / 2
+        if duration_value is None:
+            unresolved_intensity += 1
+        else:
+            duration_coverage += 1
+            partial_times += duration_value
+            intensity[planned_step_intensity(step, workout.classification, references or {})] += (
+                duration_value
+            )
+        if distance_value is not None:
+            distance_coverage += 1
+            partial_distances += distance_value
         if duration.type == "lap_button":
             estimated_time = estimated_distance = None
             continue
-        if target is None or target.type != "pace":
+        if not speeds:
             if duration.type == "time":
                 estimated_distance = None
             else:
                 estimated_time = None
             continue
         assert duration.value is not None
-        fast, slow = int(target.low), int(target.high)
+        slow, fast = speeds
         if duration.type == "time" and estimated_distance is not None:
-            estimated_distance[0] += 1000 * duration.value / slow
-            estimated_distance[1] += 1000 * duration.value / fast
+            estimated_distance[0] += duration.value * slow
+            estimated_distance[1] += duration.value * fast
         if duration.type == "distance" and estimated_time is not None:
-            estimated_time[0] += duration.value * fast / 1000
-            estimated_time[1] += duration.value * slow / 1000
+            estimated_time[0] += duration.value / fast
+            estimated_time[1] += duration.value / slow
     return {
         "known_duration_s": time_s,
         "known_distance_m": distance_m,
@@ -285,31 +422,95 @@ def workout_summary(workout: RunningWorkout) -> dict[str, Any]:
         if estimated_distance and not distance_only
         else None,
         "executable_steps": len(steps),
+        "calculable_duration_s": round(partial_times) if duration_coverage else None,
+        "calculable_distance_m": round(partial_distances) if distance_coverage else None,
+        "duration_steps_covered": duration_coverage,
+        "distance_steps_covered": distance_coverage,
+        "estimate_source": "step_target_range" if speeds_used(steps) else None,
+        "planned_intensity_s": {key: round(value) for key, value in intensity.items()},
+        "intensity_duration_unresolved_steps": unresolved_intensity,
         "warnings": ["manual_step_duration_unknown"]
         if any(step.duration.type == "lap_button" for step in steps)
         else [],
     }
 
 
+def target_speeds(target: Target | None) -> tuple[float, float] | None:
+    if target is None:
+        return None
+    lower, upper = int(target.low), int(target.high)
+    if target.type == "pace":
+        return 1000 / upper, 1000 / lower
+    if target.type == "rowing_pace":
+        return 500 / upper, 500 / lower
+    if target.type == "speed":
+        return lower / 3.6, upper / 3.6
+    return None
+
+
+def speeds_used(steps: list[Step]) -> bool:
+    return any(step.duration.value and target_speeds(step.target) for step in steps)
+
+
+def planned_step_intensity(step: Step, classification: str, references: dict[str, Any]) -> str:
+    if step.intensity is not None:
+        return step.intensity
+    if step.target is not None:
+        threshold = {"heart_rate": "threshold_hr_bpm", "power": "threshold_power_w"}.get(
+            step.target.type
+        )
+        if (
+            threshold
+            and (bound := references.get(threshold)) is not None
+            and float(step.target.low) >= bound
+        ):
+            return "high"
+        speeds = target_speeds(step.target)
+        if (
+            speeds
+            and (easy_speed := references.get("easy_speed_mps")) is not None
+            and speeds[1] <= easy_speed
+        ):
+            return "easy"
+    if step.kind != "run":
+        return "easy" if step.target is None else "unclassified"
+    return {
+        "recovery": "easy",
+        "easy": "easy",
+        "long": "easy",
+        "tempo": "moderate",
+        "threshold": "high",
+        "interval": "high",
+    }.get(classification, "unclassified")
+
+
 def fingerprint(value: object) -> str:
     return sha256(compact(value).encode("utf-8")).hexdigest()
 
 
-def garmin_payload(workout: RunningWorkout, marker: str) -> dict[str, Any]:
+def garmin_payload(workout: StructuredWorkout, marker: str) -> dict[str, Any]:
     from garminconnect.workout import (
         CadenceTarget,
         CustomHeartRateTarget,
         CustomPowerTarget,
         IntensityTarget,
         PaceTarget,
+        SpeedTarget,
         WorkoutSegment,
         create_repeat_group,
         create_targeted_interval_step,
     )
     from garminconnect.workout import (
+        CyclingWorkout as GarminCyclingWorkout,
+    )
+    from garminconnect.workout import (
         RunningWorkout as GarminWorkout,
     )
 
+    if workout.sport_type == "rowing":
+        raise AppError("workout_garmin_sport_unsupported")
+    workout_factory = GarminWorkout if workout.sport_type == "running" else GarminCyclingWorkout
+    sport_id = 1 if workout.sport_type == "running" else 2
     order = 0
 
     def executable(step: Step):
@@ -320,6 +521,8 @@ def garmin_payload(workout: RunningWorkout, marker: str) -> dict[str, Any]:
             low, high = int(span.low), int(span.high)
             if span.type == "pace":
                 target = PaceTarget(lower_limit=1000 / high, upper_limit=1000 / low)
+            elif span.type == "speed":
+                target = SpeedTarget(lower_limit=low / 3.6, upper_limit=high / 3.6)
             else:
                 factory = {
                     "heart_rate": CustomHeartRateTarget,
@@ -368,14 +571,18 @@ def garmin_payload(workout: RunningWorkout, marker: str) -> dict[str, Any]:
     summary = workout_summary(workout)
     estimate = summary["estimated_duration_s"]
     seconds = summary["exact_duration_s"] or (round(sum(estimate) / 2) if estimate else 0)
-    return GarminWorkout(
+    return workout_factory(
         workoutName=workout.name,
         estimatedDurationInSecs=seconds,
         description=f"{workout.description}\n\n{marker}".strip(),
         workoutSegments=[
             WorkoutSegment(
                 segmentOrder=1,
-                sportType={"sportTypeId": 1, "sportTypeKey": "running", "displayOrder": 1},
+                sportType={
+                    "sportTypeId": sport_id,
+                    "sportTypeKey": workout.sport_type,
+                    "displayOrder": sport_id,
+                },
                 workoutSteps=steps,
             )
         ],

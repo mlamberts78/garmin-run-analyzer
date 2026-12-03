@@ -117,6 +117,60 @@ MIGRATIONS = (
         state TEXT NOT NULL, PRIMARY KEY(workout_id, day)
     );
     """,
+    """
+    CREATE TABLE training_exceptions (
+        id TEXT PRIMARY KEY, start_day TEXT NOT NULL, end_day TEXT NOT NULL,
+        definition TEXT NOT NULL
+    );
+    CREATE INDEX training_exceptions_days ON training_exceptions(start_day,end_day);
+    CREATE TABLE training_strategies (
+        id TEXT PRIMARY KEY, status TEXT NOT NULL, definition TEXT NOT NULL,
+        revision INTEGER NOT NULL, created REAL NOT NULL, updated REAL NOT NULL
+    );
+    CREATE UNIQUE INDEX training_strategies_active ON training_strategies(status)
+        WHERE status='active';
+    CREATE TABLE training_strategy_revisions (
+        plan_id TEXT NOT NULL REFERENCES training_strategies(id), revision INTEGER NOT NULL,
+        changed REAL NOT NULL, source TEXT NOT NULL, reason TEXT NOT NULL,
+        status TEXT NOT NULL, definition TEXT NOT NULL, PRIMARY KEY(plan_id,revision)
+    );
+    CREATE TABLE garmin_events (
+        id INTEGER PRIMARY KEY, day TEXT NOT NULL, state TEXT NOT NULL,
+        observed REAL NOT NULL, definition TEXT NOT NULL
+    );
+    CREATE INDEX garmin_events_day ON garmin_events(day,state);
+    CREATE TABLE local_training_sessions (
+        id TEXT PRIMARY KEY, day TEXT, role TEXT NOT NULL, state TEXT NOT NULL,
+        definition TEXT NOT NULL, strategy_id TEXT REFERENCES training_strategies(id),
+        request_id TEXT NOT NULL REFERENCES workout_requests(id), created REAL NOT NULL
+    );
+    CREATE INDEX local_training_sessions_day ON local_training_sessions(day,state);
+    ALTER TABLE local_training_sessions ADD COLUMN alternative_group TEXT;
+    ALTER TABLE workout_occurrences ADD COLUMN role TEXT NOT NULL DEFAULT 'required';
+    ALTER TABLE workout_occurrences ADD COLUMN strategy_id TEXT REFERENCES training_strategies(id);
+    ALTER TABLE workout_occurrences ADD COLUMN alternative_group TEXT;
+    CREATE TABLE training_associations (
+        occurrence_id INTEGER PRIMARY KEY REFERENCES workout_occurrences(id),
+        activity_id INTEGER UNIQUE NOT NULL, reason TEXT NOT NULL, updated REAL NOT NULL
+    );
+    CREATE TABLE training_association_history (
+        id INTEGER PRIMARY KEY, occurrence_id INTEGER NOT NULL,
+        activity_id INTEGER, reason TEXT NOT NULL, updated REAL NOT NULL
+    );
+    CREATE INDEX training_association_history_occurrence ON training_association_history(occurrence_id,id);
+    CREATE TABLE training_local_associations (
+        session_id TEXT PRIMARY KEY REFERENCES local_training_sessions(id), activity_id INTEGER UNIQUE NOT NULL,
+        reason TEXT NOT NULL, updated REAL NOT NULL
+    );
+    CREATE TABLE training_local_association_history (
+        id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES local_training_sessions(id),
+        activity_id INTEGER, reason TEXT NOT NULL, updated REAL NOT NULL
+    );
+    CREATE TABLE training_calendar_resolutions (
+        id INTEGER PRIMARY KEY, occurrence_id INTEGER NOT NULL REFERENCES workout_occurrences(id),
+        previous_day TEXT NOT NULL, observed_day TEXT, decision TEXT NOT NULL, changed REAL NOT NULL
+    );
+    """,
 )
 
 SUMMARY_ONLY = (

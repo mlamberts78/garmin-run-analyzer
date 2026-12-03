@@ -9,6 +9,26 @@ for (const form of document.querySelectorAll("[data-workout-builder]")) {
   const steps = form.querySelector("[data-steps]");
   const stepTemplate = form.querySelector("[data-step-template]");
   const repeatTemplate = form.querySelector("[data-repeat-template]");
+  const sport = form.querySelector('[data-field="sport_type"]');
+  const environment = form.querySelector('[data-field="activity_type"]');
+  const targets = {
+    running: ["pace", "heart_rate", "power", "cadence"],
+    cycling: ["speed", "heart_rate", "power", "cadence"],
+    rowing: ["rowing_pace", "heart_rate", "power", "stroke_rate"],
+  };
+  const environments = {
+    running: ["outdoor", "indoor", "treadmill", "virtual", "trail"],
+    cycling: ["outdoor", "indoor", "virtual"],
+    rowing: ["outdoor", "indoor"],
+  };
+
+  function filterOptions(select, supported) {
+    for (const option of select.options) {
+      option.hidden = Boolean(option.value) && !supported.includes(option.value);
+      option.disabled = option.hidden;
+      if (option.hidden && option.selected) select.value = "";
+    }
+  }
 
   function addStep(container, item = { kind: "run", duration: { type: "time", value: 300 } }) {
     const node = stepTemplate.content.firstElementChild.cloneNode(true);
@@ -18,6 +38,7 @@ for (const form of document.querySelectorAll("[data-workout-builder]")) {
     const targetLow = node.querySelector("[data-target-low]");
     const targetHigh = node.querySelector("[data-target-high]");
     node.querySelector("[data-step-kind]").value = item.kind;
+    node.querySelector("[data-step-intensity]").value = item.intensity ?? "";
     durationType.value = item.duration.type;
     durationValue.value = item.duration.value ?? "";
     targetType.value = item.target?.type ?? "";
@@ -28,11 +49,12 @@ for (const form of document.querySelectorAll("[data-workout-builder]")) {
       for (const input of [targetLow, targetHigh]) {
         input.disabled = !targetType.value;
         input.required = Boolean(targetType.value);
-        input.placeholder = targetType.value === "pace" ? "m:ss" : "";
+        input.placeholder = ["pace", "rowing_pace"].includes(targetType.value) ? "m:ss" : "";
       }
     }
     durationType.addEventListener("change", update);
     targetType.addEventListener("change", update);
+    filterOptions(targetType, targets[sport.value]);
     update();
     container.append(node);
   }
@@ -55,11 +77,13 @@ for (const form of document.querySelectorAll("[data-workout-builder]")) {
     const kind = field("step-kind").value;
     const type = field("duration-type").value;
     const targetType = field("target-type").value;
+    const intensity = field("step-intensity").value;
     const bound = input => /^\d+$/.test(input.value.trim()) ? Number(input.value) : input.value.trim();
     return {
       kind,
       duration: {type, value: type === "lap_button" ? null : Number(field("duration-value").value)},
       target: targetType ? {type: targetType, low: bound(field("target-low")), high: bound(field("target-high"))} : null,
+      ...(intensity ? {intensity} : {}),
     };
   }
 
@@ -68,6 +92,14 @@ for (const form of document.querySelectorAll("[data-workout-builder]")) {
     else addStep(steps, item);
   }
   if (!steps.children.length) addStep(steps);
+  filterOptions(environment, environments[sport.value]);
+  sport.addEventListener("change", () => {
+    filterOptions(environment, environments[sport.value]);
+    for (const target of steps.querySelectorAll("[data-target-type]")) {
+      filterOptions(target, targets[sport.value]);
+      target.dispatchEvent(new Event("change"));
+    }
+  });
   form.querySelector("[data-add-step]").addEventListener("click", () => addStep(steps));
   form.querySelector("[data-add-repeat]").addEventListener("click", () => addRepeat());
   steps.addEventListener("click", event => {
@@ -81,6 +113,7 @@ for (const form of document.querySelectorAll("[data-workout-builder]")) {
   form.addEventListener("submit", () => {
     const workout = Object.fromEntries([...fields].map(field => [field.dataset.field, field.value]));
     if (!workout.scheduled_date) delete workout.scheduled_date;
+    if (!workout.activity_type) delete workout.activity_type;
     workout.steps = [...steps.children].map(node => {
       const children = node.querySelector("[data-repeat-steps]");
       if (!children) return serializeStep(node);

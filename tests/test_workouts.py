@@ -399,6 +399,16 @@ def test_mcp_workout_preview_and_explicit_publication_share_the_same_definition(
             },
         )
         assert saved["routine"]["sunday"] == "Lange duurloop"
+        _, preferences = await server.call_tool(
+            "save_training_preferences",
+            {"preferences": {"sport_references": {"running": {"preferred_target": "pace"}}}},
+        )
+        assert (
+            preferences["preferences"]["sport_references"]["running"]["preferred_target"] == "pace"
+        )
+        _, context = await server.call_tool("get_coaching_context", {})
+        assert context["preferences"]["legacy_routine"]["sunday"] == "Lange duurloop"
+        assert context["watch_sync"] == "unknown"
         _, today = await server.call_tool(
             "create_and_schedule_running_workout",
             {

@@ -1,5 +1,7 @@
 # Workout management and Training Planner
 
+See the [Workout Planner 2.0 guide](workout-planner-v2.md) for athlete preferences, Garmin events, multisport publication, training strategy, and coaching context. The running tools and approval rules described below still apply.
+
 The optional workout integration uses [python-garminconnect 0.3.21](https://github.com/cyberjunky/python-garminconnect/releases/tag/0.3.21) to manage structured running workouts in Garmin Connect. It uses unofficial Garmin Connect functionality, which may change independently of this application. The official Garmin Personal API continues to handle activities, FIT, health, and activity workout associations. The existing MCP tunnel and dashboard serve both features.
 
 ## Enable and authenticate

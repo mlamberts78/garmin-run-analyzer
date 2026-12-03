@@ -4,14 +4,32 @@ import json
 from calendar import monthrange
 from datetime import date, timedelta
 from typing import Any
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs
 
 from .config import AppError
+from .planner_events import event_context
+from .planner_preferences import rule_for_day
+from .planner_reconciliation import reconciliation_status
+from .planner_review import review_period
+from .planner_strategy import strategies
+from .planner_web import (
+    SPORT_LABELS,
+    control,
+    events_page,
+    handle_planner_form,
+    href,
+    input_field,
+    library_page,
+    page,
+    plans_page,
+    preferences_page,
+    reconciliation_page,
+)
 from .store import open_store
 from .util import compact
-from .web_components import distance, duration, layout, per_km, table, text
+from .web_components import distance, duration, per_km, table, text
 from .workout_completion import compare_period
-from .workout_model import Repeat, RunningWorkout, Step, local_day, parse_model, workout_summary
+from .workout_model import Repeat, Step, StructuredWorkout, local_day, parse_model, workout_summary
 from .workout_service import WorkoutManager, positive_id
 
 CLASSIFICATIONS = {
@@ -59,24 +77,6 @@ ACTIONS = {
 }
 
 
-def href(path: str, **values: Any) -> str:
-    return text(f"{path}?{urlencode(values)}")
-
-
-def page(body: str, title: str = "Trainingsplanner") -> str:
-    return layout(title, f'<a class="back" href="/summary">Training</a>{body}', section="/summary")
-
-
-def control(csrf: str, fields: dict[str, Any], action: str) -> str:
-    return (
-        f'<form class="controls" method="post" action="/planner/{action}"><input type="hidden" name="csrf" value="{text(csrf)}">'
-        + "".join(
-            f'<input type="hidden" name="{key}" value="{text(value)}">'
-            for key, value in fields.items()
-        )
-    )
-
-
 def status_panel(summary: dict[str, Any]) -> str:
     enabled = summary.get("enabled")
     state = {
@@ -96,7 +96,39 @@ def status_panel(summary: dict[str, Any]) -> str:
         if not enabled
         else "<p>Controleer de configuratie van workoutbeheer.</p>"
     )
-    return f'<section class="panel" id="workout-management"><div class="heading"><h2>Workoutbeheer</h2><a href="/planner">Trainingsplanner</a></div>{details}{versions}</section>'
+    return f'<section class="panel" id="workout-management"><div class="heading"><h2>Workoutbeheer</h2><a href="/planner">Trainingsplanner</a></div>{details}{versions}<a href="/planner/reconcile">Garmin-agendacontrole</a> · <a href="/planner/events">Evenementensynchronisatie</a></section>'
+
+
+def next_event_panel(service: WorkoutManager) -> str:
+    if not service.cfg.workouts.enabled or service.cfg.workouts.error:
+        return ""
+    snapshot = event_context(service, limit=1)
+    upcoming = snapshot["upcoming_events"]
+    primary = snapshot["primary_event"]
+    if not upcoming and not primary:
+        return ""
+    next_event = upcoming[0] if upcoming else None
+    labels = []
+    for label, item in (("Eerstvolgend", next_event), ("Primair in Garmin", primary)):
+        if item and (
+            label == "Eerstvolgend"
+            or next_event is None
+            or item["event_id"] != next_event["event_id"]
+        ):
+            display_label = (
+                "Eerstvolgend · Primair in Garmin"
+                if label == "Eerstvolgend" and item.get("primary")
+                else label
+            )
+            labels.append(
+                f'<p><strong>{display_label}</strong> · <a href="{href("/planner/events", id=item["event_id"])}">{text(item["name"])}</a> · {text(item["date"])}</p>'
+            )
+    stale = (
+        '<p class="muted">Laatst opgeslagen Garmin-gegevens</p>'
+        if snapshot["status"] == "stale"
+        else ""
+    )
+    return f'<section class="panel"><h2>Evenementen</h2>{"".join(labels)}{stale}</section>'
 
 
 def planned_volume(totals: dict[str, Any]) -> str:
@@ -105,18 +137,20 @@ def planned_volume(totals: dict[str, Any]) -> str:
         entries.append(distance(totals["exact_distance_m"]))
     elif totals["estimated_distance_m"]:
         entries.append(
-            "ca. " + "–".join(distance(value) for value in totals["estimated_distance_m"])
+            "ca. "
+            + "–".join(dict.fromkeys(distance(value) for value in totals["estimated_distance_m"]))
         )
-    elif totals["known_distance_m"]:
-        entries.append(f"{distance(totals['known_distance_m'])} bekende deelafstand")
+    elif totals.get("calculable_distance_m") is not None:
+        entries.append(f"{distance(totals['calculable_distance_m'])} deels bepaald")
     if totals["exact_duration_s"] is not None:
         entries.append(duration(totals["exact_duration_s"]))
     elif totals["estimated_duration_s"]:
         entries.append(
-            "ca. " + "–".join(duration(value) for value in totals["estimated_duration_s"])
+            "ca. "
+            + "–".join(dict.fromkeys(duration(value) for value in totals["estimated_duration_s"]))
         )
-    elif totals["known_duration_s"]:
-        entries.append(f"{duration(totals['known_duration_s'])} bekende deeltijd")
+    elif totals.get("calculable_duration_s") is not None:
+        entries.append(f"{duration(totals['calculable_duration_s'])} deels bepaald")
     return " · ".join(entries) or "Open duur"
 
 
@@ -126,11 +160,19 @@ def target_label(step: Step) -> str:
     low, high = int(step.target.low), int(step.target.high)
     if step.target.type == "pace":
         return per_km(low) if low == high else f"{duration(low)}–{per_km(high)}"
-    unit = {"heart_rate": "bpm", "power": "W", "cadence": "stappen/min"}[step.target.type]
+    if step.target.type == "rowing_pace":
+        return f"{duration(low)}–{duration(high)} /500 m"
+    unit = {
+        "heart_rate": "bpm",
+        "power": "W",
+        "cadence": "per min",
+        "stroke_rate": "slagen/min",
+        "speed": "km/u",
+    }[step.target.type]
     return f"{low} {unit}" if low == high else f"{low}–{high} {unit}"
 
 
-def workout_view(workout: RunningWorkout) -> str:
+def workout_view(workout: StructuredWorkout) -> str:
     rows = []
     diagram = []
     summary = workout_summary(workout)
@@ -159,7 +201,8 @@ def workout_view(workout: RunningWorkout) -> str:
                 if unit == "distance"
                 else "Lap-knop"
             )
-            rows.append((step_number, KINDS[step.kind], value, target_label(step)))
+            kind = SPORT_LABELS[workout.sport_type] if step.kind == "run" else KINDS[step.kind]
+            rows.append((step_number, kind, value, target_label(step)))
     notes = "".join(
         f'<p class="workout-text">{text(value)}</p>'
         for value in (workout.description, workout.purpose, workout.notes)
@@ -179,9 +222,14 @@ def comparisons(entries: list[dict[str, Any]], *, activity_id: int | None = None
         ident = entry["activity_id"]
         if activity_id is not None and ident != activity_id:
             continue
+        label = {
+            "manual": "Handmatig gekoppeld",
+            "explicit_garmin": "Garmin-koppeling",
+            "inferred_name_and_steps": "Afgeleid uit naam en stappen",
+        }.get(entry.get("match") or "", "")
         destination = (
-            f'<a href="/runs/{ident}">Activiteit {ident}</a> · Afgeleid uit naam en stappen'
-            if ident
+            f'<a href="{href("/planner/execution", id=entry["occurrence_id"])}">{label or "Koppeling bekijken"}</a>'
+            if entry["status"] != "cancelled"
             else "—"
         )
         rows.append(
@@ -214,7 +262,6 @@ def calendar_html(
     period: str,
     csrf: str,
     live: bool,
-    library_live: bool = False,
 ) -> str:
     if period not in {"week", "month"}:
         raise AppError("invalid_workout_calendar_range")
@@ -225,11 +272,17 @@ def calendar_html(
     )
     days = 7 if period == "week" else monthrange(start.year, start.month)[1]
     end = start + timedelta(days=days - 1)
-    entries = []
-    if (service.cfg.data / "analyzer.sqlite3").is_file() and service.cfg.workouts.enabled:
-        with open_store(service.cfg.data) as store:
-            entries = compare_period(store, service.zone, start, end, service.clock())
-    external = []
+    report = review_period(service, start, end)
+    entries = report["workouts"]
+    preferences = service.preferences(start.isoformat(), end.isoformat())
+    plan = strategies(service)["active_plan"]
+    events = event_context(service, limit=30)
+    observation = reconciliation_status(service, include_calendar=True)
+    external = [
+        item
+        for item in observation.get("calendar", ())
+        if not item["managed"] and start.isoformat() <= item["date"] <= end.isoformat()
+    ]
     notice = ""
     if live:
         try:
@@ -260,16 +313,60 @@ def calendar_html(
         else {}
     )
     card_items: dict[str, list[str]] = {}
+    discrepancies = {item["occurrence_id"]: item for item in observation.get("discrepancies", ())}
+    scheduled_sports: dict[str, set[str]] = {}
     for entry in entries:
         day = entry["date"]
         classification = entry["classification"]
+        if entry["status"] != "cancelled":
+            scheduled_sports.setdefault(day, set()).add(entry["sport"])
+        status = (
+            "Gepland · Garmin controleren"
+            if entry["occurrence_id"] in discrepancies and entry["status"] == "published"
+            else STATES[entry["status"]]
+        )
         card_items.setdefault(day, []).append(
             f'<li class="workout-entry workout-{classification}"><a href="{href("/planner/workout", id=entry["workout_id"])}">{text(entry["name"])}</a>'
-            f"<small>{CLASSIFICATIONS[classification]} · {STATES[entry['status']]}</small><small>{planned_volume(entry['planned'])}</small></li>"
+            f"<small>{SPORT_LABELS[entry['sport']]} · {CLASSIFICATIONS[classification]} · {status}</small><small>{planned_volume(entry['planned'])}</small></li>"
         )
+    for item in report["local_workouts"]:
+        if item["state"] == "unselected":
+            continue
+        workout = StructuredWorkout.model_validate(item["workout"])
+        if item["state"] == "planned":
+            scheduled_sports.setdefault(item["day"], set()).add(workout.sport_type)
+        marker = (
+            "Keuze"
+            if item["state"] == "choice"
+            else "Optioneel · Alleen lokaal"
+            if item["role"] == "optional"
+            else "Alleen lokaal"
+        )
+        if item["activity_id"] is not None:
+            marker += " · Uitgevoerd"
+        card_items.setdefault(item["day"], []).append(
+            f'<li class="workout-entry"><a href="{href("/planner/local-workout", id=item["id"])}">{text(workout.name)}</a>'
+            f"<small>{SPORT_LABELS[workout.sport_type]} · {marker}</small><small>{planned_volume(workout_summary(workout))}</small></li>"
+        )
+    for event in events["upcoming_events"]:
+        card_items.setdefault(event["date"], []).append(
+            f'<li class="workout-entry planner-event"><a href="{href("/planner/events", id=event["event_id"])}">{text(event["name"])}</a>'
+            f"<small>{'Primair Garmin-evenement' if event.get('primary') else 'Garmin-evenement'}</small></li>"
+        )
+    linked_ids = {item["activity_id"] for item in [*entries, *report["local_workouts"]]}
+    for activity in report["actual"]["recent_activities"]:
+        if activity["activity_id"] not in linked_ids:
+            link = "/runs/" if activity["sport"] == "running" else "/activities/"
+            card_items.setdefault(activity["started_at"][:10], []).append(
+                f'<li class="workout-entry"><a href="{link}{activity["activity_id"]}">{SPORT_LABELS[activity["sport"]]}</a><small>Uitgevoerd · Geen gekoppelde workout</small></li>'
+            )
     for entry in external:
+        difference = discrepancies.get(entry["occurrence_id"], {}).get("kind")
+        label = (
+            "Verplaatst in Garmin" if difference == "moved_externally" else "Externe Garmin-workout"
+        )
         card_items.setdefault(entry["date"], []).append(
-            f'<li class="workout-entry"><strong>{text(entry["name"] or "Garmin-workout")}</strong><small>Externe Garmin-workout</small></li>'
+            f'<li class="workout-entry"><strong>{text(entry["name"] or "Garmin-workout")}</strong><small>{label}</small></li>'
         )
     pending = []
     for request in requests:
@@ -301,13 +398,41 @@ def calendar_html(
         key = day.isoformat()
         weekday = ("Ma", "Di", "Wo", "Do", "Vr", "Za", "Zo")[day.weekday()]
         local = local_days.get(key)
+        rule = rule_for_day(preferences, day)
         local_card = ""
         if local:
-            label = "Geplande rustdag" if local["activity"] == "rest" else text(local["activity"])
+            label = (
+                ("Verplichte rustdag" if rule["reason"] == "rest" else "Geplande rustdag")
+                if local["activity"] == "rest"
+                else text(local["activity"])
+            )
             local_card = (
                 f'<li class="workout-entry"><a href="{href("/planner/request", id=local["operation_id"])}">{label}</a>'
                 "<small>Alleen in de trainingsplanner</small></li>"
             )
+        if rule["blocked"] and not (local and local["activity"] == "rest"):
+            label = {
+                "rest": "Verplichte rustdag",
+                "unavailable": "Verhinderd",
+                "session_limit": "Geen sessies beschikbaar",
+                "conflicting_exceptions": "Beschikbaarheid controleren",
+            }[rule["reason"]]
+            local_card += f'<li class="workout-entry planner-rest"><strong>{label}</strong></li>'
+        if not rule["blocked"] and not card_items.get(key) and (main_sport := rule.get("sport")):
+            choices = [main_sport, *rule.get("alternatives", [])]
+            label = " of ".join(SPORT_LABELS[sport] for sport in choices)
+            status = "Verplicht" if rule.get("strength") == "required" else "Voorkeur"
+            local_card += (
+                f'<li class="workout-entry"><strong>{label}</strong><small>{status}</small></li>'
+            )
+        available_optional = [
+            sport
+            for sport in rule.get("optional_sports", ())
+            if sport not in scheduled_sports.get(key, ())
+        ]
+        if not rule["blocked"] and available_optional:
+            label = " / ".join(SPORT_LABELS[sport] for sport in available_optional)
+            local_card += f'<li class="workout-entry"><small>Optioneel · {label}</small></li>'
         content = "".join(card_items.get(key, ())) + local_card
         active_days.append(
             f'<section class="planner-day{" planner-empty" if not content else ""}"><h3><time datetime="{key}">{weekday} {day.day}</time></h3><ul>{content}</ul></section>'
@@ -320,72 +445,94 @@ def calendar_html(
 <a href="{href("/planner", date=selected, period="month")}"{" aria-current=page" if period == "month" else ""}>Maand</a>
 <a href="{href("/planner", date=prev, period=period)}">Vorige</a><a href="{href("/planner", date=following, period=period)}">Volgende</a>
 <a href="/planner">Vandaag</a><a href="{href("/planner", date=selected, period=period, live=1)}">Garmin-agenda ophalen</a></nav>'''
-    planned = [entry for entry in entries if entry["status"] != "cancelled"]
-    completed = [entry for entry in planned if entry["activity_id"] is not None]
-    planned_distance = sum(entry["planned"]["known_distance_m"] for entry in planned)
-    planned_time = sum(entry["planned"]["known_duration_s"] for entry in planned)
-    known_actual = [
-        entry["actual_distance_m"] for entry in completed if entry["actual_distance_m"] is not None
-    ]
-    rest_count = sum(entry["activity"] == "rest" for entry in local_days.values())
-    upcoming = sum(entry["status"] == "published" for entry in planned)
-    volume = f'<p class="muted">{len(planned)} gepubliceerde workouts · {len(completed)} gekoppeld · {upcoming} open · {rest_count} geplande rustdagen</p>'
-    if planned:
-        volume += f"<p>Geplande bekende delen {distance(planned_distance or None)} · {duration(planned_time or None)}. Uitgevoerd {distance(sum(known_actual) if known_actual else None)}.</p>"
-        easy = sum(entry["classification"] in {"recovery", "easy", "long"} for entry in planned)
-        higher = sum(
-            entry["classification"] in {"tempo", "threshold", "interval", "race"}
-            for entry in planned
-        )
-        if easy or higher:
-            volume += f'<p class="muted">Geplande intensiteit per workout · {easy} rustig · {higher} intensiever · {len(planned) - easy - higher} zonder indeling</p>'
-    definitions = (
-        service.rows(
-            "SELECT garmin_id,definition FROM workout_library WHERE state='verified' ORDER BY updated DESC LIMIT 30"
-        )
-        if service.cfg.workouts.enabled
-        else []
-    )
-    library = [
-        (
-            f'<a href="{href("/planner/workout", id=row["garmin_id"])}">{text(json.loads(row["definition"])["name"])}</a>',
-            str(row["garmin_id"]),
-        )
-        for row in definitions
-    ]
+    volume = period_progress(report)
     waiting = (
         table(("Workout of plan", "Actie", "Status", "Bron"), pending)
         if pending
         else '<p class="muted">Geen openstaande verzoeken.</p>'
     )
-    library_view = (
-        table(("Workout", "Garmin-ID"), library)
-        if library
-        else '<p class="muted">Je hebt nog geen herbruikbare workout gepubliceerd.</p>'
+    plan_context = (
+        f'<p><a href="{href("/planner/plans", id=plan["id"])}">{text(plan["name"])}</a>'
+        if plan
+        else ""
     )
-    external_library = ""
-    if library_live:
-        try:
-            remote = service.list_workouts()["workouts"]
-        except AppError as exc:
-            external_library = f'<p class="message">{text(exc.code)}</p>'
-        else:
-            external_library = "<h3>Externe Garmin-workouts</h3>" + table(
-                ("Workout", "Sport"),
-                [
-                    (
-                        f'<a href="{href("/planner/workout", id=workout["workout_id"], live=1)}">{text(workout["name"] or "Garmin-workout")}</a>',
-                        text(workout["sport"]),
-                    )
-                    for workout in remote
-                    if not workout["managed"]
-                ],
-            )
+    if plan:
+        objective = (plan.get("current_week") or {}).get("objective") or plan.get("focus")
+        plan_context += f" · {text(objective)}</p>" if objective else "</p>"
+    next_event = next(iter(events["upcoming_events"]), None)
+    if next_event:
+        plan_context += f'<p>Volgend evenement · <a href="{href("/planner/events", id=next_event["event_id"])}">{text(next_event["name"])}</a> over {next_event["days_remaining"]} dagen.</p>'
+    if observation.get("discrepancies"):
+        notice += '<p class="message">De Garmin-agenda wijkt af van de planning. <a href="/planner/reconcile">Bekijk de verschillen</a>.</p>'
     return page(f"""<div class="heading"><div><h1>Trainingsplanner</h1><p class="muted">{start:%d-%m-%Y} t/m {end:%d-%m-%Y}</p></div>
 <a class="button" href="/planner/builder">Workout maken</a></div>{controls}{notice}
-<section class="panel"><h2>Agenda</h2>{volume}<div class="planner-calendar">{"".join(active_days)}</div></section>{comparisons(entries)}
-<section class="panel"><h2>Goedkeuring en publicatie</h2>{waiting}</section>
-<section class="panel"><div class="heading"><h2>Herbruikbare workouts</h2><a href="{href("/planner", date=selected, period=period, library=1)}">Garmin-workouts ophalen</a></div>{library_view}{external_library}</section>""")
+<section class="panel" aria-label="Agenda">{plan_context}<div class="planner-calendar">{"".join(active_days)}</div></section>{volume}{comparisons(entries)}
+<details class="panel"><summary>Publicatie en verzoeken</summary>{waiting}</details>""")
+
+
+def period_progress(report: dict[str, Any]) -> str:
+    def amount(value: dict[str, Any], formatter) -> str:
+        if value["quality"] in {"empty", "unavailable"}:
+            return "—"
+        if value["quality"] == "partial":
+            return f"{formatter(value['known_or_estimated_parts'])} (deels bepaald)"
+        if value["quality"] == "estimated":
+            return f"ca. {formatter(value['value'])}"
+        return formatter(value["value"])
+
+    planned, actual, rows = report["planned"], report["actual"], []
+    for sport in ("running", "cycling", "rowing"):
+        prediction = planned["committed"]["by_sport"].get(sport)
+        recorded = actual["by_sport"].get(sport)
+        optional = planned["optional"]["by_sport"].get(sport)
+        if prediction or recorded or optional:
+            rows.append(
+                (
+                    SPORT_LABELS[sport],
+                    str(prediction["sessions"]) if prediction else "—",
+                    str(recorded["sessions"]) if recorded else "—",
+                    amount(prediction["distance_m"], distance) if prediction else "—",
+                    distance(recorded["distance_m"]["recorded_sum"]) if recorded else "—",
+                    amount(prediction["duration_s"], duration) if prediction else "—",
+                    duration(recorded["duration_s"]["recorded_sum"]) if recorded else "—",
+                    amount(optional["duration_s"], duration) if optional else "—",
+                )
+            )
+    if not rows:
+        return '<section class="panel"><h2>Trainingsoverzicht</h2><p class="muted">Er is nog geen berekenbare training voor deze periode.</p></section>'
+    total = actual.get("total_duration_s") or {}
+    total_text = f"<p>Totale duur · gepland {amount(planned['committed']['total_duration_s'], duration)} · uitgevoerd {duration(total.get('recorded_sum'))}</p>"
+    intensities = []
+    for sport, item in planned["committed"]["by_sport"].items():
+        times = item["planned_intensity_s"]
+        missing = item["intensity_unresolved_steps"]
+        intensity_text = f"{duration(times['easy'])} rustig · {duration(times['moderate'])} matig · {duration(times['high'])} intensief · {duration(times['unclassified'])} oningedeeld"
+        intensities.append((SPORT_LABELS[sport], intensity_text, str(missing) if missing else "—"))
+    intensity_html = (
+        "<h3>Geplande intensiteit</h3>"
+        + table(("Sport", "Tijd per intensiteit", "Stappen met onbekende duur"), intensities)
+        if intensities
+        else ""
+    )
+    return (
+        '<section class="panel"><h2>Trainingsoverzicht</h2>'
+        + total_text
+        + table(
+            (
+                "Sport",
+                "Geplande sessies",
+                "Uitgevoerd",
+                "Geplande afstand",
+                "Afstand uitgevoerd",
+                "Geplande duur",
+                "Duur uitgevoerd",
+                "Optioneel",
+            ),
+            rows,
+        )
+        + intensity_html
+        + "</section>"
+    )
 
 
 def request_html(service: WorkoutManager, identifier: str, csrf: str) -> str:
@@ -394,10 +541,11 @@ def request_html(service: WorkoutManager, identifier: str, csrf: str) -> str:
     action = item["operation"]
     state = item["state"]
     preview = body.get("workout")
-    workout = workout_view(parse_model(RunningWorkout, preview)) if preview else ""
+    workout = workout_view(parse_model(StructuredWorkout, preview)) if preview else ""
     if action == "plan":
         workouts = [
-            workout_view(parse_model(RunningWorkout, entry["workout"])) for entry in body["entries"]
+            workout_view(parse_model(StructuredWorkout, entry["workout"]))
+            for entry in body["entries"]
         ]
         workout = "".join(
             f"<h3>{text(entry['date'])}</h3>{view}"
@@ -477,6 +625,16 @@ def request_html(service: WorkoutManager, identifier: str, csrf: str) -> str:
             control(csrf, {"id": identifier}, "continue")
             + "<button>Volgende groep publiceren</button></form>"
         )
+    if (
+        state == "partial"
+        and action == "replace"
+        and item["source"] == "mcp"
+        and not (item["result"] or {}).get("replacement_retry_id")
+    ):
+        actions = (
+            control(csrf, {"id": identifier}, "replacement-retry")
+            + "<button>Vervanging opnieuw controleren</button></form>"
+        )
     result = ""
     if item["result"]:
         outcome = item["result"]
@@ -523,7 +681,7 @@ def request_html(service: WorkoutManager, identifier: str, csrf: str) -> str:
 
 def workout_html(service: WorkoutManager, ident: int, csrf: str) -> str:
     row = service.owned(ident)
-    workout = parse_model(RunningWorkout, json.loads(row["definition"]))
+    workout = parse_model(StructuredWorkout, json.loads(row["definition"]))
     actions = (
         control(csrf, {"operation": "schedule", "workout_id": ident}, "change")
         + '<label>Datum <input type="date" name="date" required></label><button>Inplannen</button></form>'
@@ -662,6 +820,8 @@ def builder(
 <input type="hidden" name="csrf" value="{text(csrf)}"><input type="hidden" name="workout" value="">
 <input type="hidden" name="edit" value="{edit or ""}">
 <div class="builder-meta"><label>Naam <input data-field="name" required maxlength="80"></label>
+<label>Sport <select data-field="sport_type"{" disabled" if edit else ""}><option value="running">Hardlopen</option><option value="cycling">Fietsen</option><option value="rowing">Roeien</option></select></label>
+<label>Omgeving <select data-field="activity_type"><option value="">Vrij</option><option value="outdoor">Buiten</option><option value="indoor">Binnen</option><option value="treadmill">Loopband</option><option value="virtual">Virtueel</option><option value="trail">Trail</option></select></label>
 <label>Type <select data-field="classification">{classes}</select></label>
 {"" if edit else '<label>Agendadatum <input type="date" data-field="scheduled_date"></label>'}
 <label>Beschrijving <textarea data-field="description" maxlength="700" rows="2"></textarea></label>
@@ -669,13 +829,14 @@ def builder(
 <label>Privénotitie <textarea data-field="notes" maxlength="500" rows="2"></textarea></label></div>
 <div class="heading"><h2>Stappen</h2><div class="controls"><button type="button" data-add-step>Stap toevoegen</button>
 <button type="button" class="secondary" data-add-repeat>Herhaalblok toevoegen</button></div></div>
-<div class="builder-steps" data-steps></div><p class="muted">Tijd in seconden, afstand in meters en tempo als minuten:seconden per kilometer.</p>
+<div class="builder-steps" data-steps></div><p class="muted">Tijd in seconden, afstand in meters, fietssnelheid in km/u en roeitempo per 500 meter. Roeitrainingen blijven in deze planner.</p>
 <button type="submit">Voorbeeld bekijken</button>
 <template data-step-template><fieldset class="builder-step"><legend>Stap</legend>
 <label>Inspanning <select data-step-kind>{phases}</select></label>
+<label>Geplande intensiteit <select data-step-intensity><option value="">Afleiden</option><option value="easy">Rustig</option><option value="moderate">Matig</option><option value="high">Intensief</option><option value="unclassified">Onbekend</option></select></label>
 <label>Duurtype <select data-duration-type><option value="time">Seconden</option><option value="distance">Meters</option><option value="lap_button">Lap-knop</option></select></label>
 <label>Waarde <input type="number" step="1" min="1" data-duration-value required></label>
-<label>Doel <select data-target-type><option value="">Vrij</option><option value="pace">Tempo</option><option value="heart_rate">Hartslag</option><option value="power">Vermogen</option><option value="cadence">Cadans</option></select></label>
+<label>Doel <select data-target-type><option value="">Vrij</option><option value="pace">Tempo /km</option><option value="heart_rate">Hartslag</option><option value="power">Vermogen</option><option value="cadence">Cadans</option><option value="speed">Snelheid</option><option value="rowing_pace">Tempo /500 m</option><option value="stroke_rate">Slagfrequentie</option></select></label>
 <label>Ondergrens <input data-target-low></label><label>Bovengrens <input data-target-high></label>
 <div class="controls"><button type="button" class="secondary" data-up>Omhoog</button><button type="button" class="secondary" data-down>Omlaag</button><button type="button" class="secondary" data-remove>Verwijderen</button></div></fieldset></template>
 <template data-repeat-template><fieldset class="builder-repeat"><legend>Herhaalblok</legend><div class="controls">
@@ -686,10 +847,131 @@ def builder(
     return page(content)
 
 
+def execution_target(step: Step, average: float | None) -> str:
+    if average is None or step.target is None:
+        return "—"
+    target_type = step.target.type
+    if target_type == "pace":
+        return per_km(average)
+    if target_type == "rowing_pace":
+        return f"{duration(average)} /500 m"
+    unit = {
+        "heart_rate": "bpm",
+        "power": "W",
+        "cadence": "/min",
+        "stroke_rate": "slagen/min",
+        "speed": "km/u",
+    }[target_type]
+    return f"{round(average, 1):g} {unit}"
+
+
+def execution_page(service: WorkoutManager, occurrence_id: int | str, csrf: str) -> str:
+    item = service.execution(occurrence_id)
+    execution = item["execution"]
+    candidate_ids = item["candidate_activity_ids"]
+    candidates = (
+        f'<p class="muted">Mogelijke activiteiten · {text(", ".join(str(value) for value in candidate_ids))}</p>'
+        if candidate_ids
+        else ""
+    )
+    form = (
+        control(csrf, {"occurrence_id": occurrence_id}, "association")
+        + input_field(
+            "activity_id",
+            "Activiteit-ID",
+            item["activity_id"],
+            kind="number",
+            attributes='min="1" required',
+        )
+        + input_field("reason", "Toelichting", attributes='maxlength="400"')
+        + '<label><input name="substitution" type="checkbox" value="1"> Bewuste vervanging door een andere sport</label><button>Koppeling opslaan</button></form>'
+    )
+    if item["activity_id"] is not None:
+        form += (
+            control(csrf, {"occurrence_id": occurrence_id}, "association")
+            + '<button class="secondary">Koppeling verwijderen</button></form>'
+        )
+    rows = []
+    for step in execution["steps"]:
+        planned = Step.model_validate(step["planned"])
+        amount = (
+            duration(planned.duration.value)
+            if planned.duration.type == "time"
+            else distance(planned.duration.value)
+            if planned.duration.type == "distance"
+            else "Lap-knop"
+        )
+        rows.append(
+            (
+                KINDS[step["kind"]],
+                amount,
+                f"{duration(step.get('actual_duration_s'))} · {distance(step.get('actual_distance_m'))}",
+                target_label(planned),
+                execution_target(planned, step.get("actual_target_value")),
+                "Binnen bereik"
+                if step.get("target_achieved_by_average") is True
+                else "Buiten bereik"
+                if step.get("target_achieved_by_average") is False
+                else "—",
+                text(
+                    step.get("recovery_heart_rate_drop_bpm")
+                    if step.get("recovery_heart_rate_drop_bpm") is not None
+                    else "—"
+                ),
+            )
+        )
+    summary = (
+        table(
+            ("Stap", "Gepland", "Gemeten", "Doel", "Gemiddelde", "Beoordeling", "HF-daling (bpm)"),
+            rows,
+        )
+        if rows
+        else "<p>Onvoldoende gegevens om de uitgevoerde stappen betrouwbaar te vergelijken.</p>"
+    )
+    return page(
+        f'<h1>{text(item["name"])}</h1><section class="panel"><h2>Uitvoering</h2>{candidates}{form}<p>{execution["matched_work_intervals"]} van {execution["planned_work_intervals"]} werkblokken gekoppeld.</p>{summary}</section>',
+        "Workoutuitvoering",
+    )
+
+
 def handle_get(service: WorkoutManager, path: str, raw_query: str, csrf: str) -> str:
     if not service.cfg.workouts.enabled or service.cfg.workouts.error:
         return page(f"<h1>Trainingsplanner</h1>{status_panel(service.status())}")
-    query = parse_qs(raw_query)
+    query = parse_qs(raw_query, max_num_fields=12)
+    if path == "/planner/preferences":
+        return preferences_page(service, csrf, query.get("exception", [""])[0])
+    if path == "/planner/plans":
+        return plans_page(service, query, csrf)
+    if path == "/planner/events":
+        return events_page(service, query, csrf)
+    if path == "/planner/reconcile":
+        return reconciliation_page(service, csrf)
+    if path == "/planner/library" or path == "/planner" and query.get("library") == ["1"]:
+        return library_page(service, query | {"live": ["1"]} if path == "/planner" else query)
+    if path == "/planner/execution":
+        identifier = query.get("id", ["0"])[0]
+        return execution_page(
+            service, identifier if len(identifier) == 32 else int(identifier), csrf
+        )
+    if path == "/planner/local-workout":
+        local_rows = service.rows(
+            "SELECT definition,state FROM local_training_sessions WHERE id=?",
+            query.get("id", [""])[0],
+        )
+        if not local_rows:
+            raise AppError("workout_not_found")
+        workout = StructuredWorkout.model_validate_json(local_rows[0]["definition"])
+        label = (
+            "Alternatieve training"
+            if local_rows[0]["state"] == "choice"
+            else "Lokaal geplande training"
+        )
+        link = (
+            f'<p><a href="{href("/planner/execution", id=query["id"][0])}">Uitvoering en koppeling bekijken</a></p>'
+            if local_rows[0]["state"] == "planned"
+            else ""
+        )
+        return page(f"<h1>{label}</h1>{workout_view(workout)}{link}")
     if path == "/planner/request":
         return request_html(service, query.get("id", [""])[0], csrf)
     if path == "/planner/workout":
@@ -734,7 +1016,6 @@ def handle_get(service: WorkoutManager, path: str, raw_query: str, csrf: str) ->
         query.get("period", ["week"])[0],
         csrf,
         query.get("live") == ["1"],
-        query.get("library") == ["1"],
     )
 
 
@@ -745,7 +1026,7 @@ def handle_post(service: WorkoutManager, path: str, form: dict[str, list[str]]) 
     service.enabled()
     ident = field("id")
     if path == "/planner/preview":
-        workout = parse_model(RunningWorkout, json.loads(field("workout")))
+        workout = parse_model(StructuredWorkout, json.loads(field("workout")))
         edit = positive_id(int(field("edit") or "0"))
         ident = (
             service.preview_mutation("update", "website", workout_id=edit, workout=workout)[
@@ -768,6 +1049,10 @@ def handle_post(service: WorkoutManager, path: str, form: dict[str, list[str]]) 
         ident = service.retry_plan(ident, "website")["preview_id"]
     elif path == "/planner/continue":
         service.continue_plan(ident)
+    elif path == "/planner/replacement-retry":
+        ident = service.retry_replacement(ident).get("operation_id", ident)
     elif path == "/planner/publish":
         service.publish(ident, service.inspect_request(ident)["operation"])
+    else:
+        return handle_planner_form(service, path, form)
     return f"/planner/request?id={ident}"

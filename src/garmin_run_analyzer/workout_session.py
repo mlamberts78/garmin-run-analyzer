@@ -43,6 +43,8 @@ def translate_error(exc: Exception) -> AppError:
             return AppError("workout_garmin_rate_limited", status=429, retry_after=max(0, delay))
         if code in {400, 404, 409, 422}:
             return AppError(f"workout_garmin_http_{code}", status=code)
+        if name == "GarminConnectNotFoundError":
+            return AppError("workout_garmin_http_404", status=404)
         if code in {401, 403} or name == "GarminConnectAuthenticationError":
             blocked = True
         root = root.__cause__

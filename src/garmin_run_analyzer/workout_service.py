@@ -11,11 +11,20 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .config import AppError, Config
+from .planner_preferences import (
+    AvailabilityException,
+    PlanningPreferences,
+    get_preferences,
+    rule_for_day,
+    save_exception,
+    update_preferences,
+)
 from .store import open_store
 from .util import compact, process_lock, utcnow
-from .workout_completion import compare_period
+from .workout_completion import compare_period, interval_execution, save_association
 from .workout_model import (
-    RunningWorkout,
+    MultisportPlan,
+    StructuredWorkout,
     TrainingPlan,
     WeeklyTrainingRoutine,
     fingerprint,
@@ -189,6 +198,39 @@ class WorkoutManager:
             raw,
         )
         return self.weekly_routine()
+
+    def preferences(self, start: str | None = None, end: str | None = None) -> dict[str, Any]:
+        self.enabled()
+        today = self.today()
+        first = local_day(start) if start else today
+        last = local_day(end) if end else first + timedelta(days=27)
+        if not (self.cfg.data / "analyzer.sqlite3").is_file():
+            return get_preferences(self.cfg, None, first, last, today)
+        with open_store(self.cfg.data) as store:
+            return get_preferences(self.cfg, store, first, last, today)
+
+    def save_preferences(self, patch: PlanningPreferences) -> dict[str, Any]:
+        self.enabled()
+        update_preferences(self.cfg, patch)
+        return self.preferences()
+
+    def save_availability(
+        self, exception: AvailabilityException, identifier: str | None = None
+    ) -> dict[str, Any]:
+        self.enabled()
+        identifier = identifier or token_hex(16)
+        with open_store(self.cfg.data, write=True) as store, store.db:
+            save_exception(store, identifier, exception)
+        return {"id": identifier, **exception.model_dump(mode="json")}
+
+    def require_available(self, day: str, *, scheduled_sessions: int = 0) -> None:
+        preferences = self.preferences(day, day)
+        rule = rule_for_day(preferences, local_day(day))
+        if rule["blocked"]:
+            raise AppError("training_day_unavailable")
+        limit = rule.get("max_sessions") or preferences["preferences"].get("max_sessions_per_day")
+        if limit is not None and scheduled_sessions >= limit:
+            raise AppError("training_session_limit_reached")
 
     def now(self) -> float:
         return self.clock().timestamp()
@@ -375,8 +417,80 @@ class WorkoutManager:
         entries = []
         if (self.cfg.data / "analyzer.sqlite3").is_file():
             with open_store(self.cfg.data) as store:
-                entries = compare_period(store, self.zone, first, last, self.clock())
+                profile = get_preferences(self.cfg, store, first, last, self.today())
+                entries = compare_period(
+                    store,
+                    self.zone,
+                    first,
+                    last,
+                    self.clock(),
+                    profile["preferences"].get("sport_references"),
+                )
         return {"source": "local", "workouts": entries, "timezone": self.zone.key}
+
+    def execution(self, occurrence_id: int | str) -> dict[str, Any]:
+        self.enabled()
+        if isinstance(occurrence_id, str):
+            rows = self.rows(
+                """SELECT s.*, a.activity_id FROM local_training_sessions s
+                   LEFT JOIN training_local_associations a ON a.session_id=s.id WHERE s.id=? AND s.state='planned'""",
+                occurrence_id,
+            )
+            if not rows:
+                raise AppError("workout_not_found")
+            row = rows[0]
+            workout = StructuredWorkout.model_validate_json(row["definition"])
+            with open_store(self.cfg.data) as store:
+                evidence = (
+                    store.training_analysis(row["activity_id"])
+                    if row["activity_id"] is not None
+                    else None
+                )
+            return {
+                "session_id": occurrence_id,
+                "activity_id": row["activity_id"],
+                "date": row["day"],
+                "name": workout.name,
+                "sport": workout.sport_type,
+                "candidate_activity_ids": [],
+                "match": "manual" if row["activity_id"] is not None else None,
+                "execution": interval_execution(workout, evidence or {}),
+            }
+        rows = self.rows("SELECT day,definition FROM workout_occurrences WHERE id=?", occurrence_id)
+        if not rows:
+            raise AppError("workout_occurrence_not_managed")
+        day = rows[0]["day"]
+        with open_store(self.cfg.data) as store:
+            key = local_day(day)
+            entry = next(
+                item
+                for item in compare_period(store, self.zone, key, key, self.clock())
+                if item["occurrence_id"] == occurrence_id
+            )
+            evidence = (
+                store.training_analysis(entry["activity_id"])
+                if entry["activity_id"] is not None
+                else None
+            )
+        analysis = interval_execution(
+            StructuredWorkout.model_validate_json(rows[0]["definition"]), evidence or {}
+        )
+        return {**entry, "execution": analysis}
+
+    def associate(
+        self,
+        occurrence_id: int | str,
+        activity_id: int | None,
+        reason: str = "",
+        *,
+        substitution: bool = False,
+    ) -> dict[str, Any]:
+        self.enabled()
+        with open_store(self.cfg.data, write=True) as store, store.db:
+            store.db.execute("BEGIN IMMEDIATE")
+            return save_association(
+                store, occurrence_id, activity_id, reason, self.now(), substitution=substitution
+            )
 
     def _remote_workouts(
         self, client, offset: int, limit: int, *, running: bool = False
@@ -491,7 +605,7 @@ class WorkoutManager:
             "expires_at": datetime.fromtimestamp(now + APPROVAL_SECONDS, UTC).isoformat(),
         }
 
-    def preview(self, workout: RunningWorkout, source: str) -> dict[str, Any]:
+    def preview(self, workout: StructuredWorkout, source: str) -> dict[str, Any]:
         self.enabled()
         definition = workout.definition()
         existing = self.rows(
@@ -517,6 +631,151 @@ class WorkoutManager:
             "summary": workout_summary(workout),
             **advice,
         }
+
+    def preview_multisport(
+        self, plan: MultisportPlan, source: str, *, check_calendar: bool = True
+    ) -> dict[str, Any]:
+        from .planner_review import planned_volume
+
+        self.enabled()
+        if len(plan.sessions) > self.cfg.workouts.batch:
+            raise AppError("workout_plan_batch_limit")
+        if plan.strategy_id:
+            rows = self.rows(
+                "SELECT definition,status FROM training_strategies WHERE id=?", plan.strategy_id
+            )
+            if not rows or rows[0]["status"] not in {"draft", "active", "paused"}:
+                raise AppError("training_plan_not_editable")
+            definition = json.loads(rows[0]["definition"])
+            if plan.start_date < definition["start_date"] or plan.end_date > definition["end_date"]:
+                raise AppError("workout_outside_training_plan")
+        calendar, warnings = (
+            self.preview_calendar(plan.start_date, plan.end_date) if check_calendar else ([], [])
+        )
+        entries: list[dict[str, Any]] = []
+        for session in sorted(plan.sessions, key=lambda item: item.workout.scheduled_date or ""):
+            workout = session.workout
+            entries.append(
+                {
+                    "date": workout.scheduled_date,
+                    "workout": workout.definition(),
+                    "role": session.role,
+                    "selected": session.is_selected(),
+                    "alternative_group": session.alternative_group,
+                    "additional": True,
+                }
+            )
+        body = {
+            "name": plan.name,
+            "start_date": plan.start_date,
+            "end_date": plan.end_date,
+            "strategy_id": plan.strategy_id,
+            "rest_days": plan.rest_days,
+            "entries": entries,
+            "weeks": {},
+            "advice": {"calendar_entries": calendar, "warnings": warnings},
+        }
+        annotated = [
+            {**entry, "summary": workout_summary(parse_model(StructuredWorkout, entry["workout"]))}
+            for entry in entries
+        ]
+        selected_groups = {
+            (entry["date"], entry["alternative_group"]) for entry in entries if entry["selected"]
+        }
+        estimates = [
+            {
+                "sport": item["workout"]["sport_type"],
+                "summary": item["summary"],
+                "bucket": "unselected"
+                if not item["selected"]
+                and item["alternative_group"]
+                and (item["date"], item["alternative_group"]) in selected_groups
+                else "choices"
+                if not item["selected"] and item["role"] == "alternative"
+                else "optional"
+                if item["role"] == "optional"
+                else "committed",
+            }
+            for item in annotated
+        ]
+        return {
+            **self.request("plan", body, source),
+            **body,
+            "entries": annotated,
+            "planned_volume": planned_volume(estimates),
+            "timezone": self.zone.key,
+        }
+
+    def submit_multisport(self, plan: MultisportPlan) -> dict[str, Any]:
+        request = self.preview_multisport(plan, "mcp", check_calendar=False)
+        return self.publish(request["preview_id"], "plan", direct_mcp=True)
+
+    def local_structured(self, start: str, end: str) -> list[dict[str, Any]]:
+        return [
+            {key: value for key, value in dict(row).items() if key != "definition"}
+            | {"workout": json.loads(row["definition"])}
+            for row in self.rows(
+                """SELECT s.id,s.day,s.role,s.definition,s.strategy_id,s.alternative_group,l.activity_id,
+                   CASE WHEN s.state='choice' AND s.role='alternative' AND (
+                     EXISTS (SELECT 1 FROM workout_occurrences o WHERE o.day=s.day AND o.state='published'
+                       AND o.strategy_id IS s.strategy_id AND o.alternative_group=s.alternative_group)
+                     OR EXISTS (SELECT 1 FROM local_training_sessions a WHERE a.day=s.day AND a.state='planned'
+                       AND a.strategy_id IS s.strategy_id AND a.alternative_group=s.alternative_group)
+                   ) THEN 'unselected' ELSE s.state END AS state
+                   FROM local_training_sessions s LEFT JOIN training_local_associations l ON l.session_id=s.id
+                   WHERE s.day BETWEEN ? AND ? ORDER BY s.day,s.created,s.id""",
+                start,
+                end,
+            )
+        ]
+
+    def local_count(self, day: str) -> int:
+        return self.rows(
+            "SELECT count(*) FROM local_training_sessions WHERE day=? AND state='planned'", day
+        )[0][0]
+
+    def save_local_workout(
+        self, entry: dict[str, Any], request_id: str, strategy_id: str | None
+    ) -> str:
+        role = entry.get("role", "required")
+        state = "choice" if entry.get("selected") is False else "planned"
+        identifier = fingerprint(
+            [
+                entry["date"],
+                role,
+                entry.get("alternative_group"),
+                entry["workout"],
+                strategy_id,
+                entry.get("replacing_occurrence"),
+            ]
+        )[:32]
+        if state == "planned" and (day := entry["date"]):
+            existing = self.rows("SELECT state FROM local_training_sessions WHERE id=?", identifier)
+            if not existing or existing[0]["state"] != "planned":
+                remote = self.rows(
+                    "SELECT count(*) FROM workout_occurrences WHERE day=? AND state='published'",
+                    day,
+                )[0][0]
+                self.require_available(
+                    day,
+                    scheduled_sessions=self.local_count(day)
+                    + remote
+                    - int(entry.get("replacing_occurrence") is not None),
+                )
+        self.write(
+            """INSERT INTO local_training_sessions VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+               state=excluded.state,request_id=excluded.request_id""",
+            identifier,
+            entry["date"],
+            role,
+            state,
+            compact(entry["workout"]),
+            strategy_id,
+            request_id,
+            self.now(),
+            entry.get("alternative_group"),
+        )
+        return identifier
 
     def preview_calendar(self, start: str, stop: str) -> tuple[list[dict[str, Any]], list[str]]:
         try:
@@ -602,7 +861,7 @@ class WorkoutManager:
         workout_id: int | None = None,
         occurrence_id: int | None = None,
         day: str | None = None,
-        workout: RunningWorkout | None = None,
+        workout: StructuredWorkout | None = None,
     ) -> dict[str, Any]:
         self.enabled()
         if operation not in {"schedule", "reschedule", "unschedule", "update", "delete"}:
@@ -694,29 +953,40 @@ class WorkoutManager:
             return f"REMOVE {item['body']['occurrence_id']}"
         return "approve"
 
-    def submit_workout(self, operation: str, workout: RunningWorkout) -> dict[str, Any]:
+    def submit_workout(
+        self, operation: str, workout: StructuredWorkout, *, additional: bool = False
+    ) -> dict[str, Any]:
         day = workout.scheduled_date
         if operation == "create_schedule":
             day = day or self.today().isoformat()
         elif operation != "create" or day is not None:
             raise AppError("workout_invalid_operation")
-        request = self.request(operation, {"workout": workout.definition(), "date": day}, "mcp")
+        body: dict[str, Any] = {"workout": workout.definition(), "date": day}
+        if additional:
+            body["additional"] = True
+        request = self.request(operation, body, "mcp")
         return self.publish(request["preview_id"], operation, direct_mcp=True)
 
     def submit_plan(self, plan: TrainingPlan) -> dict[str, Any]:
         request = self.preview_plan(plan, "mcp", check_calendar=False)
         return self.publish(request["preview_id"], "plan", direct_mcp=True)
 
-    def submit_replacement(self, occurrence_id: int, workout: RunningWorkout) -> dict[str, Any]:
+    def submit_replacement(
+        self, occurrence_id: int, workout: StructuredWorkout, *, allow_local_only: bool = False
+    ) -> dict[str, Any]:
         self.enabled()
         occurrences = self.rows(
-            "SELECT day,workout_id FROM workout_occurrences WHERE id=?", occurrence_id
+            "SELECT day,workout_id,strategy_id,role,alternative_group FROM workout_occurrences WHERE id=?",
+            occurrence_id,
         )
         if not occurrences:
             raise AppError("workout_occurrence_not_managed")
         day = occurrences[0]["day"]
         if workout.scheduled_date is not None and workout.scheduled_date != day:
             raise AppError("workout_replacement_date_mismatch")
+        self.require_available(day)
+        if workout.sport_type == "rowing" and not allow_local_only:
+            raise AppError("workout_local_substitution_confirmation_required")
         request = self.request(
             "replace",
             {
@@ -724,10 +994,38 @@ class WorkoutManager:
                 "date": day,
                 "occurrence_id": occurrence_id,
                 "workout_id": occurrences[0]["workout_id"],
+                "strategy_id": occurrences[0]["strategy_id"],
+                "role": occurrences[0]["role"],
+                "alternative_group": occurrences[0]["alternative_group"],
+                **({"local_substitution": True} if workout.sport_type == "rowing" else {}),
             },
             "mcp",
         )
         return self.publish(request["preview_id"], "replace", direct_mcp=True)
+
+    def retry_replacement(self, identifier: str) -> dict[str, Any]:
+        item = self.inspect_request(identifier)
+        body = item["body"]
+        if (
+            item["operation"] != "replace"
+            or item["state"] != "partial"
+            or item["source"] != "mcp"
+            or item["digest"] != fingerprint(["replace", body])
+            or (item["result"] or {}).get("replacement_retry_id")
+        ):
+            raise AppError("workout_replacement_retry_unavailable")
+        result = self.submit_replacement(
+            body["occurrence_id"],
+            parse_model(StructuredWorkout, body["workout"] | {"scheduled_date": body["date"]}),
+            allow_local_only=bool(body.get("local_substitution")),
+        )
+        if result.get("operation_id") and result["status"] in {"partial", "succeeded"}:
+            self.write(
+                "UPDATE workout_requests SET result=json_set(result,'$.replacement_retry_id',?) WHERE id=?",
+                result["operation_id"],
+                identifier,
+            )
+        return result
 
     def publish(
         self, identifier: str, expected: str, *, direct_mcp: bool = False
@@ -753,10 +1051,11 @@ class WorkoutManager:
                 )
             if item["state"] == "pending":
                 self.write("UPDATE workout_requests SET state='approved' WHERE id=?", identifier)
-            client = self.connect()
-            self.write("UPDATE workout_requests SET state='in_progress' WHERE id=?", identifier)
             if expected == "plan":
-                return self.plan_batch(client, item)
+                return self.plan_batch(item)
+            local = (item["body"].get("workout") or {}).get("sport_type") == "rowing"
+            client = None if local and expected in {"create", "create_schedule"} else self.connect()
+            self.write("UPDATE workout_requests SET state='in_progress' WHERE id=?", identifier)
             try:
                 result = self.apply(client, expected, item["body"], identifier, item["source"])
             except AppError as exc:
@@ -782,14 +1081,28 @@ class WorkoutManager:
                 raise AppError("workout_preview_mismatch")
             if item["state"] != "in_progress":
                 raise AppError("workout_plan_not_in_progress")
-            return self.plan_batch(self.connect(), item)
+            return self.plan_batch(item)
 
-    def plan_batch(self, client, item: dict[str, Any]) -> dict[str, Any]:
+    def plan_batch(self, item: dict[str, Any]) -> dict[str, Any]:
         body = item["body"]
         processed = (item["result"] or {}).get("entries", [])
         start = len(processed)
         subset = body | {"entries": body["entries"][start : start + PLAN_STEP_BATCH]}
-        batch = self.apply(client, "plan", subset, item["id"], item["source"])
+        remote = any(
+            entry.get("selected", True) and entry["workout"]["sport_type"] != "rowing"
+            for entry in subset["entries"]
+        )
+        connection_error = None
+        try:
+            client = self.connect() if remote else None
+        except AppError as error:
+            if not any("role" in entry for entry in subset["entries"]):
+                raise
+            client, connection_error = None, error.code
+        self.write("UPDATE workout_requests SET state='in_progress' WHERE id=?", item["id"])
+        batch = self.apply(
+            client, "plan", subset, item["id"], item["source"], blocked=connection_error
+        )
         results = processed + batch["entries"]
         remaining = len(body["entries"]) - len(results)
         if remaining:
@@ -821,12 +1134,12 @@ class WorkoutManager:
         return (
             safe_string(item.get("description"), 900).endswith(marker)
             and item.get("workoutName") == payload.get("workoutName")
-            and remote_workout(item)["sport"] == "running"
+            and remote_workout(item)["sport"] == payload["sportType"]["sportTypeKey"]
             and workout_structure(item) == workout_structure(payload)
         )
 
     def create(self, client, raw: dict[str, Any], source: str) -> tuple[int, str]:
-        workout = parse_model(RunningWorkout, raw)
+        workout = parse_model(StructuredWorkout, raw)
         key = fingerprint(raw)
         rows = self.rows(
             "SELECT * FROM workout_library WHERE fingerprint=? AND state!='deleted'", key
@@ -838,11 +1151,18 @@ class WorkoutManager:
         ident = existing["garmin_id"] if existing else None
         creation = "reused" if existing else "created"
         if existing and ident is None:
-            found = [
-                remote_workout(item)["workout_id"]
-                for item in self._remote_workouts(client, 0, 30, running=True)
-                if str(item.get("description", "")).endswith(marker)
-            ]
+            found: list[int] = []
+            for offset in range(0, 90, 30):
+                page = self._remote_workouts(
+                    client, offset, 30, running=workout.sport_type == "running"
+                )
+                found.extend(
+                    remote_workout(item)["workout_id"]
+                    for item in page
+                    if str(item.get("description", "")).endswith(marker)
+                )
+                if len(page) < 30:
+                    break
             if len(found) != 1:
                 raise AppError(AMBIGUOUS)
             ident, creation = found[0], "reconciled"
@@ -902,7 +1222,7 @@ class WorkoutManager:
             raise AppError("workout_ownership_changed")
         if expected is not None and expected != owned["fingerprint"]:
             raise AppError("workout_preview_stale")
-        definition = parse_model(RunningWorkout, json.loads(owned["definition"]))
+        definition = parse_model(StructuredWorkout, json.loads(owned["definition"]))
         payload = self.execute(lambda: garmin_payload(definition, owned["marker"]))
         if not self.verified(item, payload, owned["marker"]):
             raise AppError("workout_definition_changed_in_garmin")
@@ -916,6 +1236,7 @@ class WorkoutManager:
         request_id: str,
         *,
         replace_occurrence: int | None = None,
+        additional: bool = False,
     ) -> dict[str, Any]:
         workout_id = owned["garmin_id"]
         entries = self.calendar_read(client, day, day)
@@ -931,10 +1252,17 @@ class WorkoutManager:
                 "scheduling": "already_present",
             }
         if any(
-            not entry["managed"] or entry["occurrence_id"] != replace_occurrence
+            not entry["managed"]
+            or (not additional and entry["occurrence_id"] != replace_occurrence)
             for entry in entries
         ):
             raise AppError("workout_calendar_conflict")
+        self.require_available(
+            day,
+            scheduled_sessions=len(entries)
+            + self.local_count(day)
+            - int(replace_occurrence is not None),
+        )
         if replace_occurrence is not None and len(entries) != 1:
             raise AppError("workout_occurrence_changed")
         if self.rows(
@@ -1009,9 +1337,18 @@ class WorkoutManager:
         }
 
     def save_occurrence(self, ident: int, owned: sqlite3.Row, day: str, request_id: str) -> None:
+        request = self.inspect_request(request_id)["body"]
+        linked = next(
+            (
+                entry
+                for entry in request.get("entries", ())
+                if entry["date"] == day and entry["workout"] == json.loads(owned["definition"])
+            ),
+            request,
+        )
         self.write(
-            """INSERT INTO workout_occurrences(id,local_id,workout_id,day,request_id,state,verified,definition)
-                    VALUES (?,?,?,?,?, 'published', ?,?)
+            """INSERT INTO workout_occurrences(id,local_id,workout_id,day,request_id,state,verified,definition,role,strategy_id,alternative_group)
+                    VALUES (?,?,?,?,?, 'published', ?,?,?,?,?)
                     ON CONFLICT(id) DO UPDATE SET day=excluded.day,request_id=excluded.request_id,
                     state='published',verified=excluded.verified WHERE workout_occurrences.workout_id=excluded.workout_id""",
             ident,
@@ -1021,6 +1358,9 @@ class WorkoutManager:
             request_id,
             self.now(),
             owned["definition"],
+            linked.get("role", "required"),
+            request.get("strategy_id"),
+            linked.get("alternative_group"),
         )
 
     def modify(
@@ -1034,6 +1374,8 @@ class WorkoutManager:
             return {"status": "succeeded" if outcome["verified"] else "partial", **outcome}
         if operation == "update":
             raw = body["workout"]
+            if raw["sport_type"] != json.loads(owned["definition"])["sport_type"]:
+                raise AppError("workout_sport_change_requires_replacement")
             key = fingerprint(raw)
             if self.rows(
                 "SELECT 1 FROM workout_library WHERE fingerprint=? AND (garmin_id IS NULL OR garmin_id!=?) AND state!='deleted'",
@@ -1042,7 +1384,7 @@ class WorkoutManager:
             ):
                 raise AppError("workout_duplicate_conflict")
             payload = self.execute(
-                lambda: garmin_payload(parse_model(RunningWorkout, raw), owned["marker"])
+                lambda: garmin_payload(parse_model(StructuredWorkout, raw), owned["marker"])
             )
             try:
                 self.execute(lambda: client.update_workout(ident, payload))
@@ -1109,6 +1451,7 @@ class WorkoutManager:
                     }
                 if self.calendar_read(client, day, day):
                     raise AppError("workout_calendar_conflict")
+                self.require_available(day, scheduled_sessions=self.local_count(day))
                 try:
                     self.execute(lambda: client.reschedule_workout(occurrence, day))
                 except AppError as exc:
@@ -1242,34 +1585,137 @@ class WorkoutManager:
             status = "partial" if result.get("workout_id") or exc.code == AMBIGUOUS else "failed"
             return {**result, "status": status, "error": exc.code, "replacement": "not_confirmed"}
 
+    def replace_with_local(self, client, body: dict[str, Any], request_id: str) -> dict[str, Any]:
+        old_id, day = body["occurrence_id"], body["date"]
+        rows = self.rows("SELECT state,day,workout_id FROM workout_occurrences WHERE id=?", old_id)
+        if not rows or rows[0]["day"] != day or rows[0]["workout_id"] != body["workout_id"]:
+            raise AppError("workout_occurrence_changed")
+        entry = {**body, "replacing_occurrence": old_id}
+        identifier = fingerprint(
+            [
+                day,
+                body.get("role", "required"),
+                body.get("alternative_group"),
+                body["workout"],
+                body.get("strategy_id"),
+                old_id,
+            ]
+        )[:32]
+        pending = self.rows(
+            "SELECT id FROM local_training_sessions WHERE id=? AND state='planned'", identifier
+        )
+        observed = self.calendar_read(client, day, day)
+        original = [item for item in observed if item["occurrence_id"] == old_id]
+        if not original and not pending:
+            raise AppError("workout_occurrence_changed")
+        if original and (
+            len(original) != 1
+            or not original[0]["managed"]
+            or original[0]["workout_id"] != body["workout_id"]
+        ):
+            raise AppError("workout_occurrence_changed")
+        if original:
+            self.assert_owned(client, body["workout_id"])
+        local_id = self.save_local_workout(entry, request_id, body.get("strategy_id"))
+        result = {
+            "previous_occurrence_id": old_id,
+            "local_id": local_id,
+            "date": day,
+            "replacement": "local_only",
+            "publication": "unsupported",
+            "status": "partial",
+        }
+        if original:
+            try:
+                self.execute(lambda: client.unschedule_workout(old_id))
+                if any(
+                    item["occurrence_id"] == old_id for item in self.calendar_read(client, day, day)
+                ):
+                    return {**result, "error": AMBIGUOUS}
+            except AppError as error:
+                return {**result, "error": error.code}
+        self.write(
+            "UPDATE workout_occurrences SET state='cancelled',verified=? WHERE id=?",
+            self.now(),
+            old_id,
+        )
+        return {**result, "status": "succeeded", "original_removed": True}
+
     def apply(
-        self, client, operation: str, body: dict[str, Any], request_id: str, source: str
+        self,
+        client,
+        operation: str,
+        body: dict[str, Any],
+        request_id: str,
+        source: str,
+        *,
+        blocked: str | None = None,
     ) -> dict[str, Any]:
         if operation == "replace":
+            if body.get("local_substitution"):
+                return self.replace_with_local(client, body, request_id)
             return self.replace_on_day(client, body, request_id, source)
         if operation not in {"create", "create_schedule", "plan"}:
             return self.modify(client, operation, body, request_id)
         results = []
         entries = body["entries"] if operation == "plan" else [body]
-        blocked: str | None = None
         for entry in entries:
             date_value = entry["date"]
             result: dict[str, Any] = {"date": date_value, "name": entry["workout"]["name"]}
             try:
+                sport = entry["workout"]["sport_type"]
+                if entry.get("alternative_group") and entry.get("selected") and date_value:
+                    selected = self.rows(
+                        """SELECT definition FROM workout_occurrences WHERE day=? AND strategy_id IS ?
+                           AND alternative_group=? AND state='published'
+                           UNION ALL SELECT definition FROM local_training_sessions WHERE day=? AND strategy_id IS ?
+                           AND alternative_group=? AND state='planned'""",
+                        date_value,
+                        body.get("strategy_id"),
+                        entry["alternative_group"],
+                        date_value,
+                        body.get("strategy_id"),
+                        entry["alternative_group"],
+                    )
+                    if any(json.loads(row["definition"]) != entry["workout"] for row in selected):
+                        raise AppError("workout_alternative_already_selected")
+                if sport == "rowing" or entry.get("selected") is False:
+                    result.update(
+                        local_id=self.save_local_workout(
+                            entry, request_id, body.get("strategy_id")
+                        ),
+                        status="succeeded",
+                        sport=sport,
+                        role=entry.get("role", "required"),
+                        publication="unsupported" if sport == "rowing" else "not_requested",
+                        planning="choice" if entry.get("selected") is False else "local_only",
+                    )
+                    results.append(result)
+                    continue
                 if blocked:
                     raise AppError(blocked)
+                additional = entry.get("additional", False)
                 if date_value:
                     occupied = self.calendar_read(client, date_value, date_value)
                     known = self.rows(
                         "SELECT garmin_id FROM workout_library WHERE fingerprint=? AND state!='deleted'",
                         fingerprint(entry["workout"]),
                     )
-                    if occupied and (
-                        len(occupied) != 1
-                        or not known
-                        or occupied[0]["workout_id"] != known[0]["garmin_id"]
+                    already_present = known and any(
+                        item["workout_id"] == known[0]["garmin_id"] for item in occupied
+                    )
+                    if occupied and not (
+                        additional
+                        and all(item["managed"] for item in occupied)
+                        or len(occupied) == 1
+                        and already_present
                     ):
                         raise AppError("workout_calendar_conflict")
+                    if not already_present:
+                        self.require_available(
+                            date_value,
+                            scheduled_sessions=len(occupied) + self.local_count(date_value),
+                        )
                 ident, created = self.create(client, entry["workout"], source)
                 result.update(
                     workout_id=ident,
@@ -1280,7 +1726,9 @@ class WorkoutManager:
                 if created == "unverified":
                     raise AppError("workout_verification_incomplete")
                 if date_value:
-                    scheduled = self.schedule(client, self.owned(ident), date_value, request_id)
+                    scheduled = self.schedule(
+                        client, self.owned(ident), date_value, request_id, additional=additional
+                    )
                     result.update(scheduled)
                     result["calendar_verified"] = scheduled["verified"]
                     if not scheduled["verified"]:

@@ -3955,6 +3955,13 @@ class Handler(BaseHTTPRequestHandler):
                 "/planner/request",
                 "/planner/workout",
                 "/planner/builder",
+                "/planner/preferences",
+                "/planner/plans",
+                "/planner/events",
+                "/planner/library",
+                "/planner/local-workout",
+                "/planner/reconcile",
+                "/planner/execution",
             }:
                 try:
                     self.reply(
@@ -3995,7 +4002,10 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     self.reply(
                         athlete_dashboard(
-                            config, selected, upcoming, query.get("sync") == ["queued"]
+                            config,
+                            selected,
+                            workout_web.next_event_panel(self.server.workouts) + upcoming,
+                            query.get("sync") == ["queued"],
                         )
                     )
                     return
@@ -4353,7 +4363,18 @@ class Handler(BaseHTTPRequestHandler):
             "/planner/approve",
             "/planner/publish",
             "/planner/retry",
+            "/planner/replacement-retry",
             "/planner/continue",
+            "/planner/preferences",
+            "/planner/weekday",
+            "/planner/availability",
+            "/planner/plan",
+            "/planner/plan-week",
+            "/planner/plan-events",
+            "/planner/events-refresh",
+            "/planner/calendar-reconcile",
+            "/planner/calendar-accept",
+            "/planner/association",
         }
         if (
             self.path
@@ -4397,7 +4418,9 @@ class Handler(BaseHTTPRequestHandler):
             form = parse_qs(
                 self.rfile.read(length).decode("ascii"),
                 strict_parsing=True,
-                max_num_fields=8
+                max_num_fields=48
+                if self.path in {"/planner/preferences", "/planner/weekday", "/planner/plan-events"}
+                else 12
                 if planner
                 else 4
                 if self.path in {"/health/sync", "/summary/zones"}

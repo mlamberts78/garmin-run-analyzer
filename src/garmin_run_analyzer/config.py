@@ -91,6 +91,8 @@ class WorkoutConfig:
     cooldown: int = 300
     error: str | None = None
     dashboard_url: str = ""
+    event_days: int = 365
+    event_refresh_s: int = 21600
 
     @classmethod
     def load(cls) -> WorkoutConfig:
@@ -134,6 +136,8 @@ class WorkoutConfig:
             timezone=zone,
             batch=integer("GRA_WORKOUTS_BATCH", 30, 1, 30),
             timeout=integer("GRA_WORKOUTS_TIMEOUT", 15, 2, 30),
+            event_days=integer("GRA_EVENT_DAYS", 365, 30, 730),
+            event_refresh_s=integer("GRA_EVENT_REFRESH_SECONDS", 21600, 900, 604800),
             cooldown=integer("GRA_WORKOUTS_COOLDOWN", 300, 30, 86400),
             dashboard_url=dashboard_url,
         )

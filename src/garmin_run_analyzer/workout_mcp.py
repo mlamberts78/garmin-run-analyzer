@@ -10,14 +10,22 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from .config import AppError
+from .planner_events import event_context, refresh_events
+from .planner_preferences import AvailabilityException, PlanningPreferences, ShortNote
+from .planner_reconciliation import accept_calendar_change, reconcile, reconciliation_status
+from .planner_review import coaching_context
+from .planner_strategy import Status, Strategy, save_strategy, strategies
 from .util import operational_error_code
 from .workout_model import (
     Day,
     GarminId,
+    MultisportPlan,
     PreviewId,
     RunningWorkout,
+    StructuredWorkout,
     TrainingPlan,
     WeeklyTrainingRoutine,
+    sport_capabilities,
 )
 from .workout_service import WorkoutManager
 
@@ -65,6 +73,160 @@ def register_workout_tools(server: FastMCP, service: WorkoutManager) -> None:
     async def save_weekly_training_routine(routine: WeeklyTrainingRoutine) -> dict[str, Any]:
         """Save the weekday preferences the athlete explicitly asks to remember. Omitted days stay unchanged. Set a day or notes to null to clear it. This changes local preferences only."""
         return await result(service.save_weekly_routine, routine)
+
+    @server.tool(annotations=read)
+    async def get_training_preferences(
+        start_date: Day | None = None, end_date: Day | None = None
+    ) -> dict[str, Any]:
+        """Read structured athlete preferences, the legacy weekly routine, and active exceptions for a date range."""
+        return await result(service.preferences, start_date, end_date)
+
+    @server.tool(annotations=write)
+    async def save_training_preferences(preferences: PlanningPreferences) -> dict[str, Any]:
+        """Save only explicitly requested preferences. Unspecified fields remain in place. Null clears a field. No calendar changes are made."""
+        return await result(service.save_preferences, preferences)
+
+    @server.tool(annotations=write)
+    async def save_training_availability(
+        exception: AvailabilityException, exception_id: PreviewId | None = None
+    ) -> dict[str, Any]:
+        """Save an explicitly requested date-specific exception or change an existing exception by ID. The recurring routine stays in place."""
+        return await result(service.save_availability, exception, exception_id)
+
+    @server.tool(annotations=read)
+    async def get_garmin_events(
+        event_id: GarminId | None = None, limit: Annotated[int, Field(ge=1, le=30)] = 12
+    ) -> dict[str, Any]:
+        """Read upcoming and primary Garmin Connect events from the local cache, with optional event detail and freshness."""
+        return await result(event_context, service, limit=limit, event_id=event_id)
+
+    @server.tool(annotations=write)
+    async def refresh_garmin_events() -> dict[str, Any]:
+        """Refresh the bounded Garmin Connect event cache. This does not change events in Garmin."""
+
+        def refresh() -> dict[str, Any]:
+            refresh_events(service)
+            return event_context(service)
+
+        return await result(refresh)
+
+    @server.tool(annotations=read)
+    async def get_training_plans(plan_id: PreviewId | None = None) -> dict[str, Any]:
+        """Read the active training strategy and recent plans or get one plan with its weekly objectives, revision history and publication operations."""
+        return await result(strategies, service, plan_id)
+
+    @server.tool(annotations=write)
+    async def save_training_plan(
+        plan: Strategy,
+        plan_id: PreviewId | None = None,
+        status: Status | None = None,
+        expected_revision: Annotated[int, Field(ge=1)] | None = None,
+        reason: ShortNote = "",
+    ) -> dict[str, Any]:
+        """Create a local draft or update a plan's strategy, weekly objectives, event associations or lifecycle. This does not publish or remove workouts."""
+        return await result(
+            save_strategy,
+            service,
+            plan,
+            identifier=plan_id,
+            status=status,
+            expected_revision=expected_revision,
+            reason=reason,
+        )
+
+    @server.tool(annotations=read)
+    async def get_supported_workout_sports() -> dict[str, Any]:
+        """Get allowed structured workout targets and calendar capabilities. Rowing is planned locally. Cycling speed uses km/h and rowing pace uses seconds per 500 m."""
+        return {"sports": sport_capabilities(), "watch_sync": "unknown"}
+
+    @server.tool(annotations=write)
+    async def preview_workout(workout: StructuredWorkout) -> dict[str, Any]:
+        """Validate a structured running, cycling or rowing workout and estimate volume without publishing it."""
+        return await result(service.preview, workout, "mcp")
+
+    @server.tool(annotations=write)
+    async def create_workout(
+        workout: StructuredWorkout, schedule: bool = True, additional_session: bool = False
+    ) -> dict[str, Any]:
+        """On explicit request publish a running or cycling workout, or save rowing locally. A scheduled workout without a date defaults to today. Set additional_session only when asked to add an extra same-day session."""
+        return await result(
+            service.submit_workout,
+            "create_schedule" if schedule else "create",
+            workout,
+            additional=additional_session,
+        )
+
+    @server.tool(annotations=write)
+    async def replace_scheduled_workout(
+        occurrence_id: GarminId, workout: StructuredWorkout, allow_local_only: bool = False
+    ) -> dict[str, Any]:
+        """Replace one managed occurrence on its original date. For rowing, set allow_local_only only once the athlete agrees that the replacement will be in the local planner and the original will be removed from Garmin."""
+        return await result(
+            service.submit_replacement, occurrence_id, workout, allow_local_only=allow_local_only
+        )
+
+    @server.tool(annotations=write)
+    async def retry_workout_replacement(operation_id: PreviewId) -> dict[str, Any]:
+        """Resume the exact previously authorized replacement after a partial result. The original managed occurrence and replacement are reverified before any removal."""
+        return await result(service.retry_replacement, operation_id)
+
+    @server.tool(annotations=write)
+    async def preview_multisport_plan(plan: MultisportPlan) -> dict[str, Any]:
+        """Preview the effect of selected, optional and alternative sessions with separate estimated volume by sport. No workout is scheduled."""
+        return await result(service.preview_multisport, plan, "mcp")
+
+    @server.tool(annotations=write)
+    async def publish_multisport_plan(plan: MultisportPlan) -> dict[str, Any]:
+        """Publish explicitly requested selected running and cycling sessions, and save rowing and unselected choices locally. Optional sessions and alternatives must be explicitly selected. Continue batch operations with continue_training_plan."""
+        return await result(service.submit_multisport, plan)
+
+    @server.tool(annotations=read)
+    async def get_workout_execution(occurrence_id: GarminId | PreviewId) -> dict[str, Any]:
+        """Compare a managed planned workout with its associated activity and return reliably matched FIT intervals."""
+        return await result(service.execution, occurrence_id)
+
+    @server.tool(annotations=write)
+    async def associate_workout_activity(
+        occurrence_id: GarminId | PreviewId,
+        activity_id: GarminId | None,
+        reason: ShortNote = "",
+        substitution: bool = False,
+    ) -> dict[str, Any]:
+        """Confirm or remove a local association on explicit request. Intentional cross-sport substitutions require substitution=true and a reason."""
+        return await result(
+            service.associate, occurrence_id, activity_id, reason, substitution=substitution
+        )
+
+    @server.tool(annotations=read)
+    async def get_calendar_reconciliation() -> dict[str, Any]:
+        """Read the most recent Garmin calendar reconciliation and incomplete publication operations from the local cache."""
+        return await result(reconciliation_status, service)
+
+    @server.tool(annotations=write)
+    async def reconcile_garmin_calendar(
+        start_date: Day | None = None, end_date: Day | None = None
+    ) -> dict[str, Any]:
+        """Observe and compare the bounded Garmin calendar. The comparison does not change Garmin workouts."""
+        return await result(reconcile, service, start_date, end_date)
+
+    @server.tool(annotations=write)
+    async def accept_garmin_calendar_change(
+        occurrence_id: GarminId, decision: Literal["accept_move", "accept_cancellation"]
+    ) -> dict[str, Any]:
+        """On explicit request verify an external move or deletion and accept it in the local plan. No write is made to Garmin."""
+        return await result(accept_calendar_change, service, occurrence_id, decision)
+
+    @server.tool(annotations=read)
+    async def get_training_week_review(date: Day | None = None) -> dict[str, Any]:
+        """Review the selected local calendar week with planned and completed sport totals and recent recovery. Optional and unselected sessions are separate."""
+        return await result(coaching_context, service, date, detailed=True)
+
+    @server.tool(annotations=read)
+    async def get_coaching_context(
+        date: Day | None = None, detailed: bool = False
+    ) -> dict[str, Any]:
+        """Read cached athlete preferences, Garmin events, active plan, recent training and recovery, planned and measured intensity, and upcoming constraints before coaching."""
+        return await result(coaching_context, service, date, detailed=detailed)
 
     @server.tool(annotations=read)
     async def preview_running_workout(workout: RunningWorkout) -> dict[str, Any]:

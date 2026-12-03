@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 from calendar import monthrange
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
@@ -17,6 +18,8 @@ from .health import HealthReports, LiveSource, previous_date
 from .health_data import DETAIL_DATASETS, HISTORY_DATASETS
 from .normalize import Metrics
 from .payload import build, build_activity
+from .planner_events import refresh_events
+from .planner_reconciliation import reconcile
 from .store import Store
 from .training import (
     elevation_bins,
@@ -43,6 +46,7 @@ from .util import (
     utcnow,
     zone_request_path,
 )
+from .workout_service import WorkoutManager
 
 LOG = logging.getLogger(__name__)
 GARMIN_IMPORT_BLOCKERS = {
@@ -253,6 +257,12 @@ class Worker:
             auto = (
                 self.automatic_zones(activity, fit) if isinstance(activity, Run) and fit else None
             )
+            if (
+                fit
+                and not running
+                and (evidence := self.activity_workout_evidence(activity, fit, self.clock()))
+            ):
+                auto = {**(self.store.training_analysis(activity.id) or {}), **evidence}
             with self.store.db:
                 if isinstance(activity, Run):
                     self.store.finish(
@@ -261,13 +271,13 @@ class Worker:
                         self.payload(activity, details or {}, fit, warnings),
                         failure=failure,
                     )
-                    if auto is not None:
-                        self.store.save_training_analysis(activity.id, now, auto)
                 else:
                     payload = build_activity(
                         activity, details or {}, fit, self.cfg.bin_seconds, warnings
                     )
                     self.store.finish_activity(activity.id, payload, failure)
+                if auto is not None:
+                    self.store.save_training_analysis(activity.id, now, auto)
             if self.store.garmin_retry_at() > self.clock().timestamp():
                 break
         return successful
@@ -334,24 +344,41 @@ class Worker:
         report["heart_rate_timer_s"] = fit.summary["timer_s"]
         report["elevation"] = elevation_bins(fit, self.cfg.bin_seconds)
         report["elevation_bin_s"] = self.cfg.bin_seconds
-        if self.cfg.workouts.enabled and self.store.garmin_retry_at() <= now.timestamp():
-            day = activity.start.astimezone(
-                ZoneInfo(self.cfg.workouts.timezone or self.cfg.timezone)
-            ).date()
-            if self.store.db.execute(
-                "SELECT 1 FROM workout_occurrences WHERE day=? AND state='published' LIMIT 1",
-                (day.isoformat(),),
-            ).fetchone():
-                try:
-                    plans = self.source.workouts(activity.id)
-                except AppError as exc:
-                    if exc.status == 429 or exc.retry_after:
-                        with self.store.db:
-                            self.store.defer_garmin(now.timestamp(), exc)
-                else:
-                    if plans:
-                        report.update(workouts=plans, matched_laps=workout_laps(fit, plans))
+        report.update(self.activity_workout_evidence(activity, fit, now))
         return report
+
+    def activity_workout_evidence(
+        self, activity: Run | Activity, fit: FitRun, now: datetime
+    ) -> dict[str, Any]:
+        if not self.cfg.workouts.enabled or self.store.garmin_retry_at() > now.timestamp():
+            return {}
+        day = (
+            activity.start.astimezone(ZoneInfo(self.cfg.workouts.timezone or self.cfg.timezone))
+            .date()
+            .isoformat()
+        )
+        if not self.store.db.execute(
+            "SELECT 1 FROM workout_occurrences WHERE day=? AND state='published' LIMIT 1",
+            (day,),
+        ).fetchone():
+            return {}
+        try:
+            plans = self.source.workouts(activity.id)
+        except AppError as exc:
+            if exc.status == 429 or exc.retry_after:
+                with self.store.db:
+                    self.store.defer_garmin(now.timestamp(), exc)
+            return {}
+        return (
+            {
+                "workouts": plans,
+                "matched_laps": workout_laps(fit, plans),
+                "checked_at": now.isoformat(),
+                "errors": {},
+            }
+            if plans
+            else {}
+        )
 
     def add_zone_results(
         self,
@@ -430,6 +457,8 @@ class Worker:
         self.process_health_request()
         self.process_training_request()
         self.process_archive()
+        if self.cfg.workouts.enabled and not self.cfg.workouts.error:
+            self.refresh_planner()
 
     def queue_run_retries(self, now: float) -> tuple[int, ...]:
         queued: list[int] = []
@@ -846,6 +875,28 @@ class Worker:
         if self.cfg.retain:
             self.store.prune(now.timestamp() - self.cfg.retain * 86400)
         return listed and imported and history_ok
+
+    def refresh_planner(self) -> None:
+        service = WorkoutManager(self.cfg, self.clock)
+        try:
+            if service.session.status() != "token_saved":
+                return
+            if (
+                service.now() - float(service.meta("event_attempt") or 0)
+                >= self.cfg.workouts.event_refresh_s
+            ):
+                try:
+                    refresh_events(service)
+                except AppError:
+                    pass
+            previous = float(service.meta("reconcile_attempt") or 0)
+            if service.now() - previous >= service.cfg.workouts.event_refresh_s and service.rows(
+                "SELECT 1 FROM workout_occurrences WHERE state='published' AND day>=? LIMIT 1",
+                (service.today() - timedelta(days=14)).isoformat(),
+            ):
+                reconcile(service)
+        except (AppError, OSError, sqlite3.Error):
+            return
 
 
 def heartbeat(path: Path, phase: str) -> None:

@@ -190,6 +190,13 @@ def workout_steps(raw: object) -> list[dict[str, Any]]:
             name = workout.get("workoutName")
             if isinstance(name, str) and 1 <= len(name) <= 80 and name.isprintable():
                 entry["name"] = name
+            for output, field in (
+                ("workout_id", "workoutId"),
+                ("schedule_id", "workoutScheduleId"),
+            ):
+                value = workout.get(field)
+                if type(value) is int and 0 < value < 2**63:
+                    entry[output] = value
             workouts.append(entry)
     return workouts
 
@@ -204,6 +211,12 @@ def workout_laps(fit: FitRun, workouts: list[dict[str, Any]]) -> list[dict[str, 
     }
     finish = fit.start + fit.summary["elapsed_s"]
     candidates = sorted(zip(fit.laps, fit.lap_step_indexes), key=lambda row: row[0][0])
+    heart_rates = sorted(
+        (timestamp, metrics["heart_rate_bpm"])
+        for timestamp, metrics in fit.records
+        if "heart_rate_bpm" in metrics
+    )
+    heart_times = [item[0] for item in heart_rates]
     laps = []
     for lap_no, ((start, metrics), step) in enumerate(
         ((lap, index) for lap, index in candidates if fit.start <= lap[0] <= finish), 1
@@ -214,6 +227,15 @@ def workout_laps(fit: FitRun, workouts: list[dict[str, Any]]) -> list[dict[str, 
         speed = metrics.get("speed_mps")
         if speed is None and elapsed and "distance_m" in metrics:
             speed = metrics["distance_m"] / elapsed
+        end = start + metrics["elapsed_s"] if "elapsed_s" in metrics else None
+        heart_index = bisect_right(heart_times, end) - 1 if end is not None else -1
+        end_heart = (
+            heart_rates[heart_index][1]
+            if end is not None
+            and heart_index >= 0
+            and max(start, end - 5) <= heart_times[heart_index]
+            else None
+        )
         laps.append(
             {
                 "lap": lap_no,
@@ -225,6 +247,10 @@ def workout_laps(fit: FitRun, workouts: list[dict[str, Any]]) -> list[dict[str, 
                 "pace_s_per_km": pace(speed),
                 "speed_mps": speed,
                 "heart_rate_bpm": metrics.get("heart_rate_bpm"),
+                "max_heart_rate_bpm": metrics.get("max_heart_rate_bpm"),
+                "end_heart_rate_bpm": end_heart,
+                "cadence_spm": metrics.get("cadence_spm"),
+                "stroke_rate_spm": metrics.get("stroke_rate_spm"),
                 "power_w": metrics.get("power_w"),
             }
         )
