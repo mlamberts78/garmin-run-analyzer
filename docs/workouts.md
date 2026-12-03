@@ -6,7 +6,7 @@ The optional workout integration uses [python-garminconnect 0.3.21](https://gith
 
 ## Enable and authenticate
 
-An existing checkout can be updated with `git pull --ff-only`. Keep your local Compose file, credentials, and data volume. Copy the `x-workouts` environment mapping and its three references from `docker-compose.yml.example` into your local Compose file. This mapping applies to `analyzer`, `dashboard`, and `mcp`. Keep the existing Garmin API key and MCP tunnel settings. Set `GRA_WORKOUTS_ENABLED=1` in the local `.env` and rebuild.
+An existing checkout can be updated with `git pull --ff-only`. Keep your local Compose file, credentials, and `data/` directory. Copy the `x-workouts` environment mapping and its three references from `docker-compose.yml.example` into your local Compose file. This mapping applies to `analyzer`, `dashboard`, and `mcp`. Keep the existing Garmin API key and MCP tunnel settings. Set `GRA_WORKOUTS_ENABLED=1` in the local `.env` and rebuild. [Migrate the named volume](runbook.md#migrate-from-the-docker-named-volume)
 
 ```sh
 docker compose config --quiet
@@ -15,7 +15,7 @@ docker compose exec analyzer garmin-run-analyzer workouts auth
 docker compose exec analyzer garmin-run-analyzer workouts check
 ```
 
-Run `auth` in an interactive terminal. Enter your Garmin Connect email, password, and Garmin MFA code when prompted. The CLI passes them to the SDK in memory. The default token directory is `/data/garmin-connect-tokens` within the existing Docker data volume. Its permissions are restricted to the service user. The SDK renews saved tokens, and a lock shared by all three services serializes renewal and publication. Keep the token directory out of version control and use a private backup if one is needed.
+Run `auth` in an interactive terminal. Enter your Garmin Connect email, password, and Garmin MFA code when prompted. The CLI passes them to the SDK in memory. The default token directory is `/data/garmin-connect-tokens` in the container and `data/garmin-connect-tokens` in the checkout. Its permissions are restricted to the service user. The SDK renews saved tokens, and a lock shared by all three services serializes renewal and publication. Keep the token directory out of version control and use a private backup if one is needed.
 
 If **Systeem → Workoutbeheer** requests reauthentication, repeat the interactive `auth` command. Use `workouts status` for local diagnostics and `workouts check` for an explicit Garmin read. `workouts logout` removes the local session. `workouts list` reads the first workout-library page. `workouts preview FILE.json` validates a local definition without Garmin access.
 

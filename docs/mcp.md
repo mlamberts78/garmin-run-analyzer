@@ -5,7 +5,7 @@ The MCP server and private tunnel connect ChatGPT Work to the official Garmin Pe
 ## Start on Rocky
 
 1. In OpenAI Platform, create a Secure MCP Tunnel associated with the same ChatGPT workspace where you will create the plugin. Create a restricted tunnel runtime key with Tunnels Read + Use. Creating or managing the tunnel requires Tunnels Read + Manage. Keep the tunnel ID and runtime key for the next step. [OpenAI Secure MCP Tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
-2. From the checkout, create `docker-compose.yml` with `install -m 600 docker-compose.yml.example docker-compose.yml` if you are setting up a new installation. Set the Garmin key in that file. If you already have a local Compose file, bring it up to date and keep your Garmin key. [Update an existing installation](runbook.md#update)
+2. Set up `docker-compose.yml` and the private `data/` directory from the Linux runbook. Set the Garmin key in your local Compose file. Existing installations can keep that file and move their data from the old volume before switching mounts. [First start](runbook.md#first-start) · [Migrate the named volume](runbook.md#migrate-from-the-docker-named-volume)
 3. Create or edit the ignored `.env` in the checkout. Keep it accessible only to you. Generate the internal token with `openssl rand -hex 32`. Store the credentials locally using these names.
 
    ```dotenv

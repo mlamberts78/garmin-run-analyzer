@@ -8,6 +8,7 @@ Clone the repository and work from that directory. Create your local Compose fil
 
 ```sh
 install -m 600 docker-compose.yml.example docker-compose.yml
+sudo install -d -o 10001 -g 10001 -m 0700 data
 ```
 
 Fill in `GARMIN_API_KEY` in `docker-compose.yml`. Configure the tunnel credentials in `.env`, then start the analyzer, dashboard, MCP server, and tunnel together. [Tunnel setup](docs/mcp.md#start-on-rocky)
@@ -17,7 +18,9 @@ docker compose up -d --build
 docker compose logs -f analyzer
 ```
 
-On the first start, the analyzer loads 42 days of summaries. Docker keeps the database and exports in the `data` volume. Git ignores your local Compose file. Open `http://<server-private-ip>:2000` from your local network or use your Cloudflare Access hostname. On the Docker host, use [127.0.0.1:2000](http://127.0.0.1:2000). [Private dashboard](docs/runbook.md#private-dashboard)
+On the first start, the analyzer loads 42 days of summaries. The database, exports, and Garmin session files live in the checkout's `data/` directory. Git and the Docker build context exclude that directory. If you already use a Docker named volume, copy its data before switching your local Compose file. [Migrate the named volume](docs/runbook.md#migrate-from-the-docker-named-volume)
+
+Open `http://<server-private-ip>:2000` from your local network or use your Cloudflare Access hostname. On the Docker host, use [127.0.0.1:2000](http://127.0.0.1:2000). [Private dashboard](docs/runbook.md#private-dashboard)
 
 ## What happens after a run
 

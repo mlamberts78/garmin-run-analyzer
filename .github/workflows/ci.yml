@@ -23,6 +23,14 @@ jobs:
           cp docker-compose.yml.example docker-compose.yml
           docker compose config --quiet
           test "$(docker compose config --services | sort | paste -sd ' ' -)" = "analyzer dashboard mcp mcp-tunnel"
+          mkdir data
+          touch data/.context-probe
+          context=$(mktemp -d)
+          printf 'FROM scratch\nCOPY . /\n' | docker build --file - --output "type=local,dest=$context" .
+          test -f "$context/pyproject.toml"
+          test ! -e "$context/data"
+          rm data/.context-probe
+          sudo install -d -o 10001 -g 10001 -m 0700 data
           docker compose build
       - name: Smoke-test the image offline
         run: |

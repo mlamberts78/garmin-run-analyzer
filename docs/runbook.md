@@ -8,6 +8,7 @@ Use Docker Engine and Docker Compose v2. Clone this repository anywhere you norm
 git clone https://github.com/mlamberts78/garmin-run-analyzer.git
 cd garmin-run-analyzer
 install -m 600 docker-compose.yml.example docker-compose.yml
+sudo install -d -o 10001 -g 10001 -m 0700 data
 ```
 
 Edit `docker-compose.yml`. Put your Garmin Personal API key under `GARMIN_API_KEY`. The template has empty credential fields and Git ignores the local copy. Keep the local file private. These values are passed to their respective containers and can be read by anyone with Docker administration access. Use `docker compose config --quiet` to validate the file without printing credentials. When entering a literal dollar sign in a Compose value, write it as `$$`. [Garmin Personal API key portal](https://connect.garmin.com/app/settings/personalApiToken) · [Compose interpolation](https://docs.docker.com/reference/compose-file/interpolation/)
@@ -19,7 +20,7 @@ docker compose up -d --build
 docker compose logs -f analyzer
 ```
 
-An empty Docker volume triggers a local bootstrap of the last `HISTORY_DAYS` days. The default is 42. Bootstrap stores summaries. It runs once after a successful listing. Normal polling then detects new activities and imports FIT detail. Docker retains the database and exports in the named `data` volume when you stop or recreate the containers.
+An empty `data/` directory triggers a local bootstrap of the last `HISTORY_DAYS` days. The default is 42. Bootstrap stores summaries. It runs once after a successful listing. Normal polling then detects new activities and imports FIT detail. The analyzer, dashboard, and MCP server share `./data:/data:z`. The containers run as UID and GID `10001`, so create the directory with the owner and mode shown above. The `:z` suffix applies a shared SELinux label on hosts such as Rocky Linux so all three services can access the directory. All container paths still use `/data`. [Docker bind mounts and SELinux](https://docs.docker.com/engine/storage/bind-mounts/#configure-the-selinux-label)
 
 ```sh
 docker compose ps
@@ -141,39 +142,61 @@ Run `git pull --ff-only` from the checkout and keep your local `docker-compose.y
 
 For older installations that lack the MCP services, copy them and the top-level `networks` from `docker-compose.yml.example`. Add the `&garmin-api-key` anchor to the analyzer key as shown in the example and configure the tunnel credentials. Remove any obsolete `DELIVERY_MODE` and `SMTP_*` entries. [Tunnel setup](mcp.md#start-on-rocky)
 
-Run `docker compose up -d --build` to start all four services. The database upgrade runs automatically and retains run reports.
+If your local Compose file still uses `data:/data`, follow the migration below before switching to the bind mount. Run `docker compose up -d --build` to start all four services. The database upgrade runs automatically and retains run reports.
+
+## Migrate from the Docker named volume
+
+Run the following on the Linux Docker host from the checkout, while your local `docker-compose.yml` still uses the named volume. Finish any one-shot analyzer or workout commands first. The copy starts after `docker compose stop` has stopped the analyzer, dashboard, MCP server, and tunnel. This keeps the SQLite files and their write-ahead logs consistent. Omit `sudo` if you are already root.
+
+```sh
+(
+  set -eu
+  analyzer_id=$(docker compose ps -aq analyzer)
+  test -n "$analyzer_id"
+  source_volume=$(docker inspect --format '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/data")}}{{.Name}}{{end}}{{end}}' "$analyzer_id")
+  test -n "$source_volume"
+  docker volume inspect "$source_volume" >/dev/null
+  docker compose stop
+  test ! -L ./data
+  sudo install -d -o 10001 -g 10001 -m 0700 data
+  docker run --rm --pull=never --network none --user 0:0 \
+    --mount "type=volume,source=$source_volume,target=/source,readonly" \
+    -v "$PWD/data:/target:z" --entrypoint sh garmin-run-analyzer:local -ec '
+      test -z "$(ls -A /target)" || { echo "The destination data directory must be empty." >&2; exit 1; }
+      cp -a --no-preserve=context /source/. /target/
+    '
+)
+```
+
+If the analyzer container has already been removed, identify the previous volume with `docker volume ls --filter label=com.docker.compose.volume=data`. The default project uses `garmin-run-analyzer_data`. Confirm the correct volume with `docker volume inspect`, then set `source_volume` to its name in the example instead of discovering it from the analyzer container.
+
+The copy includes hidden files, SQLite sidecars, exports, and Garmin session tokens. It preserves ownership, permissions, and timestamps while the destination uses its shared SELinux label. The old volume remains available as a backup.
+
+After the copy succeeds, set the shared mount in your local `docker-compose.yml` to `./data:/data:z` and remove the old top-level `data` volume declaration. If your file defines mounts per service, change each mount that uses the old volume. Keep your existing credentials and other settings, then validate and start the services.
+
+```sh
+docker compose config --quiet
+docker compose up -d --build
+docker compose exec analyzer garmin-run-analyzer status
+```
 
 ## Backup and restore
 
-Stop the services and finish all one-shot commands before saving the database and its write-ahead log together. This backup also contains exports and the saved prompt when present. The included SQLite files and exports contain personal run data.
+Stop the services and finish all one-shot commands before backing up `data/`. The archive contains personal training data and Garmin session files. Keep it private.
 
 ```sh
 docker compose stop
 mkdir -p backups
-(umask 077; docker compose run --rm --no-deps -T --entrypoint sh analyzer -ec '
-  cd /data
-  set -- analyzer.sqlite3
-  for item in analyzer.sqlite3-wal exports coaching-prompt.md mcp-last-report-at \
-    .enrichment-request .enrichment-request.processing .history-request-* \
-    .sync-request .sync-request.processing .run-retry-* .health-request-* .training-request-* .zone-request-*; do
-    if [ -e "$item" ]; then set -- "$@" "$item"; fi
-  done
-  tar -cf - "$@"
-' > "backups/state-$(date -u +%Y%m%dT%H%M%SZ).tar")
+(umask 077; sudo tar -C data -cf - . > "backups/state-$(date -u +%Y%m%dT%H%M%SZ).tar")
 docker compose up -d
 ```
 
-Back up your private Compose file separately. To restore a trusted backup, inspect it with `tar -tf`, and use an empty volume with the services stopped. Replace the archive path in this example.
+Back up your private Compose file separately. To restore a trusted backup, inspect it with `tar -tf` and prepare a new, empty `data/` directory with the services stopped. Set the archive path in this example.
 
 ```sh
-docker compose run --rm --no-deps -T --entrypoint sh analyzer -ec '
-  cd /data
-  test ! -e analyzer.sqlite3
-  test ! -e exports
-  test ! -e coaching-prompt.md
-  umask 077
-  tar -xf - --no-same-owner
-' < backups/state-YYYYMMDDTHHMMSSZ.tar
+docker compose stop
+sudo install -d -o 10001 -g 10001 -m 0700 data
+sudo sh -ec 'test -z "$(ls -A data)"; tar --numeric-owner -xpf "$1" -C data' sh backups/state-YYYYMMDDTHHMMSSZ.tar
 docker compose run --rm analyzer doctor
 docker compose up -d
 ```

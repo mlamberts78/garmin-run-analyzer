@@ -37,7 +37,7 @@ x-service: &service
   security_opt: ["no-new-privileges:true"]
   restart: unless-stopped
   volumes:
-    - data:/data
+    - ./data:/data:z
   logging:
     driver: json-file
     options:
@@ -119,6 +119,3 @@ services:
 
 networks:
   mcp-link:
-
-volumes:
-  data:
