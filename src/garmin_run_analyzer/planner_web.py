@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import json
-from typing import Any, cast
+from typing import Any
 from urllib.parse import urlencode
 
 from .config import AppError
 from .planner_events import event_context, refresh_events
 from .planner_preferences import WEEKDAYS, AvailabilityException, PlanningPreferences, rule_for_day
 from .planner_reconciliation import accept_calendar_change, reconcile, reconciliation_status
-from .planner_strategy import TRANSITIONS, Status, Strategy, save_strategy, strategies
 from .web_components import distance, duration, layout, per_km, table, text
 from .workout_model import StructuredWorkout, local_day, parse_model, workout_summary
 from .workout_service import WorkoutManager, positive_id
@@ -21,14 +20,6 @@ DAY_LABELS: dict[str, str] = dict(
         strict=True,
     )
 )
-PLAN_LABELS = {
-    "draft": "Concept",
-    "active": "Actief",
-    "paused": "Gepauzeerd",
-    "completed": "Afgerond",
-    "archived": "Gearchiveerd",
-    "cancelled": "Geannuleerd",
-}
 
 
 def href(path: str, **values: Any) -> str:
@@ -38,7 +29,6 @@ def href(path: str, **values: Any) -> str:
 def page(body: str, title: str = "Trainingsplanner", *, active: str = "/planner") -> str:
     links = (
         ("/planner", "Agenda"),
-        ("/planner/plans", "Trainingsplannen"),
         ("/planner/events", "Evenementen"),
         ("/planner/library", "Workoutbibliotheek"),
         ("/planner/preferences", "Trainingsvoorkeuren"),
@@ -351,145 +341,21 @@ def preferences_page(service: WorkoutManager, csrf: str, exception_id: str = "")
     )
 
 
-def plans_page(service: WorkoutManager, query: dict[str, list[str]], csrf: str) -> str:
-    identifier = query.get("id", [""])[0]
-    data = strategies(service, identifier or None)
-    active = data.get("active_plan", {}) or {}
-    plan = data.get("plan", {})
-    listing = (
-        table(
-            ("Plan", "Start", "Einde", "Status"),
-            [
-                (
-                    f'<a href="{href("/planner/plans", id=item["id"])}">{text(item["name"])}</a>',
-                    text(item["start_date"]),
-                    text(item["end_date"]),
-                    PLAN_LABELS[item["status"]],
-                )
-                for item in data.get("plans", [])
-            ],
+def event_goal_label(event: dict[str, Any]) -> str:
+    if event["target_time_s"] is None:
+        return (
+            "Geen doeltijd ingesteld"
+            if event.get("target_time_status") == "no_goal"
+            else "Doeltijd niet beschikbaar"
         )
-        if data.get("plans")
-        else ("" if identifier else '<p class="muted">Er zijn nog geen trainingsplannen.</p>')
-    )
-    form = control(csrf, {"id": identifier, "revision": plan.get("revision", "")}, "plan")
-    for key, label in (
-        ("name", "Naam"),
-        ("start_date", "Start"),
-        ("end_date", "Einde"),
-        ("objective", "Doel"),
-        ("focus", "Huidige focus"),
-        ("notes", "Coachnotitie"),
-    ):
-        form += input_field(
-            key,
-            label,
-            plan.get(key),
-            kind="date" if key.endswith("date") else "text",
-            attributes="required"
-            if key in {"name", "start_date", "end_date"}
-            else 'maxlength="400"',
-        )
-    if plan:
-        form += options(
-            "status",
-            "Status",
-            {
-                key: PLAN_LABELS[key]
-                for key in (plan["status"], *sorted(TRANSITIONS[plan["status"]]))
-            },
-            plan["status"],
-        )
-    form += "<button>Plan opslaan</button></form>"
-    weekly = ""
-    if plan:
-        weeks = plan.get("weeks", {})
-        weekly = (
-            '<section class="panel"><h2>Weekdoelen</h2>'
-            + (
-                table(
-                    ("Week vanaf", "Doel", "Afstand", "Notitie"),
-                    [
-                        (
-                            text(day),
-                            text(item.get("objective")),
-                            text(item.get("running_distance_km")),
-                            text(item.get("notes")),
-                        )
-                        for day, item in sorted(weeks.items())
-                    ],
-                )
-                if weeks
-                else ""
-            )
-            + control(csrf, {"id": identifier, "revision": plan["revision"]}, "plan-week")
-            + input_field("week", "Maandag", kind="date", attributes="required")
-            + input_field("objective", "Doel", attributes='maxlength="400"')
-            + input_field("notes", "Notitie", attributes='maxlength="400"')
-            + "<button>Weekdoel opslaan</button></form></section>"
-        )
-        if data["revisions"]:
-            weekly += (
-                '<details class="panel"><summary>Wijzigingen</summary>'
-                + table(
-                    ("Datum", "Status", "Reden"),
-                    [
-                        (
-                            text(revision["changed"][:10]),
-                            PLAN_LABELS[revision["status"]],
-                            text(revision["reason"]),
-                        )
-                        for revision in data["revisions"]
-                    ],
-                )
-                + "</details>"
-            )
-        associated = [str(identifier) for identifier in plan.get("event_ids", [])]
-        primary = str(plan.get("primary_event_id") or "")
-        choices = {
-            str(event["event_id"]): f"{event['date']} · {event['name']}"
-            for event in event_context(service, limit=30)["upcoming_events"]
-        }
-        for event_id in set(associated + ([primary] if primary else [])) - choices.keys():
-            stored = event_context(service, event_id=int(event_id)).get("event")
-            choices[event_id] = (
-                f"{stored['date']} · {stored['name']}"
-                if stored
-                else "Garmin-evenement niet beschikbaar"
-            )
-        if choices:
-            weekly += (
-                '<section class="panel"><h2>Evenementen bij dit plan</h2>'
-                + control(csrf, {"id": identifier, "revision": plan["revision"]}, "plan-events")
-                + options("events", "Relevante evenementen", choices, associated, multiple=True)
-                + options(
-                    "primary_event", "Hoofddoel van dit plan", {"": "Geen", **choices}, primary
-                )
-                + "<button>Evenementen koppelen</button></form></section>"
-            )
-        if data["linked_workouts"]:
-            weekly += (
-                '<section class="panel"><h2>Workouts in dit plan</h2>'
-                + table(
-                    ("Datum", "Workout", "Sport"),
-                    [
-                        (
-                            text(item["date"]),
-                            f'<a href="{href("/planner/execution" if item["source"] == "garmin" else "/planner/local-workout", id=item["id"])}">{text(item["name"])}</a>',
-                            SPORT_LABELS[item["sport"]],
-                        )
-                        for item in data["linked_workouts"]
-                    ],
-                )
-                + "</section>"
-            )
-    heading = text(plan.get("name") or "Trainingsplannen")
-    focus = f"<p>Actief · {text(active['name'])}</p>" if active else ""
-    return page(
-        f'<h1>{heading}</h1>{focus}{listing}<section class="panel"><h2>{"Plan bewerken" if plan else "Nieuw concept"}</h2>{form}</section>{weekly}',
-        "Trainingsplannen",
-        active="/planner/plans",
-    )
+    target = f"Doel {duration(event['target_time_s'])}"
+    if event["target_pace_s_per_km"] is not None:
+        target += f" · {per_km(event['target_pace_s_per_km'])}"
+    elif event["target_speed_mps"] is not None:
+        target += f" · {event['target_speed_mps'] * 3.6:.1f} km/u"
+    if event.get("target_time_stale"):
+        target += " · Laatst bekende doeltijd"
+    return target
 
 
 def event_card(event: dict[str, Any], service: WorkoutManager) -> str:
@@ -506,16 +372,11 @@ def event_card(event: dict[str, Any], service: WorkoutManager) -> str:
         section.append(
             f"over {event['days_remaining']} dagen" if event["days_remaining"] else "vandaag"
         )
-    target = "Doeltijd niet beschikbaar"
-    if event["target_time_s"] is not None:
-        target = f"Doel {duration(event['target_time_s'])}"
-        if event["target_pace_s_per_km"] is not None:
-            target += f" · {per_km(event['target_pace_s_per_km'])}"
-        elif event["target_speed_mps"] is not None:
-            target += f" · {event['target_speed_mps'] * 3.6:.1f} km/u"
+    if event["weeks_remaining"] > 0:
+        section.append(f"{event['weeks_remaining']} wk")
     return (
         f'<article class="planner-event-detail"><h2><a href="{href("/planner/events", id=event["event_id"])}">{text(event["name"])}</a></h2>'
-        f'<p class="muted">{" · ".join(section)}</p><p>{target}</p>{primary}{conflict}</article>'
+        f'<p class="muted">{" · ".join(section)}</p><p>{event_goal_label(event)}</p>{primary}{conflict}</article>'
     )
 
 
@@ -807,36 +668,8 @@ def handle_planner_form(service: WorkoutManager, path: str, form: dict[str, list
             identifier,
         )
         return "/planner/preferences"
-    if path in {"/planner/plan", "/planner/plan-week", "/planner/plan-events"}:
-        patch: dict[str, Any]
-        if path == "/planner/plan":
-            patch = {
-                key: field(key) or None
-                for key in ("name", "start_date", "end_date", "objective", "focus", "notes")
-            }
-        elif path == "/planner/plan-week":
-            patch = {
-                "weeks": {field("week"): {"objective": field("objective"), "notes": field("notes")}}
-            }
-        else:
-            patch = {
-                "event_ids": [int(value) for value in form.get("events", ())],
-                "primary_event_id": integer("primary_event"),
-            }
-        status = field("status") or None
-        if status and status not in PLAN_LABELS:
-            raise AppError("invalid_training_plan_transition")
-        result = save_strategy(
-            service,
-            parse_model(Strategy, patch),
-            identifier=field("id") or None,
-            status=cast(Status | None, status),
-            expected_revision=integer("revision"),
-            source="website",
-        )
-        return f"/planner/plans?id={result['plan']['id']}"
     if path == "/planner/events-refresh":
-        refresh_events(service)
+        refresh_events(service, force_details=True)
         return "/planner/events"
     if path == "/planner/calendar-reconcile":
         reconcile(service)

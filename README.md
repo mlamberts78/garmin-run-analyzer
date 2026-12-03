@@ -29,7 +29,7 @@ Use **Systeem → Geschiedenis importeren → 3 jaar importeren** once to fill t
 
 The **Dashboard** compares weekly distance with your personal range from recent running weeks and combines recovery, five Friel running zones, recent trends, the latest run, and the Garmin calendar. **Training** adds extended periods, historical comparisons, and Garmin load. **Activiteiten** contains the complete activity history. **Systeem** shows synchronization, imports, and tunnel diagnostics. [Athlete settings](docs/runbook.md#athlete-settings)
 
-The optional **Trainingsplanner** supports reusable running and cycling workouts, local rowing sessions, saved athlete preferences, Garmin events, and active training plans. ChatGPT can read the coaching context, preview a proposal, or publish a plan directly when asked. [Workout setup](docs/workouts.md) · [Multisport planner](docs/workout-planner-v2.md)
+The optional **Trainingsplanner** supports reusable running and cycling workouts, local rowing sessions, saved athlete preferences, and Garmin events with race goals. ChatGPT can read the coaching context and preview or publish a batch of dated workouts. [Workout setup](docs/workouts.md) · [Multisport planner](docs/workout-planner-v2.md)
 
 An optional Garmin Connect calendar export adds upcoming workouts to **Training** and the **list_planned_workouts** MCP tool. [Set up the Garmin calendar](docs/runbook.md#upcoming-garmin-workouts)
 

@@ -345,7 +345,6 @@ class WorkoutManager:
                 timezone=self.zone.key,
                 max_batch=self.cfg.workouts.batch,
                 weekly_running_sessions=self.cfg.athlete.weekly_runs,
-                training_phase=self.cfg.athlete.phase,
             )
         except (AppError, OSError, sqlite3.Error):
             result["session_status"] = "workout_status_unavailable"
@@ -640,15 +639,6 @@ class WorkoutManager:
         self.enabled()
         if len(plan.sessions) > self.cfg.workouts.batch:
             raise AppError("workout_plan_batch_limit")
-        if plan.strategy_id:
-            rows = self.rows(
-                "SELECT definition,status FROM training_strategies WHERE id=?", plan.strategy_id
-            )
-            if not rows or rows[0]["status"] not in {"draft", "active", "paused"}:
-                raise AppError("training_plan_not_editable")
-            definition = json.loads(rows[0]["definition"])
-            if plan.start_date < definition["start_date"] or plan.end_date > definition["end_date"]:
-                raise AppError("workout_outside_training_plan")
         calendar, warnings = (
             self.preview_calendar(plan.start_date, plan.end_date) if check_calendar else ([], [])
         )
@@ -669,7 +659,6 @@ class WorkoutManager:
             "name": plan.name,
             "start_date": plan.start_date,
             "end_date": plan.end_date,
-            "strategy_id": plan.strategy_id,
             "rest_days": plan.rest_days,
             "entries": entries,
             "weeks": {},
@@ -715,12 +704,12 @@ class WorkoutManager:
             {key: value for key, value in dict(row).items() if key != "definition"}
             | {"workout": json.loads(row["definition"])}
             for row in self.rows(
-                """SELECT s.id,s.day,s.role,s.definition,s.strategy_id,s.alternative_group,l.activity_id,
+                """SELECT s.id,s.day,s.role,s.definition,s.alternative_group,l.activity_id,
                    CASE WHEN s.state='choice' AND s.role='alternative' AND (
                      EXISTS (SELECT 1 FROM workout_occurrences o WHERE o.day=s.day AND o.state='published'
-                       AND o.strategy_id IS s.strategy_id AND o.alternative_group=s.alternative_group)
+                       AND o.alternative_group=s.alternative_group)
                      OR EXISTS (SELECT 1 FROM local_training_sessions a WHERE a.day=s.day AND a.state='planned'
-                       AND a.strategy_id IS s.strategy_id AND a.alternative_group=s.alternative_group)
+                       AND a.alternative_group=s.alternative_group)
                    ) THEN 'unselected' ELSE s.state END AS state
                    FROM local_training_sessions s LEFT JOIN training_local_associations l ON l.session_id=s.id
                    WHERE s.day BETWEEN ? AND ? ORDER BY s.day,s.created,s.id""",
@@ -734,43 +723,62 @@ class WorkoutManager:
             "SELECT count(*) FROM local_training_sessions WHERE day=? AND state='planned'", day
         )[0][0]
 
-    def save_local_workout(
-        self, entry: dict[str, Any], request_id: str, strategy_id: str | None
-    ) -> str:
+    def local_workout_match(self, entry: dict[str, Any]) -> sqlite3.Row | None:
+        rows = self.rows(
+            """SELECT s.id,s.state FROM local_training_sessions s JOIN workout_requests r ON r.id=s.request_id
+               WHERE s.day IS ? AND s.role=? AND s.alternative_group IS ? AND s.definition=?
+                 AND (CASE WHEN r.operation='replace' THEN json_extract(r.body,'$.occurrence_id') END) IS ?
+               ORDER BY s.created,s.id LIMIT 1""",
+            entry["date"],
+            entry.get("role", "required"),
+            entry.get("alternative_group"),
+            compact(entry["workout"]),
+            entry.get("replacing_occurrence"),
+        )
+        return rows[0] if rows else None
+
+    def save_local_workout(self, entry: dict[str, Any], request_id: str) -> str:
         role = entry.get("role", "required")
         state = "choice" if entry.get("selected") is False else "planned"
-        identifier = fingerprint(
-            [
-                entry["date"],
-                role,
-                entry.get("alternative_group"),
-                entry["workout"],
-                strategy_id,
-                entry.get("replacing_occurrence"),
-            ]
-        )[:32]
-        if state == "planned" and (day := entry["date"]):
-            existing = self.rows("SELECT state FROM local_training_sessions WHERE id=?", identifier)
-            if not existing or existing[0]["state"] != "planned":
-                remote = self.rows(
-                    "SELECT count(*) FROM workout_occurrences WHERE day=? AND state='published'",
-                    day,
-                )[0][0]
-                self.require_available(
-                    day,
-                    scheduled_sessions=self.local_count(day)
-                    + remote
-                    - int(entry.get("replacing_occurrence") is not None),
-                )
+        existing = self.local_workout_match(entry)
+        identifier = (
+            existing["id"]
+            if existing
+            else fingerprint(
+                [
+                    entry["date"],
+                    role,
+                    entry.get("alternative_group"),
+                    entry["workout"],
+                    None,  # Historical placeholder in local workout fingerprints.
+                    entry.get("replacing_occurrence"),
+                ]
+            )[:32]
+        )
+        if (
+            state == "planned"
+            and (day := entry["date"])
+            and (not existing or existing["state"] != "planned")
+        ):
+            remote = self.rows(
+                "SELECT count(*) FROM workout_occurrences WHERE day=? AND state='published'",
+                day,
+            )[0][0]
+            self.require_available(
+                day,
+                scheduled_sessions=self.local_count(day)
+                + remote
+                - int(entry.get("replacing_occurrence") is not None),
+            )
         self.write(
-            """INSERT INTO local_training_sessions VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+            """INSERT INTO local_training_sessions(id,day,role,state,definition,request_id,created,alternative_group)
+               VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                state=excluded.state,request_id=excluded.request_id""",
             identifier,
             entry["date"],
             role,
             state,
             compact(entry["workout"]),
-            strategy_id,
             request_id,
             self.now(),
             entry.get("alternative_group"),
@@ -822,8 +830,6 @@ class WorkoutManager:
             "name": plan.name,
             "start_date": plan.start_date,
             "end_date": plan.end_date,
-            "phase": plan.phase,
-            "race_objective": plan.race_objective,
             "rest_days": plan.rest_days,
             "other_sessions": [session.model_dump() for session in plan.other_sessions],
             "entries": [{"date": entry["date"], "workout": entry["workout"]} for entry in entries],
@@ -976,7 +982,7 @@ class WorkoutManager:
     ) -> dict[str, Any]:
         self.enabled()
         occurrences = self.rows(
-            "SELECT day,workout_id,strategy_id,role,alternative_group FROM workout_occurrences WHERE id=?",
+            "SELECT day,workout_id,role,alternative_group FROM workout_occurrences WHERE id=?",
             occurrence_id,
         )
         if not occurrences:
@@ -994,7 +1000,6 @@ class WorkoutManager:
                 "date": day,
                 "occurrence_id": occurrence_id,
                 "workout_id": occurrences[0]["workout_id"],
-                "strategy_id": occurrences[0]["strategy_id"],
                 "role": occurrences[0]["role"],
                 "alternative_group": occurrences[0]["alternative_group"],
                 **({"local_substitution": True} if workout.sport_type == "rowing" else {}),
@@ -1347,8 +1352,8 @@ class WorkoutManager:
             request,
         )
         self.write(
-            """INSERT INTO workout_occurrences(id,local_id,workout_id,day,request_id,state,verified,definition,role,strategy_id,alternative_group)
-                    VALUES (?,?,?,?,?, 'published', ?,?,?,?,?)
+            """INSERT INTO workout_occurrences(id,local_id,workout_id,day,request_id,state,verified,definition,role,alternative_group)
+                    VALUES (?,?,?,?,?, 'published', ?,?,?,?)
                     ON CONFLICT(id) DO UPDATE SET day=excluded.day,request_id=excluded.request_id,
                     state='published',verified=excluded.verified WHERE workout_occurrences.workout_id=excluded.workout_id""",
             ident,
@@ -1359,7 +1364,6 @@ class WorkoutManager:
             self.now(),
             owned["definition"],
             linked.get("role", "required"),
-            request.get("strategy_id"),
             linked.get("alternative_group"),
         )
 
@@ -1591,22 +1595,10 @@ class WorkoutManager:
         if not rows or rows[0]["day"] != day or rows[0]["workout_id"] != body["workout_id"]:
             raise AppError("workout_occurrence_changed")
         entry = {**body, "replacing_occurrence": old_id}
-        identifier = fingerprint(
-            [
-                day,
-                body.get("role", "required"),
-                body.get("alternative_group"),
-                body["workout"],
-                body.get("strategy_id"),
-                old_id,
-            ]
-        )[:32]
-        pending = self.rows(
-            "SELECT id FROM local_training_sessions WHERE id=? AND state='planned'", identifier
-        )
+        pending = self.local_workout_match(entry)
         observed = self.calendar_read(client, day, day)
         original = [item for item in observed if item["occurrence_id"] == old_id]
-        if not original and not pending:
+        if not original and (not pending or pending["state"] != "planned"):
             raise AppError("workout_occurrence_changed")
         if original and (
             len(original) != 1
@@ -1616,7 +1608,7 @@ class WorkoutManager:
             raise AppError("workout_occurrence_changed")
         if original:
             self.assert_owned(client, body["workout_id"])
-        local_id = self.save_local_workout(entry, request_id, body.get("strategy_id"))
+        local_id = self.save_local_workout(entry, request_id)
         result = {
             "previous_occurrence_id": old_id,
             "local_id": local_id,
@@ -1666,24 +1658,20 @@ class WorkoutManager:
                 sport = entry["workout"]["sport_type"]
                 if entry.get("alternative_group") and entry.get("selected") and date_value:
                     selected = self.rows(
-                        """SELECT definition FROM workout_occurrences WHERE day=? AND strategy_id IS ?
+                        """SELECT definition FROM workout_occurrences WHERE day=?
                            AND alternative_group=? AND state='published'
-                           UNION ALL SELECT definition FROM local_training_sessions WHERE day=? AND strategy_id IS ?
+                           UNION ALL SELECT definition FROM local_training_sessions WHERE day=?
                            AND alternative_group=? AND state='planned'""",
                         date_value,
-                        body.get("strategy_id"),
                         entry["alternative_group"],
                         date_value,
-                        body.get("strategy_id"),
                         entry["alternative_group"],
                     )
                     if any(json.loads(row["definition"]) != entry["workout"] for row in selected):
                         raise AppError("workout_alternative_already_selected")
                 if sport == "rowing" or entry.get("selected") is False:
                     result.update(
-                        local_id=self.save_local_workout(
-                            entry, request_id, body.get("strategy_id")
-                        ),
+                        local_id=self.save_local_workout(entry, request_id),
                         status="succeeded",
                         sport=sport,
                         role=entry.get("role", "required"),

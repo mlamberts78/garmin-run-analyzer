@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from test_dashboard import configure, request
 from test_workouts import DAY, NOW, setup, step, threshold
 
+from garmin_run_analyzer.cli import main
 from garmin_run_analyzer.config import AppError
 from garmin_run_analyzer.garmin import Run
 from garmin_run_analyzer.planner_events import event_context, normalize_event, refresh_events
@@ -21,16 +22,19 @@ from garmin_run_analyzer.planner_reconciliation import (
     reconciliation_status,
 )
 from garmin_run_analyzer.planner_review import coaching_context, review_period, volume_metric
-from garmin_run_analyzer.planner_strategy import Strategy, save_strategy, strategies
 from garmin_run_analyzer.store import open_store
+from garmin_run_analyzer.util import compact
+from garmin_run_analyzer.worker import Worker
 from garmin_run_analyzer.workout_completion import interval_execution
 from garmin_run_analyzer.workout_model import (
     MultisportPlan,
     StructuredWorkout,
     WeeklyTrainingRoutine,
+    fingerprint,
     garmin_payload,
     workout_summary,
 )
+from garmin_run_analyzer.workout_service import WorkoutManager
 
 
 def indoor(sport, day=DAY, **overrides):
@@ -253,6 +257,208 @@ def test_partial_or_unauthorized_event_scan_preserves_saved_data(tmp_path):
     assert normalize_event(garmin_event(1, "2027-01-02", goal=None))["target_pace_s_per_km"] is None
 
 
+@pytest.mark.parametrize("key", ["goalTimeSeconds", "goalTimeInSeconds", "targetTimeInSeconds"])
+def test_garmin_goal_fields_are_normalized_as_seconds(key):
+    raw = garmin_event(1, "2027-01-02", goal=None) | {key: 4500}
+    event = normalize_event(raw)
+    assert event["target_time_status"] == "available" and event["target_time_s"] == 4500
+    assert event["target_pace_s_per_km"] == pytest.approx(279.62)
+
+
+def test_summary_goal_survives_thin_primary_and_detail_fills_non_primary_event(tmp_path):
+    service, fake = setup(tmp_path)
+    events, _ = fake_events(fake)
+    events[2]["eventCustomization"]["customGoal"] = {
+        "value": 210,
+        "unit": "minute",
+        "unitType": "time",
+    }
+    summary = {
+        k: v for k, v in events[2].items() if k not in {"eventCustomization", "completionTarget"}
+    }
+    fake.get_calendar_events = lambda start, end: [
+        item for item in (events[1], summary) if start <= item["date"] <= end
+    ]
+    fake.get_primary_event = lambda: {"id": 1}
+    calls = []
+
+    def detail(identifier):
+        calls.append(identifier)
+        return {
+            "id": identifier,
+            "eventCustomization": events[identifier]["eventCustomization"],
+            "completionTarget": events[identifier]["completionTarget"],
+        }
+
+    fake.get_calendar_event = detail
+    refresh_events(service)
+    result = event_context(service, event_id=2)
+    assert result["primary_event"]["target_time_s"] == 4500
+    assert result["event"]["target_time_s"] == 12600
+    assert result["event"]["target_time_source"] == "detail"
+    assert result["event"]["target_pace_s_per_km"] == pytest.approx(782.93)
+    refresh_events(service)
+    cached = event_context(service, event_id=2)["event"]
+    assert cached["target_time_s"] == 12600 and cached["distance_m"] == 16093.44
+    assert cached["target_pace_s_per_km"] == pytest.approx(782.93)
+    assert calls == [2]
+
+
+def test_event_detail_partial_failure_keeps_cached_target_and_explicit_null_clears_it(tmp_path):
+    service, fake = setup(tmp_path)
+    events, _ = fake_events(fake)
+    thin = {key: value for key, value in events[1].items() if key != "eventCustomization"}
+    fake.get_calendar_events = lambda start, end: [thin] if start <= thin["date"] <= end else []
+    fake.get_primary_event = lambda: thin
+    previous = normalize_event(events[1])
+    previous.pop("target_time_status")
+    service.write(
+        "INSERT INTO garmin_events VALUES (?,?,?,?,?)",
+        1,
+        previous["date"],
+        "observed",
+        service.now(),
+        compact(previous),
+    )
+
+    def unavailable(_):
+        raise AppError("workout_garmin_rate_limited", status=429)
+
+    fake.get_calendar_event = unavailable
+    refresh_events(service)
+    saved = event_context(service)["primary_event"]
+    assert saved["target_time_s"] == 4500 and saved["target_time_stale"]
+    service.meta("retry_at", "0")
+    fake.get_calendar_event = lambda _: {"id": 1}
+    refresh_events(service, force_details=True)
+    assert event_context(service)["primary_event"]["target_time_s"] == 4500
+    fake.get_calendar_event = lambda _: {"id": 1, "eventCustomization": {"customGoal": None}}
+    refresh_events(service, force_details=True)
+    saved = event_context(service)["primary_event"]
+    assert saved["target_time_status"] == "no_goal" and saved["target_time_s"] is None
+    assert saved["target_pace_s_per_km"] is None
+    refresh_events(service)
+    assert event_context(service)["primary_event"]["target_time_status"] == "no_goal"
+    fake.get_calendar_event = lambda _: {
+        "id": 1,
+        "eventCustomization": {"customGoal": {"value": 4450, "unit": "second"}},
+    }
+    refresh_events(service, force_details=True)
+    assert event_context(service)["primary_event"]["target_time_s"] == 4450
+
+
+def test_event_diagnostic_outputs_only_recognized_field_shapes(tmp_path, monkeypatch, capsys):
+    service, fake = setup(tmp_path)
+    fake.get_calendar_event = lambda _: (
+        garmin_event(1, "2027-01-02") | {"unrelatedField": "synthetic private data"}
+    )
+    monkeypatch.setattr("garmin_run_analyzer.workout_cli.WorkoutManager", lambda _: service)
+    assert main(["workouts", "diagnose-event", "1"]) == 0
+    diagnostic = json.loads(capsys.readouterr().out)
+    assert diagnostic == {
+        "source": "garmin_event_detail",
+        "target_time_status": "available",
+        "target_field_shapes": {
+            "eventCustomization.customGoal": "dict",
+            "eventCustomization.customGoal.unit": "second",
+            "eventCustomization.customGoal.value": "int",
+        },
+    }
+
+
+def test_scheduled_worker_refreshes_incomplete_events_without_a_dashboard_request(
+    tmp_path, monkeypatch
+):
+    service, fake = setup(tmp_path)
+    fake_events(fake)
+    calls = []
+    fetch = fake.get_calendar_event
+
+    def detail(identifier):
+        calls.append(identifier)
+        return fetch(identifier)
+
+    fake.get_calendar_event = detail
+    monkeypatch.setattr("garmin_run_analyzer.worker.WorkoutManager", lambda *_: service)
+    with open_store(tmp_path, write=True) as store:
+        worker = Worker(service.cfg, store, None, lambda _: None, clock=service.clock)
+        monkeypatch.setattr(worker, "poll_for_sync", lambda *args, **kwargs: True)
+        monkeypatch.setattr(worker, "imports", lambda *args: True)
+        assert worker.once()
+        assert worker.once()
+    assert calls == [2]
+    assert event_context(service, event_id=2)["event"]["target_time_status"] == "no_goal"
+
+
+def test_previous_strategy_linked_workouts_and_unfinished_batches_are_preserved(tmp_path):
+    service, fake = setup(tmp_path)
+    strategy_id = "a" * 32
+    revision = compact({"name": "Historical objectives"})
+    service.write(
+        "INSERT INTO training_strategies VALUES (?,?,?,1,?,?)",
+        strategy_id,
+        "active",
+        revision,
+        service.now(),
+        service.now(),
+    )
+    service.write(
+        "INSERT INTO training_strategy_revisions VALUES (?,1,?,?,?,?,?)",
+        strategy_id,
+        service.now(),
+        "mcp",
+        "",
+        "active",
+        revision,
+    )
+    week = MultisportPlan.model_validate(
+        {
+            "name": "Saved week",
+            "start_date": DAY,
+            "end_date": "2026-12-06",
+            "strategy_id": strategy_id,
+            "sessions": [
+                {"workout": workout.model_dump()}
+                for workout in (
+                    threshold(DAY),
+                    indoor("rowing", "2026-12-04"),
+                    indoor("cycling", "2026-12-05"),
+                    threshold("2026-12-06"),
+                )
+            ],
+        }
+    )
+    preview = service.preview_multisport(week, "mcp", check_calendar=False)
+    body = service.inspect_request(preview["preview_id"])["body"] | {"strategy_id": strategy_id}
+    request_id = service.request("plan", body, "mcp")["preview_id"]
+    partial = service.publish(request_id, "plan", direct_mcp=True)
+    assert partial["remaining"] == 1
+    local_id = partial["entries"][1]["local_id"]
+    old_local_id = "b" * 32
+    service.write(
+        "UPDATE local_training_sessions SET id=?,strategy_id=? WHERE id=?",
+        old_local_id,
+        strategy_id,
+        local_id,
+    )
+    occurrence_id = partial["entries"][0]["occurrence_id"]
+    service.write(
+        "UPDATE workout_occurrences SET strategy_id=? WHERE id=?", strategy_id, occurrence_id
+    )
+    upgraded = WorkoutManager(service.cfg, service.clock, factory=fake.configure)
+    assert upgraded.local_structured(DAY, "2026-12-06")[0]["id"] == old_local_id
+    assert upgraded.completed(DAY, DAY)["workouts"][0]["occurrence_id"] == occurrence_id
+    assert upgraded.continue_plan(request_id)["status"] == "succeeded"
+    repeated = upgraded.submit_workout("create_schedule", indoor("rowing", "2026-12-04"))
+    assert repeated["local_id"] == old_local_id
+    replacement = upgraded.submit_replacement(
+        occurrence_id, threshold(DAY).model_copy(update={"name": "Updated intervals"})
+    )
+    assert replacement["status"] == "succeeded"
+    assert upgraded.rows("SELECT definition FROM training_strategy_revisions")[0][0] == revision
+    assert upgraded.inspect_request(request_id)["digest"] == fingerprint(["plan", body])
+
+
 def test_event_range_splits_when_upstream_returns_a_full_page(tmp_path):
     service, fake = setup(tmp_path)
     fake_events(fake)
@@ -290,38 +496,6 @@ def test_partial_local_replacement_reuses_persisted_session_on_retry(tmp_path):
     completed = service.retry_replacement(partial["operation_id"])
     assert completed["status"] == "succeeded" and completed["local_id"] == partial["local_id"]
     assert reconciliation_status(service)["incomplete_operations"] == []
-
-
-def test_strategy_lifecycle_is_local_revisioned_and_single_active(tmp_path):
-    service, fake = setup(tmp_path, authenticate=False)
-    raw = {
-        "name": "Endurance",
-        "start_date": "2026-11-30",
-        "end_date": "2027-04-04",
-        "objective": "Base training",
-        "primary_event_id": 55,
-        "weeks": {"2026-11-30": {"objective": "First week"}},
-    }
-    plan = save_strategy(service, Strategy.model_validate(raw))["plan"]
-    another = save_strategy(service, Strategy.model_validate(raw | {"name": "Another plan"}))[
-        "plan"
-    ]
-    identifier = plan["id"]
-    active = save_strategy(
-        service, Strategy(), identifier=identifier, status="active", expected_revision=1
-    )["plan"]
-    assert (
-        active["current_week"]["number"] == 1
-        and active["current_week"]["objective"] == "First week"
-    )
-    with pytest.raises(AppError, match="training_plan_already_active"):
-        save_strategy(service, Strategy(), identifier=another["id"], status="active")
-    with pytest.raises(AppError, match="training_plan_revision_conflict"):
-        save_strategy(service, Strategy(notes="Stale"), identifier=identifier, expected_revision=1)
-    for status in ("paused", "active", "completed", "archived"):
-        save_strategy(service, Strategy(), identifier=identifier, status=status)
-    assert strategies(service)["active_plan"] is None
-    assert len(strategies(service, identifier)["revisions"]) == 6 and fake.calls == []
 
 
 def test_volume_marks_partial_steps_and_weights_intensity_by_time():
@@ -419,12 +593,13 @@ def test_planner_pages_use_the_same_saved_preferences_and_events(tmp_path, monke
         for path in (
             "/planner",
             "/planner/preferences",
-            "/planner/plans",
             "/planner/events",
             "/planner/library",
             "/planner/reconcile",
         ):
             assert request(server, path)[0] == 200
+        assert request(server, "/planner/plans")[0] == 404
+        assert "Trainingsplannen" not in request(server, "/planner")[2]
         body = {
             "csrf": csrf,
             "weekday": "monday",
@@ -441,9 +616,13 @@ def test_planner_pages_use_the_same_saved_preferences_and_events(tmp_path, monke
         assert request(server, "/planner/weekday", body=body)[0] == 303
         assert request(server, "/planner/weekday", body=body | {"csrf": "bad"})[0] == 403
         assert "Hardlopen of Roeien" in request(server, "/planner")[2]
-        assert "Synthetic 10 Miles" in request(server, "/planner/events")[2]
+        events_page = request(server, "/planner/events")[2]
+        assert "Synthetic 10 Miles" in events_page and "1:15:00" in events_page
+        assert "1:15:00" in request(server, "/")[2]
         coach = coaching_context(service)
         assert coach["events"]["primary_event"]["event_id"] == 1
+        assert coach["events"]["primary_event"]["target_time_s"] == 4500
+        assert coach["calendar_week"]["week"] == 49 and "active_plan" not in coach
         assert coach["preferences"]["preferences"]["weekly_days"]["monday"]["alternatives"] == [
             "rowing"
         ]

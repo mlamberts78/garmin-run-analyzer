@@ -457,8 +457,6 @@ class Worker:
         self.process_health_request()
         self.process_training_request()
         self.process_archive()
-        if self.cfg.workouts.enabled and not self.cfg.workouts.error:
-            self.refresh_planner()
 
     def queue_run_retries(self, now: float) -> tuple[int, ...]:
         queued: list[int] = []
@@ -872,6 +870,8 @@ class Worker:
         self.process_health_request()
         self.process_training_request()
         self.process_archive()
+        if self.cfg.workouts.enabled and not self.cfg.workouts.error:
+            self.refresh_planner()
         if self.cfg.retain:
             self.store.prune(now.timestamp() - self.cfg.retain * 86400)
         return listed and imported and history_ok

@@ -257,7 +257,7 @@ def compare_period(
     if end < start:
         return []
     occurrences = store.db.execute(
-        """SELECT o.id, o.day, o.workout_id, o.state, o.definition, o.role, o.strategy_id, o.alternative_group
+        """SELECT o.id, o.day, o.workout_id, o.state, o.definition, o.role, o.alternative_group
            FROM workout_occurrences o
            WHERE o.day BETWEEN ? AND ? ORDER BY o.day,o.id""",
         (start.isoformat(), end.isoformat()),
@@ -414,7 +414,6 @@ def compare_period(
                 "classification": workout.classification,
                 "sport": workout.sport_type,
                 "role": role,
-                "strategy_id": entry["strategy_id"],
                 "alternative_group": entry["alternative_group"],
                 "status": state,
                 "match": match_type if matched is not None else None,

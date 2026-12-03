@@ -3956,7 +3956,6 @@ class Handler(BaseHTTPRequestHandler):
                 "/planner/workout",
                 "/planner/builder",
                 "/planner/preferences",
-                "/planner/plans",
                 "/planner/events",
                 "/planner/library",
                 "/planner/local-workout",
@@ -4368,9 +4367,6 @@ class Handler(BaseHTTPRequestHandler):
             "/planner/preferences",
             "/planner/weekday",
             "/planner/availability",
-            "/planner/plan",
-            "/planner/plan-week",
-            "/planner/plan-events",
             "/planner/events-refresh",
             "/planner/calendar-reconcile",
             "/planner/calendar-accept",
@@ -4419,7 +4415,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.rfile.read(length).decode("ascii"),
                 strict_parsing=True,
                 max_num_fields=48
-                if self.path in {"/planner/preferences", "/planner/weekday", "/planner/plan-events"}
+                if self.path in {"/planner/preferences", "/planner/weekday"}
                 else 12
                 if planner
                 else 4

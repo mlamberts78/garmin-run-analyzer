@@ -5,9 +5,8 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from .config import AppError
-from .planner_strategy import iso_timestamp
 from .store import open_store
-from .util import compact
+from .util import compact, iso_timestamp
 from .workout_model import local_day
 
 if TYPE_CHECKING:

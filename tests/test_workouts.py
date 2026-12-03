@@ -385,6 +385,13 @@ def test_mcp_workout_preview_and_explicit_publication_share_the_same_definition(
         )
         identifier = preview["preview_id"]
         tools = {item.name: item for item in await server.list_tools()}
+        assert {"get_training_plans", "save_training_plan"}.isdisjoint(tools)
+        assert {
+            "preview_training_plan",
+            "publish_training_plan",
+            "continue_training_plan",
+            "preview_training_plan_retry",
+        } <= tools.keys()
         assert tools["delete_workout"].annotations.destructiveHint
         assert tools["preview_running_workout"].annotations.readOnlyHint
         assert not fake.calls

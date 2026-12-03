@@ -1,6 +1,6 @@
 # Workout management and Training Planner
 
-See the [Workout Planner 2.0 guide](workout-planner-v2.md) for athlete preferences, Garmin events, multisport publication, training strategy, and coaching context. The running tools and approval rules described below still apply.
+See the [multisport planner guide](workout-planner-v2.md) for athlete preferences, Garmin events, multisport publication, and coaching context. The running tools and approval rules described below still apply.
 
 The optional workout integration uses [python-garminconnect 0.3.21](https://github.com/cyberjunky/python-garminconnect/releases/tag/0.3.21) to manage structured running workouts in Garmin Connect. It uses unofficial Garmin Connect functionality, which may change independently of this application. The official Garmin Personal API continues to handle activities, FIT, health, and activity workout associations. The existing MCP tunnel and dashboard serve both features.
 
@@ -49,13 +49,13 @@ Garmin Compose session status and planner progress are local. Successful remote 
 
 - `get_workout_management_status` reports local session, dependency, and operation status. It is also available when the feature is disabled.
 - `get_weekly_training_routine` and `save_weekly_training_routine` read and update the athlete's saved weekday preferences.
-- `preview_running_workout` and `preview_training_plan` validate a proposal without publishing it.
+- `preview_running_workout` and `preview_training_plan` validate one proposed workout or a dated batch without publishing.
 - `create_running_workout` publishes an undated reusable workout. `create_and_schedule_running_workout` publishes and schedules a dated workout.
 - `get_workouts`, `get_workout_details`, and `get_scheduled_workouts` read Garmin Connect workout details.
 - `compare_planned_training` reads local planned-versus-completed comparisons and identifies inferred matches.
 - `preview_workout_change` prepares an exact action. `schedule_workout`, `reschedule_workout`, `update_workout`, `unschedule_workout`, and `delete_workout` execute the corresponding approved action.
 - `replace_scheduled_running_workout` changes one managed calendar occurrence on its original date and keeps the original reusable workout.
-- `publish_training_plan` starts the requested plan. `continue_training_plan` advances the next group. `get_workout_operation` checks progress. `preview_training_plan_retry` prepares a retry of the remaining entries.
+- `publish_training_plan` starts the requested batch. `continue_training_plan` advances the next group. `get_workout_operation` checks progress. `preview_training_plan_retry` prepares a retry of the remaining entries.
 
 Use times in seconds, distances in metres, heart rate in beats per minute, power in watts, and cadence in steps per minute. Pace supports seconds per kilometre or `m:ss`. For example:
 

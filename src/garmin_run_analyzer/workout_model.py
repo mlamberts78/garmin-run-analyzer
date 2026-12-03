@@ -199,13 +199,20 @@ class TrainingPlan(Model):
     name: Annotated[str, Field(min_length=1, max_length=80)]
     start_date: Day
     end_date: Day
-    race_objective: Annotated[str, Field(max_length=200)] = ""
-    phase: Literal["base", "build", "race", "taper", "recovery"] | None = None
     rest_days: Annotated[list[Day], Field(max_length=90)] = Field(default_factory=list)
     other_sessions: Annotated[list[LocalTrainingSession], Field(max_length=90)] = Field(
         default_factory=list
     )
     workouts: Annotated[list[RunningWorkout], Field(min_length=1, max_length=30)]
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_legacy_batch_metadata(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: item for key, item in value.items() if key not in {"race_objective", "phase"}
+            }
+        return value
 
     @model_validator(mode="after")
     def check_plan(self):
@@ -254,9 +261,15 @@ class MultisportPlan(Model):
     name: Annotated[str, Field(min_length=1, max_length=80)]
     start_date: Day
     end_date: Day
-    strategy_id: PreviewId | None = None
     rest_days: Annotated[list[Day], Field(max_length=90)] = Field(default_factory=list)
     sessions: Annotated[list[PlannedWorkout], Field(min_length=1, max_length=30)]
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_legacy_batch_metadata(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "strategy_id" in value:
+            return {key: item for key, item in value.items() if key != "strategy_id"}
+        return value
 
     @model_validator(mode="after")
     def valid_calendar(self):
@@ -325,8 +338,6 @@ def parse_model[T: Model](model: type[T], raw: object) -> T:
                     "skip_last_recovery",
                     "start_date",
                     "end_date",
-                    "race_objective",
-                    "phase",
                     "rest_days",
                     "workouts",
                     "run",

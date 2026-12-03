@@ -115,8 +115,8 @@ def assess_distribution(
         or result.included < profile.min_zone_runs
     ):
         return "insufficient"
-    if race or profile.phase in {"race", "taper", "recovery"}:
-        return "phase"
+    if race:
+        return "race"
     if result.estimated == result.included:
         return "estimated"
     if partial:

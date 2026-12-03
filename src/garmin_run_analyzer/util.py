@@ -97,6 +97,10 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+def iso_timestamp(value: float) -> str:
+    return datetime.fromtimestamp(value, UTC).isoformat()
+
+
 def parse_time(value: object) -> datetime:
     if not isinstance(value, str) or len(value) > 40 or len(value) < 19:
         raise AppError("invalid_activity_start")

@@ -7,6 +7,7 @@ import sys
 from typing import Any
 
 from .config import AppError, Config
+from .planner_events import diagnose_event_goal
 from .workout_model import RunningWorkout, parse_model, workout_summary
 from .workout_service import WorkoutManager
 
@@ -31,6 +32,8 @@ def workout_command(cfg: Config, args: argparse.Namespace) -> dict[str, Any]:
             return service.session_check(forget=True)
         case "list":
             return service.list_workouts()
+        case "diagnose-event":
+            return diagnose_event_goal(service, args.event_id)
         case "preview":
             with args.file.open("rb") as stream:
                 body = stream.read(64 * 1024 + 1)

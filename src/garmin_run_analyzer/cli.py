@@ -90,6 +90,7 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     for action in ("auth", "status", "check", "logout", "list"):
         actions.add_parser(action)
     actions.add_parser("preview").add_argument("file", type=Path)
+    actions.add_parser("diagnose-event").add_argument("event_id", type=int)
     for name in ("once", "status", "health"):
         commands.add_parser(name)
     return parser.parse_args(argv)

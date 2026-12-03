@@ -14,7 +14,6 @@ from .planner_events import event_context, refresh_events
 from .planner_preferences import AvailabilityException, PlanningPreferences, ShortNote
 from .planner_reconciliation import accept_calendar_change, reconcile, reconciliation_status
 from .planner_review import coaching_context
-from .planner_strategy import Status, Strategy, save_strategy, strategies
 from .util import operational_error_code
 from .workout_model import (
     Day,
@@ -105,34 +104,10 @@ def register_workout_tools(server: FastMCP, service: WorkoutManager) -> None:
         """Refresh the bounded Garmin Connect event cache. This does not change events in Garmin."""
 
         def refresh() -> dict[str, Any]:
-            refresh_events(service)
+            refresh_events(service, force_details=True)
             return event_context(service)
 
         return await result(refresh)
-
-    @server.tool(annotations=read)
-    async def get_training_plans(plan_id: PreviewId | None = None) -> dict[str, Any]:
-        """Read the active training strategy and recent plans or get one plan with its weekly objectives, revision history and publication operations."""
-        return await result(strategies, service, plan_id)
-
-    @server.tool(annotations=write)
-    async def save_training_plan(
-        plan: Strategy,
-        plan_id: PreviewId | None = None,
-        status: Status | None = None,
-        expected_revision: Annotated[int, Field(ge=1)] | None = None,
-        reason: ShortNote = "",
-    ) -> dict[str, Any]:
-        """Create a local draft or update a plan's strategy, weekly objectives, event associations or lifecycle. This does not publish or remove workouts."""
-        return await result(
-            save_strategy,
-            service,
-            plan,
-            identifier=plan_id,
-            status=status,
-            expected_revision=expected_revision,
-            reason=reason,
-        )
 
     @server.tool(annotations=read)
     async def get_supported_workout_sports() -> dict[str, Any]:
@@ -223,10 +198,14 @@ def register_workout_tools(server: FastMCP, service: WorkoutManager) -> None:
 
     @server.tool(annotations=read)
     async def get_coaching_context(
-        date: Day | None = None, detailed: bool = False
+        date: Day | None = None,
+        detailed: bool = False,
+        history_days: Annotated[int, Field(ge=7, le=90)] = 14,
     ) -> dict[str, Any]:
         """Read cached athlete preferences, Garmin events, active plan, recent training and recovery, planned and measured intensity, and upcoming constraints before coaching."""
-        return await result(coaching_context, service, date, detailed=detailed)
+        return await result(
+            coaching_context, service, date, detailed=detailed, history_days=history_days
+        )
 
     @server.tool(annotations=read)
     async def preview_running_workout(workout: RunningWorkout) -> dict[str, Any]:
@@ -337,7 +316,7 @@ def register_workout_tools(server: FastMCP, service: WorkoutManager) -> None:
 
     @server.tool(annotations=read)
     async def preview_training_plan(plan: TrainingPlan) -> dict[str, Any]:
-        """Preview a dated running plan with weekly totals and calendar conflicts. Rest days and other sessions such as rowing are local plan entries."""
+        """Preview a batch of dated running workouts with weekly totals and calendar conflicts. Rest days and cross-training entries remain local."""
         return await result(service.preview_plan, plan, "mcp")
 
     @server.tool(annotations=write)
@@ -345,7 +324,7 @@ def register_workout_tools(server: FastMCP, service: WorkoutManager) -> None:
         preview_id: PreviewId | None = None,
         plan: TrainingPlan | None = None,
     ) -> dict[str, Any]:
-        """When the athlete explicitly asks to put a week plan in Garmin, pass either a full dated plan or its MCP preview ID. Continue any in-progress batches as part of the same request. Rest days and cross-training stay local."""
+        """On explicit request, publish a batch of dated workouts or its MCP preview. Pass a full dated batch as plan, or its preview_id. Continue any in-progress publication in the same workflow."""
         if (preview_id is None) == (plan is None):
             return {"status": "unavailable", "error": "workout_exactly_one_input_required"}
         if plan is not None:
@@ -354,7 +333,7 @@ def register_workout_tools(server: FastMCP, service: WorkoutManager) -> None:
 
     @server.tool(annotations=write)
     async def continue_training_plan(operation_id: PreviewId) -> dict[str, Any]:
-        """Continue the next bounded batch of the same explicitly requested plan. Repeat while status is in_progress, and report conflicts or partial results."""
+        """Publish the next group in the same authorized workout batch. Repeat while status is in_progress, and report conflicts or partial results."""
         return await result(service.continue_plan, operation_id)
 
     @server.tool(annotations=read)

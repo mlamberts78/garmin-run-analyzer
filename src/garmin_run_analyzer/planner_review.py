@@ -1,18 +1,19 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 
 from .config import AppError
 from .health import comparison, read_health_cache, statistics
-from .intelligence import distribution, weekly_volume
+from .intelligence import aerobic_sample, classify, distribution, running_surface, weekly_volume
 from .planner_events import event_context
 from .planner_preferences import rule_for_day
 from .planner_reconciliation import reconciliation_status
-from .planner_strategy import iso_timestamp, plan_week, strategies
 from .store import Store, open_store
+from .util import iso_timestamp
 from .workout_completion import activity_sport
 from .workout_model import StructuredWorkout, local_day, sport_capabilities, workout_summary
 
@@ -124,7 +125,9 @@ def review_recovery(store: Store, timezone: str, end: date) -> dict[str, Any]:
     }
 
 
-def activity_review(service: WorkoutManager, start: date, end: date) -> dict[str, Any]:
+def activity_review(
+    service: WorkoutManager, start: date, end: date, *, performance: bool = False
+) -> dict[str, Any]:
     first = datetime.combine(start, time.min, service.zone).timestamp()
     last = datetime.combine(end + timedelta(days=1), time.min, service.zone).timestamp()
     if not (service.cfg.data / "analyzer.sqlite3").is_file():
@@ -134,6 +137,7 @@ def activity_review(service: WorkoutManager, start: date, end: date) -> dict[str
             "recent_activities": [],
             "recovery": None,
             "coverage": "unavailable",
+            **({"performance": None} if performance else {}),
         }
     with open_store(service.cfg.data) as store:
         records = store.activities_between(first, last)
@@ -189,9 +193,95 @@ def activity_review(service: WorkoutManager, start: date, end: date) -> dict[str
             "running_friel_zones": asdict(distribution(intensity)),
             "recent_activities": activities[:15],
             "recovery": recovery,
+            **(
+                {"performance": performance_summary(service, store, records, start, recovery_day)}
+                if performance
+                else {}
+            ),
             "last_activity_poll": iso_timestamp(checked) if checked else None,
             "coverage": "checked_through_reporting_cutoff" if complete else "partial_or_unchecked",
         }
+
+
+def performance_summary(
+    service: WorkoutManager, store: Store, records: list[sqlite3.Row], start: date, end: date
+) -> dict[str, Any]:
+    steady: dict[str, dict[str, Any]] = {}
+    latest = longest = threshold = threshold_pace = None
+    for row in records:
+        if not row["is_run"]:
+            continue
+        metrics = json.loads(row["metrics"] or "{}")
+        measured = {
+            "activity_id": row["id"],
+            "started_at": iso_timestamp(row["started"]),
+            "source": "stored_activity",
+        }
+        if latest is None:
+            latest = measured | {
+                key: metrics[key]
+                for key in (
+                    "cadence_spm",
+                    "step_length_m",
+                    "ground_contact_ms",
+                    "vertical_oscillation_mm",
+                    "vertical_ratio_pct",
+                )
+                if key in metrics
+            }
+        if (value := metrics.get("distance_m")) is not None and (
+            longest is None or value > longest["distance_m"]
+        ):
+            longest = measured | {"distance_m": value}
+        reference = json.loads(row["friel"] or "null")
+        if threshold is None and reference and reference.get("lthr_bpm") is not None:
+            threshold = {
+                key: reference.get(key) for key in ("lthr_bpm", "source", "effective", "confidence")
+            }
+        if threshold_pace is None and (speed := row["threshold_speed_mps"]):
+            threshold_pace = measured | {
+                "pace_s_per_km": round(1000 / speed, 1),
+                "source": "garmin_activity",
+            }
+        surface = running_surface(row["kind"])
+        analysis = {
+            "friel": reference,
+            "interval_workout": row["interval_workout"],
+            "race": row["race"],
+            "workouts": [item for item in json.loads(row["workouts"] or "[]") if item.get("steps")],
+        }
+        sample = aerobic_sample(
+            json.loads(row["trend"] or "{}"), classify(row["kind"], metrics, analysis)
+        )
+        if sample is not None and surface not in steady:
+            pace, heart, drift = sample
+            steady[surface] = measured | {
+                "pace_s_per_km": round(pace, 1),
+                "heart_rate_bpm": round(heart, 1),
+                "speed_hr_decoupling_pct": drift,
+            }
+    cache = read_health_cache(store, service.cfg.timezone, start, end)
+    vo2 = next(
+        (
+            {
+                "date": day.isoformat(),
+                "value_ml_kg_min": entry["values"]["vo2_max_generic"],
+                "fetched_at": iso_timestamp(at),
+                "source": "garmin_health_cache",
+            }
+            for (day, _), (at, entry) in sorted(cache.items(), reverse=True)
+            if entry and "vo2_max_generic" in entry["values"]
+        ),
+        None,
+    )
+    return {
+        "latest_running_dynamics": latest,
+        "longest_run": longest,
+        "lactate_threshold": threshold,
+        "threshold_pace": threshold_pace,
+        "latest_steady_run_by_surface": steady,
+        "vo2max": vo2,
+    }
 
 
 def review_period(
@@ -253,14 +343,17 @@ def review_period(
 
 
 def coaching_context(
-    service: WorkoutManager, day: str | None = None, *, detailed: bool = False
+    service: WorkoutManager,
+    day: str | None = None,
+    *,
+    detailed: bool = False,
+    history_days: int = 14,
 ) -> dict[str, Any]:
     when = local_day(day) if day else service.today()
     monday = when - timedelta(days=when.weekday())
     sunday = monday + timedelta(days=6)
     preferences = service.preferences(monday.isoformat(), (sunday + timedelta(days=7)).isoformat())
     events = event_context(service, limit=8)
-    active = strategies(service)["active_plan"]
     upcoming = []
     for offset in range(14):
         date_value = monday + timedelta(days=offset)
@@ -277,7 +370,9 @@ def coaching_context(
                 }
             )
     weekly = review_period(service, monday, sunday, detailed=detailed)
-    recent = activity_review(service, when - timedelta(days=13), when)
+    recent = activity_review(
+        service, when - timedelta(days=history_days - 1), when, performance=True
+    )
     reference = None
     if (service.cfg.data / "analyzer.sqlite3").is_file():
         with open_store(service.cfg.data) as store:
@@ -303,6 +398,29 @@ def coaching_context(
     final = sunday + timedelta(days=7)
     future = service.completed(when.isoformat(), final.isoformat())["workouts"]
     local_future = service.local_structured(when.isoformat(), final.isoformat())
+    key_workouts = service.completed((when - timedelta(days=13)).isoformat(), when.isoformat())[
+        "workouts"
+    ]
+    latest_execution = next(
+        (
+            {
+                key: item[key]
+                for key in (
+                    "occurrence_id",
+                    "date",
+                    "activity_id",
+                    "classification",
+                    "match",
+                    "status",
+                    "execution",
+                )
+            }
+            for item in reversed(key_workouts)
+            if item["activity_id"] is not None
+            and item["classification"] in {"long", "tempo", "threshold", "interval", "race"}
+        ),
+        None,
+    )
     planned_ahead = [
         {
             key: item[key]
@@ -339,15 +457,14 @@ def coaching_context(
     return {
         "date": when.isoformat(),
         "timezone": service.zone.key,
+        "calendar_week": {"year": monday.isocalendar().year, "week": monday.isocalendar().week},
         "preferences": preferences,
         "availability": upcoming,
         "events": events,
         "event_conflicts": conflicts,
-        "active_plan": active,
-        "plan_week": plan_week(active, when) if active else None,
-        "next_plan_week": plan_week(active, monday + timedelta(days=7)) if active else None,
         "planned_ahead": planned_ahead[:30],
         "planned_ahead_truncated": len(planned_ahead) > 30,
+        "today_workouts": [item for item in planned_ahead if item["date"] == when.isoformat()][:12],
         "next_key_workout": next(
             (
                 item
@@ -368,17 +485,18 @@ def coaching_context(
             None,
         ),
         "latest_activities_by_sport": latest,
+        "latest_key_workout_execution": latest_execution,
         "precedence": [
             "date_exception",
             "hard_constraints",
             "event_requirements",
-            "active_plan",
             "weekly_routine",
             "general_preferences",
         ],
         "week": weekly,
         "historical_running_distance_range": reference,
         "recent": recent,
+        "recent_history_days": history_days,
         "calendar": calendar,
         "sport_capabilities": sport_capabilities(),
         "watch_sync": "unknown",

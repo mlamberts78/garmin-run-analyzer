@@ -123,6 +123,7 @@ MIGRATIONS = (
         definition TEXT NOT NULL
     );
     CREATE INDEX training_exceptions_days ON training_exceptions(start_day,end_day);
+    -- Legacy strategy data is retained. The workout planner no longer reads or writes it.
     CREATE TABLE training_strategies (
         id TEXT PRIMARY KEY, status TEXT NOT NULL, definition TEXT NOT NULL,
         revision INTEGER NOT NULL, created REAL NOT NULL, updated REAL NOT NULL

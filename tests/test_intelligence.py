@@ -128,17 +128,13 @@ def test_distribution_weights_time_and_preserves_incomplete_coverage():
         ([20, 40, 8, 17, 15, 0, 0], "higher"),
     ],
 )
-def test_distribution_conclusions_respect_phase_partial_period_and_sample_size(bins, expected):
+def test_distribution_conclusions_respect_race_partial_period_and_sample_size(bins, expected):
     complete = distribution([(report(bins), 100)] * 2)
     assert assess_distribution(complete, AthleteProfile(), partial=False, race=False) == expected
     assert (
         assess_distribution(complete, AthleteProfile(), partial=True, race=False) == "provisional"
     )
-    assert (
-        assess_distribution(complete, AthleteProfile(phase="taper"), partial=False, race=False)
-        == "phase"
-    )
-    assert assess_distribution(complete, AthleteProfile(), partial=False, race=True) == "phase"
+    assert assess_distribution(complete, AthleteProfile(), partial=False, race=True) == "race"
     sparse = distribution([(report(bins), 100), (None, 250)])
     assert (
         assess_distribution(sparse, AthleteProfile(), partial=False, race=False) == "insufficient"

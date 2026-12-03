@@ -13,15 +13,6 @@ from .util import compact
 NUMBER_SEPARATORS = str.maketrans(",.", ".,")
 
 
-PHASE_LABELS = {
-    "base": "Basis",
-    "build": "Opbouw",
-    "race": "Wedstrijdvoorbereiding",
-    "taper": "Taper",
-    "recovery": "Herstel",
-}
-
-
 ZONE_NAMES = ("Herstel", "Duur", "Tempo", "Drempel", "Hoge intensiteit")
 
 
@@ -31,10 +22,10 @@ DISTRIBUTION_STATUS = {
         "unrated",
         "Controleer de meetdekking en de gebruikte drempels.",
     ),
-    "phase": (
-        "Bekijk dit in de context van je trainingsfase",
+    "race": (
+        "Wedstrijd in deze periode",
         "low",
-        "Je wedstrijd, taper of herstelweek kan een andere verdeling vragen.",
+        "Wedstrijdinspanning kan de verdeling van deze periode vertekenen.",
     ),
     "provisional": (
         "Voorlopige verdeling",
@@ -49,7 +40,7 @@ DISTRIBUTION_STATUS = {
     "mostly_easy": (
         "Overwegend rustig",
         "low",
-        "Veel rustige tijd kan passen bij je trainingsfase.",
+        "Het gemeten rustige aandeel ligt boven je richtbereik.",
     ),
     "balanced": (
         "In balans met je doel",
@@ -204,7 +195,7 @@ def running_distribution(
             explanation = f"Het rustige aandeel ligt tot nu toe {relative} het richtbereik."
         verdict = (
             f'<p class="zone-verdict"><strong class="load-level load-{tone}">{status}</strong> {explanation}</p>'
-            f'<p class="muted chart-note">Fase {PHASE_LABELS[profile.phase]} · richtbereik {profile.easy_min}–{profile.easy_max}% rustig</p>'
+            f'<p class="muted chart-note">Richtbereik {profile.easy_min}–{profile.easy_max}% rustig</p>'
         )
     share = (
         f"<p><strong>{format_number(easy, 1)}% rustig</strong> · {format_number(100 - easy, 1)}% intensiever</p>"

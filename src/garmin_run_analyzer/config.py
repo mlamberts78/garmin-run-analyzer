@@ -29,9 +29,6 @@ def integer(name: str, default: int, minimum: int, maximum: int) -> int:
     return value
 
 
-TRAINING_PHASES = ("base", "build", "race", "taper", "recovery")
-
-
 @dataclass(frozen=True)
 class AthleteProfile:
     weekly_km: int = 0
@@ -40,7 +37,6 @@ class AthleteProfile:
     weekly_runs: int = 5
     easy_min: int = 75
     easy_max: int = 85
-    phase: str = "base"
     min_coverage: int = 70
     min_zone_runs: int = 2
     threshold_bpm: int = 0
@@ -48,9 +44,6 @@ class AthleteProfile:
 
     @classmethod
     def load(cls) -> AthleteProfile:
-        phases = os.environ.get("GRA_TRAINING_PHASE", "base")
-        if phases not in TRAINING_PHASES:
-            raise AppError("invalid_GRA_TRAINING_PHASE")
         easy_min = integer("GRA_EASY_MIN_PERCENT", 75, 1, 100)
         easy_max = integer("GRA_EASY_MAX_PERCENT", 85, easy_min, 100)
         volume_weeks = integer("GRA_VOLUME_WEEKS", 6, 3, 10)
@@ -73,7 +66,6 @@ class AthleteProfile:
             weekly_runs=integer("GRA_WEEKLY_RUNS", 5, 1, 30),
             easy_min=easy_min,
             easy_max=easy_max,
-            phase=phases,
             min_coverage=integer("GRA_ZONE_MIN_COVERAGE", 70, 1, 95),
             min_zone_runs=integer("GRA_ZONE_MIN_RUNS", 2, 1, 20),
             threshold_bpm=threshold,

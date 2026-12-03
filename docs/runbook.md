@@ -116,7 +116,6 @@ The defaults work with existing installations. To use custom settings with an ex
 | `GRA_WEEKLY_KM` | `0` | Optional fixed planning goal in km, shown in the range details when configured |
 | `GRA_WEEKLY_RUNS` | `5` | Weekly running frequency |
 | `GRA_EASY_MIN_PERCENT` / `GRA_EASY_MAX_PERCENT` | `75` / `85` | Guideline for combined Z1–Z2 time |
-| `GRA_TRAINING_PHASE` | `base` | `base`, `build`, `race`, `taper`, or `recovery` |
 | `GRA_ZONE_MIN_COVERAGE` | `70` | Minimum percentage of eligible running time with valid heart rate |
 | `GRA_ZONE_MIN_RUNS` | `2` | Minimum number of runs with usable zone time |
 | `GRA_LTHR_BPM` / `GRA_LTHR_FROM` | unset | Optional threshold in bpm and effective local date in YYYY-MM-DD |

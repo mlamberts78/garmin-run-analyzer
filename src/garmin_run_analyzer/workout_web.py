@@ -11,17 +11,16 @@ from .planner_events import event_context
 from .planner_preferences import rule_for_day
 from .planner_reconciliation import reconciliation_status
 from .planner_review import review_period
-from .planner_strategy import strategies
 from .planner_web import (
     SPORT_LABELS,
     control,
+    event_goal_label,
     events_page,
     handle_planner_form,
     href,
     input_field,
     library_page,
     page,
-    plans_page,
     preferences_page,
     reconciliation_page,
 )
@@ -72,7 +71,7 @@ ACTIONS = {
     "unschedule": "Uit agenda verwijderen",
     "delete": "Workout verwijderen",
     "update": "Workout bijwerken",
-    "plan": "Trainingsplan publiceren",
+    "plan": "Planning publiceren",
     "replace": "Dagtraining vervangen",
 }
 
@@ -121,7 +120,8 @@ def next_event_panel(service: WorkoutManager) -> str:
                 else label
             )
             labels.append(
-                f'<p><strong>{display_label}</strong> · <a href="{href("/planner/events", id=item["event_id"])}">{text(item["name"])}</a> · {text(item["date"])}</p>'
+                f'<p><strong>{display_label}</strong> · <a href="{href("/planner/events", id=item["event_id"])}">{text(item["name"])}</a> · {text(item["date"])}'
+                f"{' · ' + distance(item['distance_m']) if item['distance_m'] is not None else ''}<br>{event_goal_label(item)}</p>"
             )
     stale = (
         '<p class="muted">Laatst opgeslagen Garmin-gegevens</p>'
@@ -275,7 +275,6 @@ def calendar_html(
     report = review_period(service, start, end)
     entries = report["workouts"]
     preferences = service.preferences(start.isoformat(), end.isoformat())
-    plan = strategies(service)["active_plan"]
     events = event_context(service, limit=30)
     observation = reconciliation_status(service, include_calendar=True)
     external = [
@@ -393,6 +392,7 @@ def calendar_html(
                         f'<li class="workout-entry"><a href="{href("/planner/request", id=request["id"])}">{text((item.get("workout") or {}).get("name") or name)}</a><small>{STATES[request["state"]]}</small></li>'
                     )
     active_days = []
+    today = service.today()
     for index in range(days):
         day = start + timedelta(days=index)
         key = day.isoformat()
@@ -434,8 +434,9 @@ def calendar_html(
             label = " / ".join(SPORT_LABELS[sport] for sport in available_optional)
             local_card += f'<li class="workout-entry"><small>Optioneel · {label}</small></li>'
         content = "".join(card_items.get(key, ())) + local_card
+        day_label = f"{weekday} {day.day} · Vandaag" if day == today else f"{weekday} {day.day}"
         active_days.append(
-            f'<section class="planner-day{" planner-empty" if not content else ""}"><h3><time datetime="{key}">{weekday} {day.day}</time></h3><ul>{content}</ul></section>'
+            f'<section class="planner-day{" planner-empty" if not content else ""}"><h3><time datetime="{key}"{" aria-current=date" if day == today else ""}>{day_label}</time></h3><ul>{content}</ul></section>'
         )
     if period == "month":
         active_days[:0] = ['<div class="planner-skip" aria-hidden="true"></div>'] * start.weekday()
@@ -451,22 +452,18 @@ def calendar_html(
         if pending
         else '<p class="muted">Geen openstaande verzoeken.</p>'
     )
-    plan_context = (
-        f'<p><a href="{href("/planner/plans", id=plan["id"])}">{text(plan["name"])}</a>'
-        if plan
+    next_event = next(iter(events["upcoming_events"]), None)
+    event_link = (
+        f'<p>Volgend evenement · <a href="{href("/planner/events", id=next_event["event_id"])}">{text(next_event["name"])}</a> over {next_event["days_remaining"]} dagen.</p>'
+        if next_event
         else ""
     )
-    if plan:
-        objective = (plan.get("current_week") or {}).get("objective") or plan.get("focus")
-        plan_context += f" · {text(objective)}</p>" if objective else "</p>"
-    next_event = next(iter(events["upcoming_events"]), None)
-    if next_event:
-        plan_context += f'<p>Volgend evenement · <a href="{href("/planner/events", id=next_event["event_id"])}">{text(next_event["name"])}</a> over {next_event["days_remaining"]} dagen.</p>'
     if observation.get("discrepancies"):
         notice += '<p class="message">De Garmin-agenda wijkt af van de planning. <a href="/planner/reconcile">Bekijk de verschillen</a>.</p>'
-    return page(f"""<div class="heading"><div><h1>Trainingsplanner</h1><p class="muted">{start:%d-%m-%Y} t/m {end:%d-%m-%Y}</p></div>
+    week_label = f"Week {start.isocalendar().week} · " if period == "week" else ""
+    return page(f"""<div class="heading"><div><h1>Trainingsplanner</h1><p class="muted">{week_label}{start:%d-%m-%Y} t/m {end:%d-%m-%Y}</p></div>
 <a class="button" href="/planner/builder">Workout maken</a></div>{controls}{notice}
-<section class="panel" aria-label="Agenda">{plan_context}<div class="planner-calendar">{"".join(active_days)}</div></section>{volume}{comparisons(entries)}
+<section class="panel" aria-label="Agenda">{event_link}<div class="planner-calendar">{"".join(active_days)}</div></section>{volume}{comparisons(entries)}
 <details class="panel"><summary>Publicatie en verzoeken</summary>{waiting}</details>""")
 
 
@@ -551,11 +548,6 @@ def request_html(service: WorkoutManager, identifier: str, csrf: str) -> str:
             f"<h3>{text(entry['date'])}</h3>{view}"
             for entry, view in zip(body["entries"], workouts, strict=True)
         )
-        purpose = (
-            f'<p class="workout-text">{text(body["race_objective"])}</p>'
-            if body.get("race_objective")
-            else ""
-        )
         if body.get("weeks"):
             totals = [
                 (
@@ -567,8 +559,7 @@ def request_html(service: WorkoutManager, identifier: str, csrf: str) -> str:
                 for week, values in body["weeks"].items()
             ]
             workout = (
-                purpose
-                + table(("Week vanaf", "Workouts", "Bekende afstand", "Bekende tijd"), totals)
+                table(("Week vanaf", "Workouts", "Bekende afstand", "Bekende tijd"), totals)
                 + workout
             )
         if body.get("rest_days"):
@@ -940,8 +931,6 @@ def handle_get(service: WorkoutManager, path: str, raw_query: str, csrf: str) ->
     query = parse_qs(raw_query, max_num_fields=12)
     if path == "/planner/preferences":
         return preferences_page(service, csrf, query.get("exception", [""])[0])
-    if path == "/planner/plans":
-        return plans_page(service, query, csrf)
     if path == "/planner/events":
         return events_page(service, query, csrf)
     if path == "/planner/reconcile":
