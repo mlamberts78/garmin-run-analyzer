@@ -97,9 +97,14 @@ body:has(.chart-dialog[open]) { overflow: hidden; }
 .controls { display: flex; align-items: center; flex-wrap: wrap; gap: 0.7rem; }
 .controls label { color: var(--muted); }
 select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; padding: 0.4rem; color: inherit; background: #101b24; border: 1px solid var(--border); border-radius: 0.45rem; font: inherit; }
-.period-picker-line, .period-picker-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem 1rem; margin-top: .75rem; }
+.period-picker { padding-block: .75rem; }
+.period-picker-line, .period-picker-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem 1rem; }
 .period-picker-line { justify-content: space-between; }
-.period-navigation { gap: .35rem; }
+.period-picker .tabs { margin-top: .5rem; }
+.period-picker .tabs a { padding-inline: .6rem; font-size: .92rem; }
+.period-picker-actions { margin-top: .4rem; }
+.period-navigation { gap: .4rem; }
+.period-current { padding-inline: .35rem; font-size: 1.05rem; font-variant-numeric: tabular-nums; }
 .period-picker-actions { font-size: .9rem; }
 #archive { margin-bottom: 1.15rem; }
 #archive h3 { margin-block: 0 .4rem; }
@@ -139,14 +144,17 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .tabs { gap: .35rem; }
 .tabs a { display: inline-flex; align-items: center; min-height: 2.5rem; padding: .35rem .7rem; border-radius: .4rem; }
 .tabs a[aria-current] { background: #203d39; }
-.athlete-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); grid-template-areas: "training recovery" "training latest"; gap: 1rem; margin-bottom: 1rem; }
-.athlete-grid .panel { min-width: 0; margin-bottom: 0; }
-.athlete-grid > .panel { align-self: stretch; }
-.athlete-training { grid-area: training; }
-.athlete-recovery { grid-area: recovery; }
-.athlete-latest { grid-area: latest; }
-.athlete-grid .heading { margin-bottom: .65rem; }
-.athlete-latest .kpi-strip { grid-template-columns: repeat(auto-fit, minmax(min(100%, 6rem), 1fr)); }
+.group-label { margin: 1.5rem 0 .55rem; color: var(--muted); font-size: .8rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+.group-label .muted { font-weight: 500; letter-spacing: 0; text-transform: none; }
+.page-intro + .group-label, .message + .group-label { margin-top: .25rem; }
+.current-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 1rem; align-items: start; margin-bottom: 1rem; }
+.current-grid .panel { min-width: 0; margin-bottom: 0; }
+.current-grid .heading, .athlete-training .heading { margin-bottom: .5rem; }
+.current-grid h2 { margin-bottom: .4rem; }
+.current-grid .insight { margin-block: .2rem .5rem; }
+.current-grid .kpi-strip { margin-bottom: 0; }
+.athlete-training-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: .5rem 2rem; align-items: start; }
+.athlete-training-grid h3 { margin-block: .8rem .2rem; font-size: 1rem; }
 .kpi-strip {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 7.5rem), 1fr));
@@ -154,7 +162,7 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
   margin-block: .8rem;
 }
 .kpi-strip > div { background: #13202a; border-radius: .45rem; padding: .6rem .65rem; min-width: 0; }
-.kpi-strip dd { margin: .15rem 0 0; font-size: clamp(1.05rem, 1.15vw, 1.5rem); font-weight: 690; font-variant-numeric: tabular-nums; }
+.kpi-strip dd { margin: .15rem 0 0; font-size: clamp(1.05rem, 1vw, 1.3rem); font-weight: 690; font-variant-numeric: tabular-nums; }
 .kpi-strip small, .zone-row small { color: var(--muted); font-size: .78rem; }
 .insight { font-weight: 600; margin-block: .4rem .8rem; }
 .weekly-volume { margin-block: .7rem 1rem; }
@@ -218,9 +226,14 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .chatgpt-analysis-content blockquote { margin-inline: 0; padding-inline-start: .85rem; border-inline-start: 3px solid var(--border); color: var(--muted); }
 .analysis-shortcut { margin-top: .45rem; }
 #chatgpt-analysis .chatgpt-analysis-content { margin-block: .9rem 1.1rem; }
-.coaching-update .heading { margin-bottom: .65rem; }
+.coaching-update .heading { margin-bottom: .65rem; align-items: flex-start; }
 .coaching-update h2 { margin-bottom: .15rem; }
-.coaching-update time { font-size: .85rem; }
+.coaching-update .heading .chart-note { margin-block: .1rem 0; }
+.coaching-period .pill { margin-inline-end: .3rem; font-size: .8rem; }
+.coaching-more { margin-top: .5rem; }
+.coaching-more > summary { color: var(--accent); font-size: .95rem; }
+.coaching-assessment { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .6rem 1rem; margin-top: 1rem; padding-top: .9rem; border-top: 1px solid var(--border); }
+.coaching-assessment .pill { font-size: .8rem; }
 .analysis-link { display: inline-block; margin-inline-start: .2rem; padding: 0 .4rem; border: 1px solid currentColor; border-radius: .3rem; font-size: .75rem; font-weight: 600; line-height: 1.5; text-decoration: none; vertical-align: middle; }
 .analysis-link:hover { background: #203d39; }
 .workout-recovery, .step-recovery, .step-rest { --workout-color: #9dcaff; }
@@ -244,7 +257,7 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .builder-step .controls { grid-column: 1 / -1; }
 #approval input { width: auto; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.today-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 1rem; margin-bottom: 1rem; }
+.today-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 1rem; align-items: start; margin-bottom: 1rem; }
 .today-grid .panel { min-width: 0; margin-bottom: 0; }
 .today-grid .heading { margin-bottom: .35rem; }
 .today-grid h2 { margin-bottom: 0; }
@@ -271,6 +284,8 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .entry-problem { box-shadow: inset 0 0 0 1px var(--warning); }
 .entry-problem .entry-status, .entry-pending .entry-status { color: var(--warning); font-weight: 650; }
 .workout-entry.entry-optional, .today-item.entry-optional { border-inline-start-style: dashed; }
+.workout-entry.entry-additional, .today-item.entry-additional { --workout-color: #6f8796; background: #14202a; }
+.entry-additional .entry-status { color: var(--muted); }
 .entry-event .entry-status { color: #9ebdff; }
 .workout-entry.entry-hint { border: 1px dashed var(--border); background: transparent; color: var(--muted); }
 .entry-links a { display: inline-block; padding-block: .1rem; }
@@ -309,11 +324,12 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 }
 .compare-zones { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 1.1rem; }
 @media (max-width: 54rem) {
-  .athlete-grid { grid-template-columns: minmax(0, 1fr); grid-template-areas: "recovery" "training" "latest"; }
+  .current-grid, .athlete-training-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 29rem) {
   .zone-row { grid-template-columns: minmax(6.6rem, 1fr) minmax(1.5rem, 1fr) 3.1rem 2.8rem; gap: .3rem; font-size: .84rem; }
-  .kpi-strip, .athlete-latest .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .period-current { order: -1; flex-basis: 100%; }
 }
 .load-comparison meter { width: 5rem; }
 .load-comparison meter::-webkit-meter-optimum-value { background: var(--level-color, var(--muted)); }
@@ -348,6 +364,11 @@ ul.message { padding-left: 2rem; }
 .pagination { justify-content: flex-end; margin-top: 0.8rem; }
 .pagination span { color: var(--muted); }
 .back { display: inline-block; margin-bottom: 0.8rem; }
+.more-measurements { margin-top: 1rem; padding-top: .8rem; border-top: 1px solid var(--border); }
+.more-measurements > summary { font-size: 1rem; }
+.metrics-primary dd { font-size: 1.3rem; font-weight: 650; }
+.metrics-primary dd .summary-note, .metrics-primary dd .load-level { font-weight: 400; }
+.metrics-primary dd .summary-note { max-width: 22rem; }
 .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: 1rem 1.4rem; margin: 0; }
 dd { margin: 0.15rem 0 0; font-size: 1.18rem; font-variant-numeric: tabular-nums; }
 details summary { cursor: pointer; }

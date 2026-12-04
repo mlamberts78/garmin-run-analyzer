@@ -17,6 +17,7 @@ from .planner_preferences import (
     get_preferences,
     rule_for_day,
     save_exception,
+    training_profile,
     update_preferences,
 )
 from .sports import SPORT_BY_TYPE
@@ -195,7 +196,7 @@ class WorkoutManager:
             "routine": json.loads(self.meta("weekly_routine") or "{}"),
             "today": self.today().isoformat(),
             "timezone": self.zone.key,
-            "weekly_running_sessions": self.cfg.athlete.weekly_runs,
+            "weekly_running_sessions": training_profile(self.cfg).weekly_runs,
         }
 
     def save_weekly_routine(self, routine: WeeklyTrainingRoutine) -> dict[str, Any]:
@@ -357,7 +358,7 @@ class WorkoutManager:
                 last_calendar_verification=self.meta("last_calendar"),
                 timezone=self.zone.key,
                 max_batch=self.cfg.workouts.batch,
-                weekly_running_sessions=self.cfg.athlete.weekly_runs,
+                weekly_running_sessions=training_profile(self.cfg).weekly_runs,
             )
         except (AppError, OSError, sqlite3.Error):
             result["session_status"] = "workout_status_unavailable"

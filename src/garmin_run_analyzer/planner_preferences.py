@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import date
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from .config import AppError, Config
+from .config import AppError, AthleteProfile, Config
 from .store import Store, open_store
 from .util import compact
 from .workout_model import (
@@ -131,6 +132,36 @@ def configured_defaults(config: Config) -> dict[str, Any]:
         "units": "metric",
         "timezone": config.workouts.timezone or config.timezone,
     }
+
+
+def training_profile(config: Config, store: Store | None = None) -> AthleteProfile:
+    """Apply saved training preferences to the configured athlete defaults.
+
+    Saved preferences are authoritative; environment settings only fill missing values.
+    An explicit zero stays a valid preference.
+    """
+    if store is None:
+        if not (config.data / "analyzer.sqlite3").is_file():
+            return config.athlete
+        with open_store(config.data) as opened:
+            return training_profile(config, opened)
+    try:
+        saved = json.loads(store.meta(PREFERENCES_KEY) or "{}")
+    except ValueError:
+        saved = {}
+    if not isinstance(saved, dict):
+        return config.athlete
+    changes: dict[str, Any] = {}
+    sessions = saved.get("running_sessions")
+    if isinstance(sessions, int) and not isinstance(sessions, bool):
+        changes["weekly_runs"] = sessions
+    distance = saved.get("running_distance_km")
+    if isinstance(distance, list) and len(distance) == 2:
+        changes["weekly_km_range"] = (float(distance[0]), float(distance[1]))
+    easy = saved.get("easy_time_percent")
+    if isinstance(easy, list) and len(easy) == 2:
+        changes.update(easy_min=int(easy[0]), easy_max=int(easy[1]))
+    return replace(config.athlete, **changes) if changes else config.athlete
 
 
 def update_preferences(config: Config, patch: PlanningPreferences) -> None:

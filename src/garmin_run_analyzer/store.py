@@ -4,7 +4,7 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -460,6 +460,27 @@ class Store:
             (period, start.isoformat()),
         ).fetchone()
         return row
+
+    def applicable_coaching_update(self, today: date) -> tuple[sqlite3.Row | None, str]:
+        """Select the update for the athlete's current training period, not the latest edit.
+
+        Order: current week, already planned next week, current month, then the update
+        whose period started most recently before today.
+        """
+        monday = today - timedelta(days=today.weekday())
+        for period, start, relation in (
+            ("week", monday, "current"),
+            ("week", monday + timedelta(days=7), "upcoming"),
+            ("month", today.replace(day=1), "month"),
+        ):
+            if (row := self.coaching_update(period, start)) is not None:
+                return row, relation
+        row = self.db.execute(
+            """SELECT * FROM coaching_updates WHERE period_start<=?
+               ORDER BY period_start DESC, period='week' DESC LIMIT 1""",
+            (today.isoformat(),),
+        ).fetchone()
+        return row, "previous" if row is not None else ""
 
     def coaching_updates(self, limit: int) -> list[sqlite3.Row]:
         return self.db.execute(

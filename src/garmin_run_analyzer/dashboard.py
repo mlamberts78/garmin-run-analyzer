@@ -55,6 +55,7 @@ from .intelligence import (
     weekly_volume,
 )
 from .normalize import pace
+from .planner_preferences import training_profile
 from .sports import INDOOR_TYPES, stored_sport
 from .store import Store, open_store
 from .training import FRIEL_ZONE_LABELS
@@ -101,6 +102,7 @@ from .web_components import (
     PERIOD_CHOICES,
     ROLLING_DAYS,
     RUN_NAMES,
+    activity_measurements,
     activity_name,
     activity_rate,
     analysis_link,
@@ -259,7 +261,7 @@ HEALTH_SYNC_DATASETS = {
     "pulse_ox": "SpO₂",
 }
 HEALTH_SECTIONS = {
-    "Herstel": (
+    "Herstelmetingen": (
         ("hrv_nightly_average", "Nachtelijke HRV"),
         ("hrv_7_day_average", "7-daagse HRV"),
         ("hrv_baseline_balanced_low", "Ondergrens Garmin HRV"),
@@ -1083,17 +1085,33 @@ def health_measurements(
         return health_value(value, unit), f'<span class="muted summary-note">{text(note)}</span>'
 
     panels = []
+    unmeasured = []
     for title, fields in HEALTH_SECTIONS.items():
         items = []
+        missing = []
         for key, label in fields:
+            link = f'<a href="{text(health_url(selected, period, key))}">{text(label)}</a>'
+            if key not in available:
+                # Not recorded in this window; keep the detail page reachable without an empty card.
+                missing.append(link)
+                continue
             value, note = summary(key)
-            items.append(
-                f'<div><dt><a href="{text(health_url(selected, period, key))}">{text(label)}</a></dt>'
-                f"<dd>{value}{note}</dd></div>"
-            )
+            items.append(f"<div><dt>{link}</dt><dd>{value}{note}</dd></div>")
         heading = composition_link if title == BODY_COMPOSITION_LABEL else text(title)
+        if not items:
+            unmeasured.append(f"<span>{heading}</span>")
+            continue
+        absent = (
+            f'<p class="muted chart-note health-missing">Geen meting in deze periode: {", ".join(missing)}</p>'
+            if missing
+            else ""
+        )
         panels.append(
-            f'<section class="panel"><h2>{heading}</h2><dl class="metrics">{"".join(items)}</dl></section>'
+            f'<section class="panel"><h2>{heading}</h2><dl class="metrics">{"".join(items)}</dl>{absent}</section>'
+        )
+    if unmeasured:
+        panels.append(
+            f'<p class="muted chart-note health-missing">Geen metingen in deze periode voor {", ".join(unmeasured)}.</p>'
         )
     shown = {key for fields in HEALTH_SECTIONS.values() for key, _ in fields}
     other = []
@@ -1247,6 +1265,9 @@ def health_overview(
         if not metric
         else ""
     )
+    if not metric and any("weight_kg" in row for row in history.values()):
+        # The body composition section already shows the weigh-ins of this period.
+        weight = ""
 
     charts = ""
     has_gaps = False
@@ -2014,6 +2035,7 @@ def period_comparison(config: Config, period: str, value: str) -> str:
         raise ValueError("invalid_comparison_period")
     start, stop = summary_window(period, value, today)
     selected = date.fromisoformat(value)
+    profile = training_profile(config)
     windows = [(start, stop)]
     while len(windows) < COMPARISON_COLUMNS and windows[-1][0] > date.min:
         earlier = previous_date(windows[-1][0], 1)
@@ -2065,7 +2087,7 @@ def period_comparison(config: Config, period: str, value: str) -> str:
         if runs:
             intensity = running_distribution(
                 distribution_for_rows(runs),
-                config.athlete,
+                profile,
                 partial=ongoing,
                 race=any(row_classification(row).kind == "race" for row in runs),
             )
@@ -2251,14 +2273,14 @@ def recovery_overview(
     selected: tuple[tuple[str, str, str], ...] = (
         *RECOVERY_METRICS,
         ("sleep_score", "Slaapscore", "score_0_100"),
+        ("body_battery_latest", "Body Battery", "score_0_100"),
     )
     if expanded:
-        selected += (
-            ("stress_average", "Stress", "score_0_100"),
-            ("body_battery_latest", "Body Battery", "score_0_100"),
-        )
+        selected += (("stress_average", "Stress", "score_0_100"),)
     for key, label, unit in selected:
         reading = metric_trend(daily, key, today)
+        if reading is None and key in {"body_battery_latest", "stress_average"}:
+            continue  # Optional device measurements: omit instead of showing an empty card.
         value = health_value(reading.latest, unit) if reading else "—"
         context = "Geen meting"
         if reading:
@@ -2314,7 +2336,7 @@ def volume_summary(
         (
             ("Hardloopafstand", distance(metres), ""),
             ("Hardlooptijd", duration(timer), ""),
-            ("Hardloopsessies", str(len(runs)), f"Weekdoel {profile.weekly_runs}"),
+            ("Hardloopsessies", str(len(runs)), f"Voorkeur {profile.weekly_runs} per week"),
             ("Gem. per 7 dagen", distance(weekly), "Tot nu toe" if partial else ""),
             ("Langste loop", distance(longest), ""),
         )
@@ -2375,7 +2397,11 @@ def week_volume_view(
         )
     elif current:
         result = '<p class="muted chart-note">Bij één of meer runs ontbreekt de afstand. Vergelijking nog niet mogelijk.</p>'
-    goal = f" Ingesteld planningsdoel {profile.weekly_km} km." if profile.weekly_km else ""
+    target = profile.distance_target()
+    goal = ""
+    if target is not None:
+        low_km, high_km = (format_number(value) for value in target)
+        goal = f" Voorkeur {low_km if low_km == high_km else f'{low_km}–{high_km}'} km per week."
     details = (
         f'<details><summary>Hoe de bandbreedte ontstaat</summary><p class="muted">We nemen de middelste helft van je weektotalen '
         f"uit de {profile.volume_weeks} voorafgaande kalenderweken met opgeslagen runs en bekende afstanden. "
@@ -2594,8 +2620,55 @@ def volume_comparison(
 DASHBOARD_PERIOD_ALIASES = {"previous-week": "week", "previous-month": "month"}
 
 
+def latest_activity_panel(
+    latest: sqlite3.Row | None,
+    zone: ZoneInfo,
+    training: dict[str, Any] | None,
+    analysed: bool,
+    run_state: sqlite3.Row | None = None,
+) -> str:
+    """Show the most recent stored activity of any sport with its key measurements."""
+    if latest is None:
+        content = '<p class="muted">Er is nog geen activiteit opgeslagen.</p>'
+    else:
+        sport = stored_sport(latest)
+        metrics = json.loads(latest["metrics"] or "{}")
+        when = datetime.fromtimestamp(latest["started"], zone)
+        href = f"/{'runs' if latest['is_run'] else 'activities'}/{latest['id']}"
+        name = text(activity_name(latest["kind"]))
+        title = f'<a href="{href}">{name}</a>'
+        quality = ""
+        if latest["is_run"]:
+            kind = classify(latest["kind"], metrics, training)
+            title = f'<a href="{href}">{CLASSIFICATIONS[kind.kind]}</a> · {name}'
+            quality = run_quality(run_state) if run_state is not None else ""
+        items = [(label, value, "") for label, value in activity_measurements(sport, metrics)]
+        if sport == "cycling" and (cadence := metrics.get("cycling_cadence_rpm")) is not None:
+            items.append(("Cadans", measure(cadence, "rpm"), ""))
+        if (load := metrics.get("activity_training_load")) is not None:
+            items.append(("Belasting", measure(load, "", 1), "Garmin-punten"))
+        content = (
+            f'<p class="insight">{title} · {display_date(when.date())}'
+            + (analysis_link(href) if analysed else "")
+            + "</p>"
+            + (
+                f'<p class="muted chart-note">{quality}</p>'
+                if quality and quality != "Volledig rapport"
+                else ""
+            )
+            + (kpi_strip(items) if items else '<p class="muted">Geen metingen beschikbaar.</p>')
+        )
+    return f'<section class="panel athlete-latest"><h2>Laatste activiteit</h2>{content}</section>'
+
+
 def athlete_dashboard(
-    config: Config, period: str, anchor: date, upcoming: str, queued: bool, today_view: str = ""
+    config: Config,
+    period: str,
+    anchor: date,
+    upcoming: str,
+    queued: bool,
+    today_view: str = "",
+    progress: str = "",
 ) -> str:
     zone = ZoneInfo(config.timezone)
     now = utcnow().astimezone(zone)
@@ -2609,9 +2682,14 @@ def athlete_dashboard(
     rows: list[sqlite3.Row] = []
     daily: dict[date, dict[str, Any]] = {}
     latest = None
-    update = None
+    latest_analysis = None
+    run_state = None
+    analysed = False
+    update, relation = None, ""
+    profile = config.athlete
     if (config.data / "analyzer.sqlite3").is_file():
         with open_store(config.data) as store:
+            profile = training_profile(config, store)
             rows = store.activities_between(
                 min(history_start, prior[-1].start if prior else windows.start).timestamp(),
                 now.timestamp(),
@@ -2619,11 +2697,15 @@ def athlete_dashboard(
             daily = health_days(
                 read_health_cache(store, config.timezone, previous_date(today, 41), today)
             )
-            latest = store.latest_run_state()
-            latest_analysis = store.training_analysis(latest["id"]) if latest else None
-            update = next(iter(store.coaching_updates(1)), None)
-    else:
-        latest_analysis = None
+            # Rows are ordered newest first across all sports.
+            latest = rows[0] if rows else None
+            latest = latest or next(iter(store.recent_activities(1, 0, include_other=True)), None)
+            if latest is not None:
+                if latest["is_run"]:
+                    latest_analysis = store.training_analysis(latest["id"])
+                    run_state = store.run_state(latest["id"])
+                analysed = bool(store.activity_analysis_ids({latest["id"]}))
+            update, relation = store.applicable_coaching_update(today)
     current = [
         row for row in rows if windows.start.timestamp() <= row["started"] < windows.end.timestamp()
     ]
@@ -2644,20 +2726,24 @@ def athlete_dashboard(
     load_note = f"{current_load.scored} van {len(runs)} met score"
     if current_load.complete and current_load.points is not None and len(baseline) >= 2:
         load_note = load_difference(current_load.points, median(baseline))
-    profile = config.athlete
     targets = ""
     if period == "week":
         targets = week_volume_view(start, zone, rows, profile, runs, partial=start <= today < end)
+    sessions = (
+        "Hardloopsessies",
+        str(len(runs)),
+        f"Voorkeur {profile.weekly_runs} per week" if period == "week" else "",
+    )
+    running_load = ("Garmin-loopbelasting", measure(current_load.points, "punten", 1), load_note)
+    # The multisport progress already shows running distance against the actual plan.
     volume = kpi_strip(
-        (
+        (sessions, running_load)
+        if progress
+        else (
             ("Hardloopafstand", distance(metres), ""),
             ("Hardlooptijd", duration(timer), ""),
-            (
-                "Hardloopsessies",
-                str(len(runs)),
-                f"Weekdoel {profile.weekly_runs}" if period == "week" else "",
-            ),
-            ("Garmin-loopbelasting", measure(current_load.points, "punten", 1), load_note),
+            sessions,
+            running_load,
         )
     )
     intensity = running_distribution(
@@ -2666,33 +2752,6 @@ def athlete_dashboard(
         partial=start <= today < end,
         race=any(row["is_run"] and row_classification(row).kind == "race" for row in current),
     )
-    activity = '<p class="muted">Er is nog geen hardloopsessie opgeslagen.</p>'
-    if latest:
-        metrics = json.loads(latest["metrics"] or "{}")
-        kind = classify(latest["kind"], metrics, latest_analysis)
-        when = datetime.fromtimestamp(latest["started"], zone)
-        href = f"/runs/{latest['id']}"
-        activity = (
-            f'<p class="insight"><a href="{href}">{CLASSIFICATIONS[kind.kind]}</a> · {text(activity_name(latest["kind"]))} · {display_date(when.date())}</p>'
-            + (
-                f'<p class="muted chart-note">{run_quality(latest)}</p>'
-                if run_quality(latest) != "Volledig rapport"
-                else ""
-            )
-            + kpi_strip(
-                (
-                    ("Afstand", distance(metrics.get("distance_m")), ""),
-                    ("Duur", duration(metrics.get("timer_s")), ""),
-                    ("Tempo", per_km(pace(metrics.get("speed_mps"))), ""),
-                    ("Hartslag", measure(metrics.get("heart_rate_bpm"), "bpm"), ""),
-                    (
-                        "Belasting",
-                        measure(metrics.get("activity_training_load"), "", 1),
-                        "Garmin-punten",
-                    ),
-                )
-            )
-        )
     picker = period_picker("/", period, anchor, today, (start, end))
     queued = queued or any((config.data / name).is_file() for name in (SYNC_REQUEST, SYNC_CLAIM))
     feedback = (
@@ -2704,13 +2763,15 @@ def athlete_dashboard(
         "Dashboard",
         f'''<div class="heading page-intro"><div><h1>Dashboard</h1>
 <p class="muted">{text(weekday_name(today).capitalize())} {display_date(today)}</p></div></div>{feedback}
+<h2 class="group-label">Actueel</h2>
 {f'<div class="today-grid">{today_view}</div>' if today_view else ""}
-{coaching_update_panel(update, zone, calendar_link=True)}
-{picker}
-<div class="athlete-grid"><section class="panel athlete-training"><div class="heading"><div><h2>Training</h2><p class="muted">{text(period_title(period, start, end))}</p></div><a href="{summary_url(period, anchor)}">Naar training</a></div>{volume}{targets}
-<h3>Trainingsintensiteit</h3>{intensity}</section>
-<section class="panel athlete-recovery"><div class="heading"><h2>Herstel</h2><a href="/health">Naar gezondheid</a></div>{recovery_overview(daily, today)}</section>
-<section class="panel athlete-latest"><h2>Laatste hardlooptraining</h2>{activity}</section></div>
+{coaching_update_panel(update, zone, calendar_link=True, relation=relation, compact=True)}
+<div class="current-grid"><section class="panel athlete-recovery"><div class="heading"><h2>Herstel</h2><a href="/health">Naar gezondheid</a></div>{recovery_overview(daily, today)}</section>
+{latest_activity_panel(latest, zone, latest_analysis, analysed, run_state)}</div>
+<h2 class="group-label">Gekozen periode</h2>
+{picker}{progress}
+<section class="panel athlete-training"><div class="heading"><h2>Hardlopen</h2><a href="{summary_url(period, anchor)}">Naar training</a></div>
+<div class="athlete-training-grid"><div>{volume}{targets}</div><div><h3>Trainingsintensiteit</h3>{intensity}</div></div></section>
 <section class="panel"><div class="heading"><h2>Trainingsontwikkeling</h2><a href="/performance">Naar prestaties</a></div>{weekly_charts(rows, now)}</section>{upcoming}''',
     )
 
@@ -3577,6 +3638,56 @@ def analysis_shortcut(analysis: sqlite3.Row | None, zone: ZoneInfo) -> str:
     )
 
 
+# Essential measurements per sport; other available values stay under "Meer metingen".
+PRIMARY_MEASUREMENTS = {
+    "cycling": frozenset(
+        {
+            "distance_m",
+            "timer_s",
+            "speed_mps",
+            "heart_rate_bpm",
+            "cycling_cadence_rpm",
+            "power_w",
+            "normalized_power_w",
+            "elevation_gain_m",
+            "activity_training_load",
+        }
+    ),
+    "rowing": frozenset(
+        {
+            "distance_m",
+            "timer_s",
+            "rowing_pace_s_per_500_m",
+            "stroke_rate_spm",
+            "heart_rate_bpm",
+            "power_w",
+            "activity_training_load",
+        }
+    ),
+    "walking": frozenset(
+        {
+            "distance_m",
+            "timer_s",
+            "speed_mps",
+            "heart_rate_bpm",
+            "elevation_gain_m",
+            "activity_training_load",
+        }
+    ),
+    "other": frozenset(
+        {
+            "distance_m",
+            "timer_s",
+            "speed_mps",
+            "heart_rate_bpm",
+            "power_w",
+            "activity_training_load",
+        }
+    ),
+}
+PRIMARY_MEASUREMENTS["hiking"] = PRIMARY_MEASUREMENTS["walking"]
+
+
 def activity_detail(
     activity: sqlite3.Row,
     zone: ZoneInfo,
@@ -3665,14 +3776,30 @@ def activity_detail(
         ),
         *((label, key, lambda n: measure(n, "/ 5", 1)) for key, label in EFFECT_LABELS.items()),
     )
-    summary = "".join(
-        f"<div><dt>{text(label)}</dt><dd>{formatter(metrics[key])}</dd></div>"
+    available = [
+        (label, key, formatter)
         for label, key, formatter in fields
         if key in metrics and (key not in {"speed_mps", "max_speed_mps"} or metrics[key] >= 0.1)
-    )
+    ]
+    primary_keys = PRIMARY_MEASUREMENTS.get(sport, PRIMARY_MEASUREMENTS["other"])
+
+    def values(primary: bool) -> str:
+        return "".join(
+            f"<div><dt>{text(label)}</dt><dd>{formatter(metrics[key])}</dd></div>"
+            for label, key, formatter in available
+            if (key in primary_keys) == primary
+        )
+
+    primary, secondary = values(True), values(False)
     measurements = (
-        f'<dl class="metrics">{summary}</dl>'
-        if summary
+        (f'<dl class="metrics metrics-primary">{primary}</dl>' if primary else "")
+        + (
+            f'<details class="more-measurements"{"" if primary else " open"}>'
+            f'<summary>Meer metingen</summary><dl class="metrics">{secondary}</dl></details>'
+            if secondary
+            else ""
+        )
+        if available
         else '<p class="muted">Geen metingen beschikbaar.</p>'
     )
     recordings = charts = ""
@@ -3952,6 +4079,11 @@ def recording_table(payload: dict[str, Any], *, sport: str = "running") -> str:
     return f'<details class="panel"><summary>Meetreeks ({len(series)} intervallen)</summary>{view}</details>'
 
 
+RUN_PRIMARY = frozenset(
+    {"distance_m", "timer_s", "heart_rate_bpm", "cadence_spm", "power_w", "elevation_gain_m"}
+)
+
+
 def run_detail(
     payload: dict[str, Any],
     zone: ZoneInfo,
@@ -3989,16 +4121,14 @@ def run_detail(
     summary += "".join(
         f"<div><dt>{text(label)}</dt><dd>{formatter(metrics[key]['value'])}</dd></div>"
         for label, key, formatter in specifications
-        if key in metrics
-        and key in {"distance_m", "timer_s", "heart_rate_bpm", "power_w", "elevation_gain_m"}
+        if key in metrics and key in RUN_PRIMARY
     )
     if load:
         summary += f"<div><dt>Trainingsbelasting</dt><dd>{load}</dd></div>"
-    core_keys = {"distance_m", "timer_s", "heart_rate_bpm", "power_w", "elevation_gain_m"}
     dynamics = "".join(
         f"<div><dt>{text(label)}</dt><dd>{formatter(metrics[key]['value'])}</dd></div>"
         for label, key, formatter in specifications
-        if key in metrics and key not in core_keys
+        if key in metrics and key not in RUN_PRIMARY
     )
     dynamics_panel = (
         f'<section class="panel"><h2>Loopdynamiek en trainingseffect</h2><dl class="metrics">{dynamics}</dl></section>'
@@ -4339,6 +4469,13 @@ class Handler(BaseHTTPRequestHandler):
                             '<p class="muted">De training van vandaag kan nu niet worden geladen. '
                             '<a href="/planner">Open de agenda</a>.</p></section>'
                         )
+                    try:
+                        progress = workout_web.dashboard_progress(workouts, period, anchor)
+                    except (AppError, OSError, sqlite3.Error, ValueError) as exc:
+                        LOG.warning(
+                            "dashboard progress unavailable (%s)", operational_error_code(exc)
+                        )
+                        progress = ""
                     self.reply(
                         athlete_dashboard(
                             config,
@@ -4347,6 +4484,7 @@ class Handler(BaseHTTPRequestHandler):
                             upcoming,
                             query.get("sync") == ["queued"],
                             today_view + workout_web.next_event_panel(workouts),
+                            progress,
                         )
                     )
                     return
@@ -4568,8 +4706,10 @@ class Handler(BaseHTTPRequestHandler):
         history_start: date | None = None
         current_window, previous_windows = load_windows(period, start, end, now)
         last_day = min(today, end - timedelta(days=1))
+        profile = config.athlete
         if (config.data / "analyzer.sqlite3").is_file():
             with open_store(config.data) as store:
+                profile = training_profile(config, store)
                 first_activity = store.training_history_start()
                 if first_activity is not None:
                     history_start = datetime.fromtimestamp(first_activity, zone).date()
@@ -4660,7 +4800,7 @@ class Handler(BaseHTTPRequestHandler):
                     recovery_cache,
                     sport,
                 ),
-                config.athlete,
+                profile,
                 weekly_charts(development_rows, development_end)
                 if sport in {"", "running"}
                 else sport_charts(development_rows, development_end),
@@ -4674,7 +4814,7 @@ class Handler(BaseHTTPRequestHandler):
                     start,
                     zone,
                     development_rows,
-                    config.athlete,
+                    profile,
                     running_totals(rows)[0],
                     partial=start <= today < end,
                 )

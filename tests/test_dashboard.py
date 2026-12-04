@@ -284,8 +284,14 @@ def test_coaching_update_cards_follow_the_selected_calendar_period(tmp_path, mon
 
         status, _, overview = request(server, "/?lang=en")
         assert status == 200 and "<h2>Coach Update</h2>" in overview
-        assert ">3 December 2026</time>" in overview
-        assert '<a href="/planner?period=week&amp;date=2026-11-30">Go to calendar</a>' in overview
+        assert (
+            "<strong>Week 49</strong>" in overview and "30 November – 6 December 2026" in overview
+        )
+        assert "Updated" in overview and ">3 December 2026, 00:30 CET</time>" in overview
+        assert (
+            '<a href="/planner?period=week&amp;date=2026-11-30">Full update in calendar</a>'
+            in overview
+        )
         assert "<strong>Rustig</strong> on Thursday." in overview
         assert "&lt;script&gt;unsafe()&lt;/script&gt;" in overview
         assert "<script>unsafe()" not in overview and "<img" not in overview
@@ -300,7 +306,12 @@ def test_coaching_update_cards_follow_the_selected_calendar_period(tmp_path, mon
         month = request(server, "/planner?period=month&date=2026-12-03")[2]
         assert "December's training focus." in month and "on Thursday" not in month
         following = request(server, "/planner?period=week&date=2026-12-07")[2]
-        assert 'class="panel coaching-update"' not in following
+        assert following.count('class="panel coaching-update"') == 1
+        assert '<span class="pill">Maandupdate</span>' in following
+        assert "December's training focus." in following
+        assert "<strong>December 2026</strong>" in following
+        later = request(server, "/planner?period=week&date=2027-01-04")[2]
+        assert 'class="panel coaching-update"' not in later
 
 
 def test_training_shows_upcoming_calendar_entries_on_the_local_network(tmp_path, monkeypatch):
@@ -444,7 +455,7 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
         status, headers, overview = request(server, "/")
         assert status == 200 and "Cache-Control: no-store" in headers
         assert '<html lang="nl">' in overview and "Gegevens van Garmin." in overview
-        assert f"/runs/{run.id}" in overview and "Laatste hardlooptraining" in overview
+        assert f"/runs/{run.id}" in overview and "Laatste activiteit" in overview
         assert "Geschiedenis importeren en analysevoortgang" in request(server, "/activities")[2]
         assert "Werkt normaal" in request(server, "/status")[2]
         detail = request(server, f"/runs/{run.id}")[2]
@@ -1621,11 +1632,7 @@ def test_dashboard_sync_retry_and_week_boundaries(tmp_path, monkeypatch):
                 )
             store.export_pending()
         home = request(server, "/")[2]
-        assert (
-            "Laatste hardlooptraining" in home
-            and "/runs/22" in home
-            and "Import in wachtrij" in home
-        )
+        assert "Laatste activiteit" in home and "/runs/22" in home and "Import in wachtrij" in home
         status = request(server, "/status")[2]
         assert "Laatste succesvolle MCP-rapport" in status and "26 oktober 2026" in status
         training = request(server, "/summary")[2]

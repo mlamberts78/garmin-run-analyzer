@@ -322,8 +322,9 @@ def test_streamable_http_requires_token_and_exposes_activity_analysis_tools(tmp_
             ):
                 initialization = await session.initialize()
                 assert "Label cached results" in initialization.instructions
-                assert "verify the outcome before calling save_coaching_update" in (
-                    initialization.instructions
+                assert (
+                    "verify the actual publication outcome before calling save_coaching_update"
+                    in (initialization.instructions)
                 )
                 tools = (await session.list_tools()).tools
                 assert {tool.name for tool in tools} == {

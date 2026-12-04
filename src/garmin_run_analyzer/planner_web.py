@@ -9,9 +9,13 @@ from .dashboard_language import translate
 from .planner_events import event_context, refresh_events
 from .planner_preferences import WEEKDAYS, AvailabilityException, PlanningPreferences, rule_for_day
 from .planner_reconciliation import accept_calendar_change, reconcile, reconciliation_status
+from .store import open_store
+from .util import iso_timestamp
 from .web_components import (
+    COACHING_RELATIONS,
     activity_name,
     clock_time,
+    coaching_period,
     days_until,
     display_date,
     distance,
@@ -473,6 +477,30 @@ def event_card(event: dict[str, Any], service: WorkoutManager) -> str:
     )
 
 
+def coaching_assessment_link(service: WorkoutManager) -> str:
+    """Link to the stored coaching update that holds ChatGPT's race goal assessment."""
+    if not (service.cfg.data / "analyzer.sqlite3").is_file():
+        return ""
+    with open_store(service.cfg.data) as store:
+        update, relation = store.applicable_coaching_update(service.today())
+    if update is None:
+        return (
+            '<p class="muted chart-note">Er is nog geen coachupdate met een beoordeling '
+            "van je wedstrijddoelen opgeslagen.</p>"
+        )
+    context = COACHING_RELATIONS.get(relation, "")
+    label = f'<span class="pill">{context}</span> ' if context else ""
+    updated = iso_timestamp(update["updated_at"])
+    url = href("/planner", period=update["period"], date=update["period_start"])
+    return (
+        '<div class="coaching-assessment"><div><p class="label">Laatste beoordeling van je wedstrijddoelen</p>'
+        f"<p>{label}Coachupdate · {coaching_period(update)}</p>"
+        f'<p class="muted chart-note">Bijgewerkt <time datetime="{updated}">{clock_time(updated, service.zone)}</time>. '
+        "Een momentopname van je coach, geen voorspelling.</p></div>"
+        f'<a href="{url}">Beoordeling bekijken</a></div>'
+    )
+
+
 def events_page(service: WorkoutManager, query: dict[str, list[str]], csrf: str) -> str:
     identifier = positive_id(int(query.get("id", ["0"])[0]))
     data = event_context(service, event_id=identifier, limit=30)
@@ -504,7 +532,7 @@ def events_page(service: WorkoutManager, query: dict[str, list[str]], csrf: str)
         else "<p>Geen aankomende Garmin-evenementen opgeslagen.</p>"
     )
     return page(
-        f'<div class="heading"><h1>Garmin-evenementen</h1>{form}</div><section class="panel"><p>{text(fresher)}</p>{warning}{cards}</section>',
+        f'<div class="heading"><h1>Garmin-evenementen</h1>{form}</div><section class="panel"><p>{text(fresher)}</p>{warning}{cards}{coaching_assessment_link(service)}</section>',
         "Evenementen",
         active="/planner/events",
     )

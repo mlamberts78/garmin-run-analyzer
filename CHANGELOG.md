@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Show the coach update for the current training period, today's completed activities, the latest activity of any sport and multisport progress that keeps required workouts apart from optional and additional training. Use saved training preferences as weekly targets, group activity measurements, and simplify the period picker and health overview.
 - Filter activities and training periods by a sport from the stored history and show only the figures that apply to it.
 - Rename the application to Garmin Training Hub in the dashboard, MCP server and documentation.
 - Complete training analyses automatically for new and historical activities, including Garmin workouts without a local plan, and show their progress.

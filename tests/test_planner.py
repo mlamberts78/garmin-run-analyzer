@@ -954,7 +954,9 @@ def test_planner_pages_use_the_same_saved_preferences_and_events(tmp_path, monke
         }
         assert request(server, "/planner/weekday", body=body)[0] == 303
         assert request(server, "/planner/weekday", body=body | {"csrf": "bad"})[0] == 403
-        assert "Hardlopen of Roeien" in request(server, "/planner")[2]
+        assert "Hardlopen of Roeien" in request(server, "/planner?date=2026-12-07")[2]
+        # Past days do not show "not planned yet" preference hints.
+        assert "Hardlopen of Roeien" not in request(server, "/planner")[2]
         events_page = request(server, "/planner/events")[2]
         assert "Synthetic 10 Miles" in events_page and "1:15:00" in events_page
         assert "1:15:00" in request(server, "/")[2]
@@ -1045,11 +1047,11 @@ def test_calendar_shows_stored_metrics_status_and_compact_month_entries(tmp_path
         assert "25:00 · 6,00 km · 2:05 /500 m" in row and "bpm" not in row
         assert 'href="/activities/4322#chatgpt-analysis"' in row
         walk = grid.split('href="/activities/4323">Wandelen</a>', 1)[1].split("</li>", 1)[0]
-        assert "0,00 km" not in walk and "0:00" not in walk and "Geen gekoppelde workout" in walk
+        assert "0,00 km" not in walk and "0:00" not in walk and "Extra activiteit" in walk
         assert "<strong>Week 49</strong>" in week and "30 november 2026 t/m 6 december 2026" in week
         progress = week.split('class="panel planner-progress"', 1)[1].split("</section>", 1)[0]
-        assert "10,00 km / ca." in progress and "1 van 1 sessies" in progress
-        assert "25:00 / —" in progress and "niet verplicht gepland" in progress
+        assert "10,00 km / ca." in progress and "1 van 1 verplichte workouts" in progress
+        assert "<dd>25:00</dd>" in progress and "1 niet gepland" in progress
         assert "Totale trainingstijd" in progress
         assert week.index("planner-progress") < week.index('<div class="planner-calendar">')
         assert "<summary>Trainingsoverzicht per sport en intensiteit</summary>" in week

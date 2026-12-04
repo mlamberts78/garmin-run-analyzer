@@ -2,7 +2,7 @@
 
 Garmin Training Hub brings your Garmin Connect activities, health trends, and training calendar together in a private dashboard you run on your own server. Use it to compare training weeks, inspect an individual session, or ask ChatGPT Work to analyze a workout alongside recent recovery data.
 
-![Garmin Training Hub dashboard showing weekly training, recovery, and the latest run](docs/screenshots/dashboard-en.png)
+![Garmin Training Hub dashboard showing today's training, the coach update, recovery, the latest activity, and weekly progress](docs/screenshots/dashboard-en.png)
 
 The dashboard opens in Dutch. Use the language dropdown in the top-right corner to choose **ENG** or **NLD**. Each browser remembers its choice.
 
@@ -12,7 +12,7 @@ The screenshots use synthetic data. [Dutch dashboard](docs/screenshots/dashboard
 
 | Open | Use it to |
 | --- | --- |
-| **Dashboard** | Review today's plans, running volume against your recent weeks, recovery signals, and the latest run. |
+| **Dashboard** | Review today's planned and completed training, the coach update for the current week, recovery signals, the latest activity of any sport, and planned-versus-completed progress per sport. |
 | **Activities** | Filter by sport and open a run, ride, row, walk, or hike. Inspect recorded laps, charts, and sport-specific measurements such as cycling cadence or rowing pace per 500 m. Running reports can also be downloaded as JSON. |
 | **Training** and **Performance** | Compare days, weeks, and months by volume, duration, Garmin training load and training effect. Review available heart-rate zone time and running performance trends. |
 | **Health** | Browse daily, weekly, monthly, and archived measurements. Open a metric to see its history, including available sleep, HRV, resting heart rate, and body composition. |
@@ -83,7 +83,7 @@ Set up the [workout integration](docs/workouts.md#enable-and-authenticate) to pl
 
 The separate [Garmin calendar feed](docs/runbook.md#upcoming-garmin-workouts) can bring published Garmin workout dates and titles into the dashboard and ChatGPT.
 
-After publishing a weekly or monthly schedule, ChatGPT can save a short **Coach Update**. The dashboard shows the latest message, and the calendar shows the update for the selected period. [Coaching workflow for chats and scheduled tasks](docs/mcp.md#coaching-updates-for-training-schedules)
+After publishing a weekly or monthly schedule, ChatGPT can save a short **Coach Update**. The dashboard shows the update for the current training week or month, and the calendar shows the update for the selected period. [Coaching workflow for chats and scheduled tasks](docs/mcp.md#coaching-updates-for-training-schedules)
 
 ## Update, troubleshoot, or contribute
 

@@ -130,6 +130,90 @@ def review_recovery(store: Store, timezone: str, end: date) -> dict[str, Any]:
     }
 
 
+def recorded_total(items: list[dict[str, Any]], key: str) -> dict[str, Any]:
+    values = [item[key] for item in items if item.get(key) is not None]
+    return {
+        "recorded_sum": round(sum(values), 2) if values else None,
+        "measured": len(values),
+        "activities": len(items),
+    }
+
+
+def workout_counts() -> dict[str, dict[str, int]]:
+    return {
+        "required": {"planned": 0, "completed": 0, "remaining": 0, "not_completed": 0},
+        "optional": {"planned": 0, "completed": 0},
+    }
+
+
+def adherence(
+    remote: list[dict[str, Any]],
+    local: list[dict[str, Any]],
+    activities: list[dict[str, Any]],
+    today: date,
+) -> dict[str, Any]:
+    """Separate planned-workout adherence from total completed volume.
+
+    Counts use the sport of the planned workout. Volumes use the linked activities.
+    Only existing associations count as completions; unlinked activities are additional.
+    Cancelled sessions, open choices and unselected alternatives are left out.
+    """
+    by_id = {item["activity_id"]: item for item in activities}
+    sports: dict[str, dict[str, Any]] = {}
+    linked: dict[str, list[dict[str, Any]]] = {}
+    sessions = [
+        (
+            item.get("sport", "running"),
+            item.get("role") == "optional",
+            item["status"] in {"completed", "partially_completed"},
+            item["date"],
+            item["activity_id"],
+        )
+        for item in remote
+        if item["status"] != "cancelled"
+    ] + [
+        (
+            item["workout"]["sport_type"],
+            item["role"] == "optional",
+            item["activity_id"] is not None,
+            item["day"],
+            item["activity_id"],
+        )
+        for item in local
+        if item["state"] == "planned"
+    ]
+    for sport, optional, done, day, activity_id in sessions:
+        counts = sports.setdefault(sport, workout_counts())
+        group = counts["optional" if optional else "required"]
+        group["planned"] += 1
+        if done:
+            group["completed"] += 1
+        elif not optional:
+            group["remaining" if day >= today.isoformat() else "not_completed"] += 1
+        if activity_id in by_id:
+            activity = by_id[activity_id]
+            linked.setdefault(activity["sport"], []).append(activity)
+    linked_ids = {item[4] for item in sessions if item[4] is not None}
+    additional: dict[str, list[dict[str, Any]]] = {}
+    for activity in activities:
+        if activity["activity_id"] not in linked_ids:
+            additional.setdefault(activity["sport"], []).append(activity)
+    result = {}
+    for sport in sorted({*sports, *linked, *additional}):
+        result[sport] = {
+            **sports.get(sport, workout_counts()),
+            **{
+                name: {
+                    "sessions": len(group.get(sport, [])),
+                    "distance_m": recorded_total(group.get(sport, []), "distance_m"),
+                    "duration_s": recorded_total(group.get(sport, []), "duration_s"),
+                }
+                for name, group in (("according_to_plan", linked), ("additional", additional))
+            },
+        }
+    return {"by_sport": result, "source": "existing_workout_associations"}
+
+
 def activity_review(
     service: WorkoutManager,
     start: date,
@@ -181,29 +265,21 @@ def activity_review(
         recovery = review_recovery(store, service.cfg.timezone, recovery_day)
         complete = checked >= min(last, service.now()) and not store.meta("lookback_gap")
 
-        def summarize(items: list[dict[str, Any]], key: str) -> dict[str, Any]:
-            values = [item[key] for item in items if item[key] is not None]
-            return {
-                "recorded_sum": round(sum(values), 2) if values else None,
-                "measured": len(values),
-                "activities": len(items),
-            }
-
         return {
             "by_sport": {
                 sport: {
                     "sessions": len(items),
                     **{
-                        key: summarize(items, key)
+                        key: recorded_total(items, key)
                         for key in ("distance_m", "duration_s", "training_load")
                     },
                 }
                 for sport, items in by_sport.items()
             },
-            "total_duration_s": summarize(
+            "total_duration_s": recorded_total(
                 [item for item in activities if item["sport"] in SPORT_TARGETS], "duration_s"
             ),
-            "training_load": summarize(activities, "training_load"),
+            "training_load": recorded_total(activities, "training_load"),
             "running_friel_zones": asdict(distribution(intensity)),
             "recent_activities": activities[:activity_limit],
             "recovery": recovery,
@@ -339,12 +415,15 @@ def review_period(
         for item in local
         if item["state"] in {"choice", "planned", "unselected"}
     )
-    actual = activity_review(service, start, end, activity_limit=activity_limit)
+    actual = activity_review(service, start, end, activity_limit=None)
+    completion = adherence(remote, local, actual["recent_activities"], service.today())
+    actual["recent_activities"] = actual["recent_activities"][:activity_limit]
     review = {
         "start_date": first,
         "end_date": last,
         "planned": planned_volume(entries),
         "actual": actual,
+        "adherence": completion,
         "required_missed": sum(
             item["status"] == "missed" and item.get("role") != "optional" for item in remote
         ),

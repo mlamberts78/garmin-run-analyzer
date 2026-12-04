@@ -41,6 +41,13 @@ class AthleteProfile:
     min_zone_runs: int = 2
     threshold_bpm: int = 0
     threshold_from: date | None = None
+    weekly_km_range: tuple[float, float] | None = None
+
+    def distance_target(self) -> tuple[float, float] | None:
+        """Return the preferred weekly running distance range in kilometres, if any."""
+        if self.weekly_km_range is not None:
+            return self.weekly_km_range
+        return (self.weekly_km, self.weekly_km) if self.weekly_km else None
 
     @classmethod
     def load(cls) -> AthleteProfile:

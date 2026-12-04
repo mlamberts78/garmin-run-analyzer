@@ -6,13 +6,13 @@ from html import escape
 from itertools import pairwise
 from sqlite3 import Row
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from markdown_it import MarkdownIt
 
 from .config import AthleteProfile
-from .dashboard_language import language, language_url, translate
+from .dashboard_language import language, language_url, request_path, translate
 from .intelligence import Distribution, assess_distribution
 from .util import calendar_period_start, compact, iso_timestamp
 
@@ -238,6 +238,20 @@ def period_bounds(period: str | int, day: date) -> tuple[date, date]:
     raise ValueError("invalid_period")
 
 
+def period_label(period: str | int, start: date, stop: date) -> str:
+    """Name the selected period compactly, such as "Week 49 · 30 november – 6 december 2026"."""
+    end = stop - timedelta(days=1)
+    if period == "week":
+        return f"Week {start.isocalendar().week} · {display_range(start, end)}"
+    if period == "month":
+        return display_month(start)
+    if period == "year":
+        return str(start.year)
+    if start == end:
+        return f"{weekday_name(start).capitalize()} {display_date(start)}"
+    return display_range(start, end)
+
+
 def period_picker(
     path: str,
     period: str | int,
@@ -281,12 +295,13 @@ def period_picker(
 
         navigation = (
             link("Vorige", previous, available=previous is not None and period != "custom")
-            + link("Vandaag", None)
+            + f'<strong class="period-current">{period_label(period, start, stop)}</strong>'
             + link(
                 "Volgende",
                 next_day,
                 available=(allow_future or stop <= today) and period != "custom",
             )
+            + link("Vandaag", None)
         )
         parameter = "days" if isinstance(period, int) else "period"
         latest = "" if allow_future else f' max="{today.isoformat()}"'
@@ -302,8 +317,8 @@ def period_picker(
 <button class="secondary" type="submit">Tonen</button></form></div>'''
     extra = f'<div class="period-picker-actions">{actions}</div>' if actions else ""
     return f"""<section class="panel period-picker" aria-labelledby="period-picker-title">
-<h2 id="period-picker-title">Periode en datum kiezen</h2>
-<nav class="tabs" aria-label="Periode">{tabs}</nav>{line}{extra}</section>"""
+<h2 id="period-picker-title" class="visually-hidden">Periode en datum kiezen</h2>{line}
+<nav class="tabs" aria-label="Periode">{tabs}</nav>{extra}</section>"""
 
 
 def display_month(day: date) -> str:
@@ -318,20 +333,69 @@ def clock_time(value: str | None, zone: ZoneInfo) -> str:
     return f"{display_date(when.date())}, {when:%H:%M %Z}"
 
 
+COACHING_RELATIONS = {
+    "upcoming": "Komende week",
+    "month": "Maandupdate",
+    "previous": "Eerdere update",
+}
+
+
+def coaching_period(update: Row) -> str:
+    """Label the training period a coaching update applies to."""
+    start = date.fromisoformat(update["period_start"])
+    if update["period"] == "month":
+        return f"<strong>{display_month(start)}</strong>"
+    end = start + timedelta(days=6)
+    return (
+        f"<strong>Week {start.isocalendar().week}</strong> "
+        f'<span class="muted">{display_range(start, end)}</span>'
+    )
+
+
+def markdown_preview(markdown: str, budget: int = 360) -> tuple[str, str]:
+    """Split Markdown between top-level blocks so the first part stays within the budget."""
+    lines = markdown.splitlines(keepends=True)
+    starts = [
+        token.map[0]
+        for token in ANALYSIS_MARKDOWN.parse(markdown)
+        if token.level == 0 and token.map and token.nesting >= 0
+    ]
+    if len(markdown) <= budget or len(starts) < 2:
+        return markdown, ""
+    boundaries = [index for index in starts[1:] if len("".join(lines[:index])) <= budget]
+    cut = boundaries[-1] if boundaries else starts[1]
+    return "".join(lines[:cut]), "".join(lines[cut:])
+
+
 def coaching_update_panel(
-    update: Row | None, zone: ZoneInfo, *, calendar_link: bool = False
+    update: Row | None,
+    zone: ZoneInfo,
+    *,
+    calendar_link: bool = False,
+    relation: str = "",
+    compact: bool = False,
 ) -> str:
     if update is None:
         return ""
-    day = datetime.fromtimestamp(update["updated_at"], zone).date()
     link = ""
     if calendar_link:
         url = text(f"/planner?period={update['period']}&date={update['period_start']}")
-        link = f'<a href="{url}">Naar agenda</a>'
+        link = f'<a href="{url}">Volledige update in agenda</a>'
+    context = COACHING_RELATIONS.get(relation, "")
+    label = f'<span class="pill">{context}</span> ' if context else ""
+    updated = iso_timestamp(update["updated_at"])
+    head, rest = markdown_preview(update["markdown"]) if compact else (update["markdown"], "")
+    more = (
+        f'<details class="coaching-more"><summary>Volledige update tonen</summary>'
+        f'<div class="chatgpt-analysis-content" translate="no">{ANALYSIS_MARKDOWN.render(rest)}</div></details>'
+        if rest
+        else ""
+    )
     return f"""<section class="panel coaching-update">
 <div class="heading"><div><h2>Coachupdate</h2>
-<time class="muted" datetime="{iso_timestamp(update["updated_at"])}">{display_date(day)}</time></div>{link}</div>
-<div class="chatgpt-analysis-content" translate="no">{ANALYSIS_MARKDOWN.render(update["markdown"])}</div>
+<p class="coaching-period">{label}{coaching_period(update)}</p>
+<p class="muted chart-note">Bijgewerkt <time datetime="{updated}">{clock_time(updated, zone)}</time></p></div>{link}</div>
+<div class="chatgpt-analysis-content" translate="no">{ANALYSIS_MARKDOWN.render(head)}</div>{more}
 </section>"""
 
 
@@ -354,27 +418,34 @@ def activity_rate(speed: float | None, sport: str) -> str:
     return measure(speed * 3.6, "km/u", 1)
 
 
-def activity_metrics(sport: str, metrics: dict[str, Any]) -> list[str]:
-    """Return the available summary values for one stored activity, by sport."""
+def activity_measurements(sport: str, metrics: dict[str, Any]) -> list[tuple[str, str]]:
+    """Return the labelled summary values available for one stored activity, by sport."""
     seconds = metrics.get("timer_s")
     metres = metrics.get("distance_m")
     speed = metrics.get("speed_mps")
     if speed is None and seconds and metres:
         speed = metres / seconds
-    values = (
-        [duration(seconds) if seconds else "", distance(metres) if metres else ""]
-        if sport == "rowing"
-        else [distance(metres) if metres else "", duration(seconds) if seconds else ""]
-    )
-    heart = metrics.get("heart_rate_bpm")
+    items = [
+        ("Afstand", distance(metres) if metres else ""),
+        ("Duur", duration(seconds) if seconds else ""),
+    ]
+    if sport == "rowing":
+        items.reverse()
     if sport != "other":
-        values.append(activity_rate(speed, sport))
-    values.append(measure(heart, "bpm") if heart else "")
+        label = "Tempo" if sport in {"running", "walking", "hiking", "rowing"} else "Snelheid"
+        items.append((label, activity_rate(speed, sport)))
+    heart = metrics.get("heart_rate_bpm")
+    items.append(("Hartslag", measure(heart, "bpm") if heart else ""))
     if sport == "cycling":
-        values.append(measure(metrics.get("power_w"), "W"))
+        items.append(("Vermogen", measure(metrics.get("power_w"), "W")))
     elif sport == "rowing":
-        values.append(measure(metrics.get("stroke_rate_spm"), "spm"))
-    return [value for value in values if value and value != "—"]
+        items.append(("Slagfrequentie", measure(metrics.get("stroke_rate_spm"), "spm")))
+    return [(label, value) for label, value in items if value and value != "—"]
+
+
+def activity_metrics(sport: str, metrics: dict[str, Any]) -> list[str]:
+    """Return the available summary values for one stored activity, by sport."""
+    return [value for _, value in activity_measurements(sport, metrics)]
 
 
 def analysis_link(path: str) -> str:
@@ -382,6 +453,27 @@ def analysis_link(path: str) -> str:
         f' <a class="analysis-link" href="{path}#chatgpt-analysis" '
         'title="Opgeslagen ChatGPT-analyse openen">Analyse</a>'
     )
+
+
+PERIOD_PAGES = frozenset({"/", "/summary", "/performance", "/health"})
+
+
+def shared_period() -> str:
+    """Carry an explicitly selected period between pages that support the same periods."""
+    try:
+        route = urlsplit(request_path.get())
+        query = dict(parse_qsl(route.query))
+    except ValueError:
+        return ""
+    period, day = query.get("period", ""), query.get("date", "")
+    if route.path not in PERIOD_PAGES or period not in PERIOD_CHOICES:
+        return ""
+    try:
+        if date.fromisoformat(day).isoformat() != day:
+            return ""
+    except ValueError:
+        return ""
+    return "?" + urlencode({"period": period, "date": day})
 
 
 def layout(title: str, body: str, *, section: str = "") -> str:
@@ -404,8 +496,10 @@ def layout(title: str, body: str, *, section: str = "") -> str:
         "Gezondheidsarchief": "/health",
         "Status": "/status",
     }.get(title, "/activities")
+    carried = shared_period()
     links = "".join(
-        f'<a href="{href}"{" aria-current=page" if href == section else ""}>{name}</a>'
+        f'<a href="{text(href + carried if href in PERIOD_PAGES else href)}"'
+        f"{' aria-current=page' if href == section else ''}>{name}</a>"
         for href, name in navigation
     )
     selected = language.get()
@@ -544,11 +638,18 @@ def chart_series(
     )
 
 
-def kpi_strip(items: Iterable[tuple[str, str, str]]) -> str:
+def kpi_strip(items: Iterable[tuple[str, str, str | Sequence[str]]]) -> str:
+    """Render labelled values; a sequence of notes keeps each note separately translatable."""
+
+    def notes(note: str | Sequence[str]) -> str:
+        if isinstance(note, str):
+            return text(note)
+        return " · ".join(f"<span>{text(item)}</span>" for item in note)
+
     return (
         '<dl class="kpi-strip">'
         + "".join(
-            f"<div><dt>{text(label)}</dt><dd>{text(value)}</dd><small>{text(note)}</small></div>"
+            f"<div><dt>{text(label)}</dt><dd>{text(value)}</dd><small>{notes(note)}</small></div>"
             for label, value, note in items
         )
         + "</dl>"
