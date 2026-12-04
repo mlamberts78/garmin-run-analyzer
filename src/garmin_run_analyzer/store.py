@@ -193,6 +193,13 @@ MIGRATIONS = (
         PRIMARY KEY (period, period_start)
     );
     """,
+    """
+    CREATE TABLE IF NOT EXISTS activity_efforts (
+        activity_id INTEGER PRIMARY KEY,
+        version INTEGER NOT NULL,
+        efforts TEXT NOT NULL
+    );
+    """,
 )
 
 SUMMARY_ONLY = (
@@ -389,6 +396,22 @@ class Store:
             (start, end),
         ).fetchall()
 
+    def aerobic_activities(self, start: float, end: float) -> list[sqlite3.Row]:
+        """Other sports with their stored per-minute series and training analysis, newest first."""
+        return self.db.execute(
+            """SELECT o.id, o.kind, o.sport AS parent, o.started,
+                      json_patch(o.metrics, COALESCE(json_extract(o.payload, '$.metrics'), '{}')) AS metrics,
+                      json_extract(o.payload, '$.time_series.bins') AS bins,
+                      json_extract(o.payload, '$.time_series.bin_s') AS bin_s,
+                      json_extract(t.payload, '$.friel') AS friel,
+                      json_extract(t.payload, '$.interval_workout') AS interval_workout,
+                      json_extract(t.payload, '$.race') AS race
+               FROM other_activities AS o LEFT JOIN training_analysis AS t ON t.activity_id=o.id
+               WHERE o.started>=? AND o.started<?
+               ORDER BY o.started DESC, o.id DESC""",
+            (start, end),
+        ).fetchall()
+
     def previous_threshold(self, started: float) -> dict[str, Any] | None:
         row = self.db.execute(
             """SELECT json_extract(t.payload, '$.friel') AS threshold, a.started
@@ -563,6 +586,7 @@ class Store:
     def finish_activity(
         self, activity_id: int, payload: dict[str, Any], failure: tuple[str | None, str | None]
     ) -> None:
+        self.forget_efforts(activity_id)
         self.db.execute(
             """UPDATE other_activities SET payload=?, details=NULL, next_attempt=NULL,
                     import_stage=?, import_error=? WHERE id=?""",
@@ -582,11 +606,60 @@ class Store:
             for key, entry in payload["metrics"].items()
             if entry["value"] is not None
         }
+        self.forget_efforts(activity_id)
         self.db.execute(
             """UPDATE activities SET completed=?, payload=?, metrics=?, details=NULL, exported=0,
                       next_attempt=0, import_stage=?, import_error=? WHERE id=?""",
             (now, compact(payload), compact(metrics), *failure, activity_id),
         )
+
+    def forget_efforts(self, activity_id: int) -> None:
+        """A new or corrected recording invalidates the cached best efforts of the activity."""
+        self.db.execute("DELETE FROM activity_efforts WHERE activity_id=?", (activity_id,))
+
+    def pending_efforts(self, version: int, limit: int) -> list[sqlite3.Row]:
+        """Recordings without current best efforts, newest first."""
+        return self.db.execute(
+            """SELECT * FROM (
+                   SELECT id, kind, NULL AS parent, 1 AS is_run, started,
+                          json_extract(payload, '$.time_series.bins') AS bins,
+                          json_extract(payload, '$.time_series.bin_s') AS bin_s
+                   FROM activities WHERE kind!='pruned' AND payload IS NOT NULL
+                   UNION ALL
+                   SELECT id, kind, sport, 0, started,
+                          json_extract(payload, '$.time_series.bins'),
+                          json_extract(payload, '$.time_series.bin_s')
+                   FROM other_activities WHERE payload IS NOT NULL
+               ) AS sessions LEFT JOIN activity_efforts AS e ON e.activity_id=sessions.id
+               WHERE sessions.bins IS NOT NULL AND (e.version IS NULL OR e.version!=?)
+               ORDER BY sessions.started DESC, sessions.id DESC LIMIT ?""",
+            (version, limit),
+        ).fetchall()
+
+    def save_efforts(self, activity_id: int, version: int, efforts: dict[str, Any]) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO activity_efforts VALUES (?,?,?)",
+            (activity_id, version, compact(efforts)),
+        )
+
+    def record_rows(self) -> list[sqlite3.Row]:
+        """Every stored activity with summary metrics and cached best efforts, without series."""
+        return self.db.execute(
+            """SELECT sessions.*, json_extract(t.payload, '$.race') AS race,
+                      e.efforts, e.version AS efforts_version
+               FROM (
+                   SELECT id, kind, NULL AS parent, 1 AS is_run, started, metrics,
+                          json_type(payload, '$.time_series.bins') IS NOT NULL AS has_series
+                   FROM activities WHERE kind!='pruned'
+                   UNION ALL
+                   SELECT id, kind, sport, 0, started,
+                          json_patch(metrics, COALESCE(json_extract(payload, '$.metrics'), '{}')),
+                          json_type(payload, '$.time_series.bins') IS NOT NULL
+                   FROM other_activities
+               ) AS sessions
+               LEFT JOIN training_analysis AS t ON t.activity_id=sessions.id
+               LEFT JOIN activity_efforts AS e ON e.activity_id=sessions.id"""
+        ).fetchall()
 
     def export_pending(self) -> int:
         self.exports.mkdir(mode=0o700, exist_ok=True)
@@ -886,6 +959,11 @@ class Store:
             self.db.execute(
                 """DELETE FROM training_analysis WHERE activity_id NOT IN (
                        SELECT id FROM activities WHERE kind!='pruned'
+                       UNION ALL SELECT id FROM other_activities)"""
+            )
+            self.db.execute(
+                """DELETE FROM activity_efforts WHERE activity_id NOT IN (
+                       SELECT id FROM activities WHERE kind!='pruned' AND payload IS NOT NULL
                        UNION ALL SELECT id FROM other_activities)"""
             )
 

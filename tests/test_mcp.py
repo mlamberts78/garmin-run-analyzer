@@ -332,6 +332,7 @@ def test_streamable_http_requires_token_and_exposes_activity_analysis_tools(tmp_
                     "list_recent_runs",
                     "list_recent_activities",
                     "get_run",
+                    "get_performance_history",
                     "save_activity_analysis",
                     "get_activity_analysis",
                     "save_coaching_update",

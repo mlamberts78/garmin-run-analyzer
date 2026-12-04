@@ -523,7 +523,7 @@ for (const [chart, data] of healthCharts) {
   }
 
   function readingLabel(value) {
-    if (unit === "min/km") return `${clockLabel(value)} /km`;
+    if (unit.startsWith("min/")) return `${clockLabel(value)} /${unit.slice(4)}`;
     if (unit === "h") {
       const minutes = Math.round(value * 60);
       return `${Math.floor(minutes / 60)} ${ui("u", "h")} ${String(minutes % 60).padStart(2, "0")} min`;
@@ -573,7 +573,7 @@ for (const [chart, data] of healthCharts) {
     });
     for (const tick of readings.length ? new Set([low, ...middle, high]) : []) {
       const format = middle.includes(tick) ? rounded : number;
-      context.fillText(unit === "min/km" ? clockLabel(tick) : format.format(tick), left - 5, y(tick) + 4);
+      context.fillText(unit.startsWith("min/") ? clockLabel(tick) : format.format(tick), left - 5, y(tick) + 4);
       context.beginPath();
       context.moveTo(left, y(tick));
       context.lineTo(right, y(tick));

@@ -12,8 +12,8 @@ from datetime import UTC, date, datetime, timedelta
 
 from garmin_run_analyzer.config import Config
 from garmin_run_analyzer.fit import FitRun
-from garmin_run_analyzer.garmin import Run
-from garmin_run_analyzer.payload import build
+from garmin_run_analyzer.garmin import Activity, Run
+from garmin_run_analyzer.payload import build, build_activity
 from garmin_run_analyzer.store import open_store
 from garmin_run_analyzer.training import friel_floors, time_in_zones
 
@@ -33,6 +33,10 @@ class Plan:
     climb_per_km: float = 8.0
     interval_workout: bool = False
     seed: int = 0
+    power_per_speed: float = 70.0
+    stroke_rate: float | None = None
+    cadence: float | None = None
+    coasting: float = 0.0  # Share of samples without pedalling and with zero power.
 
 
 def recording(plan: Plan, start: datetime) -> FitRun:
@@ -62,7 +66,16 @@ def recording(plan: Plan, start: datetime) -> FitRun:
         if plan.heart_rate_gap and plan.heart_rate_gap[0] <= moving < plan.heart_rate_gap[1]:
             del sample["heart_rate_bpm"]
         if plan.power:
-            sample["power_w"] = round(value * 70 + rng.uniform(-4, 4))
+            coasting = rng.random() < plan.coasting
+            sample["power_w"] = (
+                0 if coasting else round(value * plan.power_per_speed + rng.uniform(-4, 4))
+            )
+        if plan.stroke_rate:
+            sample["stroke_rate_spm"] = round(plan.stroke_rate + rng.uniform(-1, 1))
+        if plan.cadence:
+            sample["cycling_cadence_rpm"] = (
+                0 if plan.power and sample["power_w"] == 0 else plan.cadence
+            )
         records.append((begin + elapsed, sample))
         distance += value * 2
         elapsed += 2
@@ -109,6 +122,47 @@ def store_run(config: Config, identifier: int, start: datetime, plan: Plan) -> N
                 "race": False,
             },
         )
+
+
+def store_activity(
+    config: Config, identifier: int, start: datetime, plan: Plan, *, ftp: float | None = None
+) -> None:
+    """Store a cycling or rowing activity through the regular activity payload builder."""
+    fit = recording(plan, start)
+    summary = {**fit.summary, **({"ftp_w": ftp} if ftp else {})}
+    activity = Activity(identifier, plan.kind, start, summary)
+    payload = build_activity(activity, {}, fit, config.bin_seconds, [])
+    with open_store(config.data, write=True) as store, store.db:
+        store.discover_activity(activity, start.timestamp())
+        store.finish_activity(activity.id, payload, (None, None))
+        store.save_training_analysis(
+            activity.id,
+            start.timestamp(),
+            {"interval_workout": plan.interval_workout, "workouts": [], "race": False},
+        )
+
+
+def ride(minutes: int, watts: float, heart: float, **extra) -> Plan:
+    speed = extra.pop("speed", 8.0)
+    return Plan(
+        [(minutes * 60, speed, heart)],
+        kind=extra.pop("kind", "road_biking"),
+        power_per_speed=watts / speed,
+        cadence=88,
+        coasting=extra.pop("coasting", 0.05),
+        **extra,
+    )
+
+
+def row(minutes: int, speed: float, heart: float, **extra) -> Plan:
+    return Plan(
+        [(minutes * 60, speed, heart)],
+        kind=extra.pop("kind", "indoor_rowing"),
+        power_per_speed=extra.pop("power_per_speed", 45.0),
+        stroke_rate=extra.pop("stroke_rate", 22),
+        climb_per_km=0,
+        **extra,
+    )
 
 
 def easy(minutes: int, speed: float, heart: float, **extra) -> Plan:

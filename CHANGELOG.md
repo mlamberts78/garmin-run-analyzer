@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add cycling and rowing development and personal records to the Performance page and MCP, with Garmin Connect records synchronised daily and best efforts calculated from stored minute data.
 - Base aerobic efficiency on one steady aerobic segment per run, compare runs with the period's median heart rate and pace, and show observation counts, a rolling median and a robust trend on the website and in the coaching context.
 - Show the coach update for the current training period, today's completed activities, the latest activity of any sport and multisport progress that keeps required workouts apart from optional and additional training. Use saved training preferences as weekly targets, group activity measurements, and simplify the period picker and health overview.
 - Filter activities and training periods by a sport from the stored history and show only the figures that apply to it.

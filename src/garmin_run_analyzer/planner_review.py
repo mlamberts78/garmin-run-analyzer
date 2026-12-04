@@ -13,6 +13,7 @@ from .intelligence import aerobic_sample, classify, distribution, running_surfac
 from .planner_events import event_context
 from .planner_preferences import rule_for_day
 from .planner_reconciliation import reconciliation_status
+from .records import compact_overview
 from .sports import stored_sport
 from .store import Store, open_store
 from .util import iso_timestamp
@@ -483,11 +484,13 @@ def coaching_context(
     )
     reference = None
     efficiency: dict[str, Any] = {}
+    multisport: dict[str, Any] = {}
     if (service.cfg.data / "analyzer.sqlite3").is_file():
         with open_store(service.cfg.data) as store:
             efficiency = aerobic_summary(
                 period_rows(store, service.zone, when - timedelta(days=89), when), service.zone
             )
+            multisport = compact_overview(store, service.zone, when - timedelta(days=89), when)
             first = monday - timedelta(weeks=service.cfg.athlete.volume_weeks)
             runs = store.completed_metrics(
                 datetime.combine(first, time.min, service.zone).timestamp(),
@@ -616,6 +619,9 @@ def coaching_context(
             },
             "by_surface": efficiency,
         },
+        # Cycling and rowing development and all-time records per sport; details are available
+        # with get_performance_history.
+        "performance_and_records": multisport,
         "recent": recent,
         "recent_history_days": history_days,
         "calendar": calendar,

@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 from . import workout_web
-from .aerobic import aerobic_efficiency, rolling_median
+from .aerobic import ENVIRONMENTS, environment, performance, period_rows, rolling_median
 from .calendar_feed import CalendarFeed
 from .config import AppError, AthleteProfile, Config
 from .dashboard_language import (
@@ -55,6 +55,7 @@ from .intelligence import (
 )
 from .normalize import pace
 from .planner_preferences import training_profile
+from .records import EFFORTS_VERSION, garmin_records, personal_records, record_sport
 from .sports import INDOOR_TYPES, stored_sport
 from .store import Store, open_store
 from .training import FRIEL_ZONE_LABELS
@@ -2801,52 +2802,72 @@ def aerobic_value(metric: str, value: float) -> str:
     return measure(value, "W" if metric == "power" else "bpm")
 
 
+def observation_chart(
+    values: list[tuple[date, float]],
+    trend_report: dict[str, Any],
+    dates: list[date],
+    title: str,
+    unit: str,
+    note: str,
+    digits: int,
+    noun: str,
+) -> str:
+    """Individual observations as points with a rolling median when a trend can be assessed."""
+    by_day: dict[date, list[float]] = {}
+    for day, value in values:
+        by_day.setdefault(day, []).append(value)
+    points = [round(median(by_day[day]), digits) if day in by_day else None for day in dates]
+    # Without a reliable trend assessment only the measured activities are shown.
+    trend = (
+        [
+            round(value, digits + 1) if value is not None else None
+            for value in rolling_median(values, dates)
+        ]
+        if trend_report["status"] != "insufficient"
+        else []
+    )
+    chart = chart_series(
+        title,
+        unit,
+        dates,
+        points,
+        overlays=[trend] if any(value is not None for value in trend) else [],
+        overlay_labels=["Trend (lopende mediaan)"],
+        scatter=True,
+    )
+    if not chart:
+        return ""
+    status = AEROBIC_STATUS[trend_report["status"]]
+    return (
+        f'<div>{chart}<p class="muted chart-note">'
+        f"<span>{len(values)} {noun}</span> · <span>{note}</span> · <span>Trend: {status}</span></p></div>"
+    )
+
+
 def aerobic_section(report: dict[str, Any], dates: list[date]) -> str:
     """Aerobic efficiency charts with individual observations, a rolling median and counts."""
     counts, trends, basis = report["counts"], report["trends"], report["comparison_basis"]
     heart, pace_basis = basis["heart_rate_bpm"], basis["pace_s_per_km"]
-    charts = []
-    for metric, title, unit, note, digits in (
-        ("pace", "Tempo bij vergelijkbare hartslag", "min/km", "lager is sneller", 0),
-        ("heart_rate", "Hartslag bij vergelijkbaar tempo", "bpm", "lager is efficiënter", 0),
-        (
-            "power",
-            "Vermogen bij vergelijkbaar tempo",
-            "W",
-            "gemeten belasting, geen efficiëntie",
-            0,
-        ),
-        ("decoupling", "Aerobe ontkoppeling", "%", "lager is beter vol te houden", 1),
-    ):
-        values = report["series"][metric]
-        by_day: dict[date, list[float]] = {}
-        for day, value in values:
-            by_day.setdefault(day, []).append(value)
-        points = [round(median(by_day[day]), digits) if day in by_day else None for day in dates]
-        # Without a reliable trend assessment only the measured runs are shown.
-        trend = (
-            [
-                round(value, digits + 1) if value is not None else None
-                for value in rolling_median(values, dates)
-            ]
-            if trends[metric]["status"] != "insufficient"
-            else []
+    charts = [
+        chart
+        for metric, title, unit, note, digits in (
+            ("pace", "Tempo bij vergelijkbare hartslag", "min/km", "lager is sneller", 0),
+            ("heart_rate", "Hartslag bij vergelijkbaar tempo", "bpm", "lager is efficiënter", 0),
+            (
+                "power",
+                "Vermogen bij vergelijkbaar tempo",
+                "W",
+                "gemeten belasting, geen efficiëntie",
+                0,
+            ),
+            ("decoupling", "Aerobe ontkoppeling", "%", "lager is beter vol te houden", 1),
         )
-        chart = chart_series(
-            title,
-            unit,
-            dates,
-            points,
-            overlays=[trend] if any(value is not None for value in trend) else [],
-            overlay_labels=["Trend (lopende mediaan)"],
-            scatter=True,
-        )
-        if chart:
-            status = AEROBIC_STATUS[trends[metric]["status"]]
-            charts.append(
-                f'<div>{chart}<p class="muted chart-note">'
-                f"<span>{len(values)} lopen</span> · <span>{note}</span> · <span>Trend: {status}</span></p></div>"
+        if (
+            chart := observation_chart(
+                report["series"][metric], trends[metric], dates, title, unit, note, digits, "lopen"
             )
+        )
+    ]
     status = AEROBIC_STATUS[report["assessment"]]
     lines = []
     for metric, label in (
@@ -2903,7 +2924,199 @@ def aerobic_section(report: dict[str, Any], dates: list[date]) -> str:
 </details></section>"""
 
 
-def performance_view(config: Config, period: str | int, selected: date, surface: str) -> str:
+PERFORMANCE_SPORTS = {"running": "Hardlopen", "cycling": "Fietsen", "rowing": "Roeien"}
+ENVIRONMENT_LABELS = {
+    "running": (("outdoor", "Buiten"), ("indoor", "Indoor en virtueel"), ("trail", "Trail")),
+    "cycling": (
+        ("outdoor", "Weg en gravel"),
+        ("mountain", "Mountainbike en veld"),
+        ("indoor", "Indoor en virtueel"),
+    ),
+    "rowing": (("indoor", "Roeimachine"), ("outdoor", "Op het water")),
+}
+SPORT_CHARTS = {
+    "cycling": (
+        ("power_at_heart_rate", "Vermogen bij vergelijkbare hartslag", "W", "hoger is beter", 0),
+        (
+            "heart_rate_at_power",
+            "Hartslag bij vergelijkbaar vermogen",
+            "bpm",
+            "lager is efficiënter",
+            0,
+        ),
+        ("decoupling", "Aerobe ontkoppeling", "%", "lager is beter vol te houden", 1),
+    ),
+    "rowing": (
+        ("power_at_heart_rate", "Vermogen bij vergelijkbare hartslag", "W", "hoger is beter", 0),
+        (
+            "heart_rate_at_power",
+            "Hartslag bij vergelijkbaar vermogen",
+            "bpm",
+            "lager is efficiënter",
+            0,
+        ),
+        (
+            "pace_at_heart_rate",
+            "Tempo bij vergelijkbare hartslag",
+            "min/500 m",
+            "lager is sneller",
+            0,
+        ),
+        (
+            "heart_rate_at_pace",
+            "Hartslag bij vergelijkbaar tempo",
+            "bpm",
+            "lager is efficiënter",
+            0,
+        ),
+        (
+            "pace_at_stroke_rate",
+            "Tempo bij vergelijkbare slagfrequentie",
+            "min/500 m",
+            "lager is sneller",
+            0,
+        ),
+        ("decoupling", "Aerobe ontkoppeling", "%", "lager is beter vol te houden", 1),
+    ),
+}
+RECORD_SOURCES = {
+    "garmin_record": "Garmin-record",
+    "race_result": "Wedstrijd",
+    "best_effort": "Berekend uit activiteit",
+    "garmin_summary": "Garmin-activiteit",
+}
+
+
+def sport_value(metric: str, value: float) -> str:
+    if metric.startswith("pace"):
+        return f"{duration(value)} /500 m"
+    if metric == "decoupling":
+        return measure(value, "%", 1)
+    return measure(value, "bpm" if metric.startswith("heart_rate") else "W")
+
+
+def sport_section(report: dict[str, Any], dates: list[date], sport: str, extra: str = "") -> str:
+    """Cycling or rowing development with the same charts and trend rules as running."""
+    trends, counts, basis = report["trends"], report["counts"], report["comparison_basis"]
+    charts = "".join(
+        observation_chart(
+            report["series"][metric],
+            trends[metric],
+            dates,
+            title,
+            unit,
+            note,
+            digits,
+            "activiteiten",
+        )
+        for metric, title, unit, note, digits in SPORT_CHARTS[sport]
+        if metric in report["series"]
+    )
+    lines = "".join(
+        f"<li>{text(title)}: {sport_value(metric, trends[metric]['earlier']['median'])} → "
+        f"{sport_value(metric, trends[metric]['recent']['median'])}</li>"
+        for metric, title, *_ in SPORT_CHARTS[sport]
+        if metric in trends
+        and metric != "decoupling"
+        and trends[metric]["status"] != "insufficient"
+    )
+    compared = [
+        f"{basis['heart_rate_bpm']} bpm" if basis.get("heart_rate_bpm") else "",
+        f"{basis['power_w']} W" if basis.get("power_w") else "",
+        f"{duration(basis['pace_s_per_500_m'])} /500 m" if basis.get("pace_s_per_500_m") else "",
+        f"{basis['stroke_rate_spm']} spm" if basis.get("stroke_rate_spm") else "",
+    ]
+    exclusions = "".join(
+        f"<li>{AEROBIC_EXCLUSIONS[reason]}: {count}</li>"
+        for reason, count in sorted(report["exclusions"].items(), key=lambda item: -item[1])
+    )
+    metric_counts = "".join(
+        f"<li>{text(title)}: {counts[metric]}</li>"
+        for metric, title, *_ in SPORT_CHARTS[sport]
+        if metric in counts
+    )
+    source = (
+        "<p>De roeimachine of app die de meting vastlegde is niet bekend. Afstand, tempo en vermogen kunnen per machine verschillen; vergelijk daarom bij voorkeur sessies op dezelfde machine.</p>"
+        if sport == "rowing"
+        else "<p>Snelheid buiten wordt niet vergeleken, omdat terrein, wind en verkeer die sterk bepalen. Elektrisch ondersteunde ritten tellen niet mee.</p>"
+    )
+    return f"""<section class="panel"><h2>Prestatieontwikkeling</h2>
+<p class="insight">Trend: {AEROBIC_STATUS[report["assessment"]]}</p>
+<p>{counts["eligible_efficiency_activities"]} vergelijkbare activiteiten{" · vergeleken bij " + " · ".join(part for part in compared if part) if any(compared) else ""}</p>
+{f'<ul class="aerobic-changes">{lines}</ul>' if lines else ""}
+<div class="health-charts">{charts}{extra}</div>{'<p class="muted">Nog geen vergelijkbare activiteiten in deze periode.</p>' if not charts and not extra else ""}
+<details><summary>Hoe de vergelijking werkt</summary>
+<p>Activiteiten beoordeeld: {counts["activities_evaluated"]} · geschikt: {counts["eligible_efficiency_activities"]}</p>
+<ul>{metric_counts}</ul>{f"<p>Niet meegeteld:</p><ul>{exclusions}</ul>" if exclusions else ""}
+<p>Per activiteit telt het eerste constante deel van 15 tot 30 minuten na de eerste 6 minuten, met hetzelfde trendcriterium als bij hardlopen. Vermogen en hartslag worden vergeleken met de mediane waarden van de periode (±7 bpm of ±10% vermogen). Ontkoppeling gebruikt alleen ononderbroken, constante delen van minstens 40 minuten.</p>{source}
+</details></section>"""
+
+
+def record_value(key: str, value: float) -> str:
+    if key.startswith("distance_in") or key == "longest_distance":
+        return distance(value)
+    if key.startswith("distance_") or key == "longest_duration":
+        return duration(value)
+    if key == "elevation_gain":
+        return measure(value, "m")
+    return measure(value, "W")
+
+
+def record_cell(key: str, item: dict[str, Any] | None) -> str:
+    if not item:
+        return "—"
+    value = record_value(key, item["value"])
+    if item.get("activity_id") and item.get("linked", True) and item.get("date"):
+        path = f"/{'runs' if item['running'] else 'activities'}/{item['activity_id']}"
+        return f'<a href="{path}">{value}</a> <span class="muted">· {display_date(date.fromisoformat(item["date"]))}</span>'
+    return value
+
+
+def records_section(records: dict[str, Any]) -> str:
+    """Compact all-time and selected-period records with their source."""
+    rows = []
+    for entry in records["records"]:
+        best = entry["all_time"]
+        source = RECORD_SOURCES[best["source"]]
+        calculated = entry.get("calculated")
+        if calculated and (
+            calculated["value"] < best["value"]
+            if entry["lower_is_better"]
+            else calculated["value"] > best["value"]
+        ):
+            source += f" · berekend {record_value(entry['key'], calculated['value'])}"
+        rows.append(
+            (
+                text(entry["label"]),
+                record_cell(entry["key"], best),
+                record_cell(entry["key"], entry.get("period")),
+                text(source),
+            )
+        )
+    since = records.get("history_since")
+    pending = records.get("pending_calculations")
+    notes = []
+    if since:
+        notes.append(
+            f"Gebaseerd op de geïmporteerde historie vanaf {display_date(date.fromisoformat(since))}."
+        )
+    if pending:
+        notes.append(f"Records voor {pending} activiteiten worden nog berekend.")
+    body = (
+        table(("Record", "Beste ooit", "In gekozen periode", "Bron"), rows)
+        if rows
+        else '<p class="muted">Nog geen records voor deze sport en omgeving.</p>'
+    )
+    return f"""<section class="panel"><h2>Persoonlijke records</h2>{body}
+<p class="muted chart-note">{" ".join(f"<span>{text(note)}</span>" for note in notes)}</p>
+<details><summary>Hoe records worden bepaald</summary>
+<p>Garmin-records komen uit Garmin Connect en gaan altijd voor. Overige records worden berekend uit de opgeslagen minuutgegevens van aaneengesloten delen zonder pauze van minstens 5 minuten; kortere afstanden zoals 1 km zijn daarmee niet betrouwbaar te bepalen. Een wedstrijd telt als wedstrijdresultaat wanneer de gemeten afstand binnen 1,5% van de standaardafstand ligt. Langste afstand, duur, hoogtemeters en FTP komen uit de Garmin-samenvatting van de activiteit. Records zijn historische referenties, geen maat voor je huidige vorm.</p>
+</details></section>"""
+
+
+def performance_view(
+    config: Config, period: str | int, selected: date, surface: str, sport: str = "running"
+) -> str:
     zone = ZoneInfo(config.timezone)
     now = utcnow().astimezone(zone)
     today = now.date()
@@ -2914,16 +3127,87 @@ def performance_view(config: Config, period: str | int, selected: date, surface:
     local_start = datetime.combine(start, time.min, zone)
     rows: list[sqlite3.Row] = []
     aerobic_rows: list[sqlite3.Row] = []
+    record_rows: list[sqlite3.Row] = []
+    garmin: dict[str, Any] = {}
     daily: dict[date, dict[str, Any]] = {}
     if (config.data / "analyzer.sqlite3").is_file():
         with open_store(config.data) as store:
-            rows = store.activities_between(local_start.timestamp(), cutoff.timestamp())
-            aerobic_rows = store.aerobic_runs(local_start.timestamp(), cutoff.timestamp())
-            daily = health_days(read_health_cache(store, config.timezone, start, end))
-    runs = [row for row in rows if row["is_run"] and running_surface(row["kind"]) == surface]
+            if sport == "running":
+                rows = store.activities_between(local_start.timestamp(), cutoff.timestamp())
+                daily = health_days(read_health_cache(store, config.timezone, start, end))
+            aerobic_rows = period_rows(store, zone, start, end, sport)
+            record_rows = store.record_rows()
+            garmin = garmin_records(store)
     dates = list(calendar_days(start, end))
-    report = aerobic_efficiency(aerobic_rows, zone, surface)
-    efficiency_view = aerobic_section(report, dates)
+    records = personal_records(record_rows, zone, sport, surface, start, end, garmin)
+    present = {record_sport(row) for row in record_rows} | {sport}
+    sports = select_options(
+        ((key, label) for key, label in PERFORMANCE_SPORTS.items() if key in present), sport
+    )
+    surfaces = select_options(ENVIRONMENT_LABELS[sport], surface)
+    controls = period_picker(
+        "/performance",
+        period,
+        selected,
+        today,
+        (start, stop),
+        filters={"sport": "" if sport == "running" else sport, "surface": surface},
+        fields={
+            "sport": f'<label>Sport <select name="sport">{sports}</select></label>',
+            "surface": f'<label>Omgeving <select name="surface">{surfaces}</select></label>',
+        },
+    )
+    report = performance(aerobic_rows, zone, sport, surface)
+    if sport != "running":
+        extra = ""
+        if sport == "cycling":
+            ftp: dict[date, float] = {}
+            for row in reversed(aerobic_rows):
+                if environment("cycling", row["kind"]) != surface:
+                    continue
+                if (value := json.loads(row["metrics"] or "{}").get("ftp_w")) is not None:
+                    ftp[datetime.fromtimestamp(row["started"], zone).date()] = value
+            best: dict[date, float] = {}
+            for row in record_rows:
+                day = datetime.fromtimestamp(row["started"], zone).date()
+                if (
+                    start <= day <= end
+                    and record_sport(row) == "cycling"
+                    and environment("cycling", row["kind"]) == surface
+                    and row["efforts_version"] == EFFORTS_VERSION
+                    and (watts := json.loads(row["efforts"]).get("power_w", {}).get("1200"))
+                ):
+                    best[day] = max(watts, best.get(day, 0))
+            if ftp:
+                values = list(ftp.values())
+                chart = chart_series(
+                    "Vastgelegde FTP", "W", dates, [ftp.get(day) for day in dates], scatter=True
+                )
+                extra += (
+                    f'<div>{chart}<p class="muted chart-note"><span>{len(ftp)} ritten</span> · '
+                    f"<span>{measure(values[0], 'W')} → {measure(values[-1], 'W')}</span> · "
+                    "<span>FTP zoals Garmin die bij de rit vastlegde</span></p></div>"
+                )
+            if best:
+                chart = chart_series(
+                    "Beste 20 minuten vermogen per rit",
+                    "W",
+                    dates,
+                    [round(best[day]) if day in best else None for day in dates],
+                    scatter=True,
+                )
+                extra += (
+                    f'<div>{chart}<p class="muted chart-note"><span>{len(best)} ritten</span> · '
+                    "<span>alleen aaneengesloten vermogensmetingen</span> · "
+                    "<span>hangt af van de inspanning van de rit</span></p></div>"
+                )
+        return layout(
+            "Prestaties",
+            f"""<div class="heading page-intro"><div><h1>Prestaties</h1><p class="muted"><span>{text(PERFORMANCE_SPORTS[sport])}</span> · <span>{text(period_title(period, start, stop))}</span></p></div></div>{controls}
+{sport_section(report, dates, sport, extra)}{records_section(records)}""",
+        )
+    runs = [row for row in rows if row["is_run"] and running_surface(row["kind"]) == surface]
+    efficiency_view = aerobic_section(report, dates) + records_section(records)
     thresholds: dict[date, float] = {}
     threshold_pace: dict[date, float] = {}
     threshold_power: dict[date, float] = {}
@@ -2972,18 +3256,6 @@ def performance_view(config: Config, period: str | int, selected: date, surface:
                 "Langste loop per dag", "km", dates, [distances.get(day) for day in dates]
             ),
         )
-    )
-    surfaces = select_options(
-        (("outdoor", "Buiten"), ("indoor", "Indoor en virtueel"), ("trail", "Trail")), surface
-    )
-    controls = period_picker(
-        "/performance",
-        period,
-        selected,
-        today,
-        (start, stop),
-        filters={"surface": surface},
-        fields={"surface": f'<label>Omgeving <select name="surface">{surfaces}</select></label>'},
     )
     trends = weekly_charts(
         runs, min(now, period_end - timedelta(microseconds=1)), start, ongoing=stop > today
@@ -4430,14 +4702,18 @@ class Handler(BaseHTTPRequestHandler):
                 query = parse_qs(route.query)
                 today = self.summary_today()
                 day_value = query.get("date", [today.isoformat()])[0]
-                surface = query.get("surface", ["outdoor"])[0]
+                sport = query.get("sport", ["running"])[0]
+                surface = query.get("surface", [""])[0]
                 try:
                     performance_day = date.fromisoformat(day_value)
-                    if (
-                        performance_day.isoformat() != day_value
-                        or performance_day > today
-                        or surface not in {"outdoor", "indoor", "trail"}
-                    ):
+                    if sport not in ENVIRONMENTS:
+                        raise ValueError("invalid_performance_sport")
+                    if surface not in ENVIRONMENTS[sport]:
+                        if surface and "sport" not in query:
+                            raise ValueError("invalid_performance_view")
+                        # Switching sport keeps a previous environment; use the sport's default.
+                        surface = ENVIRONMENTS[sport][0]
+                    if performance_day.isoformat() != day_value or performance_day > today:
                         raise ValueError("invalid_performance_view")
                     performance_period: str | int = query.get("period", ["rolling90"])[0]
                     if "days" in query and "period" not in query:
@@ -4457,7 +4733,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.reply(
                     performance_view(
-                        self.server.config, performance_period, performance_day, surface
+                        self.server.config, performance_period, performance_day, surface, sport
                     )
                 )
             elif route.path == "/compare":

@@ -14,7 +14,7 @@ The screenshots use synthetic data. [Dutch dashboard](docs/screenshots/dashboard
 | --- | --- |
 | **Dashboard** | Review today's planned and completed training, the coach update for the current week, recovery signals, the latest activity of any sport, and planned-versus-completed progress per sport. |
 | **Activities** | Filter by sport and open a run, ride, row, walk, or hike. Inspect recorded laps, charts, and sport-specific measurements such as cycling cadence or rowing pace per 500 m. Running reports can also be downloaded as JSON. |
-| **Training** and **Performance** | Compare days, weeks, and months by volume, duration, Garmin training load and training effect. Review available heart-rate zone time and running performance trends. |
+| **Training** and **Performance** | Compare days, weeks, and months by volume, duration, Garmin training load and training effect. Review heart-rate zone time, running, cycling and rowing efficiency trends, recorded FTP, and personal records from Garmin Connect and calculated best efforts. |
 | **Health** | Browse daily, weekly, monthly, and archived measurements. Open a metric to see its history, including available sleep, HRV, resting heart rate, and body composition. |
 | **Calendar** | With the workout integration enabled, see completed activities, plan sessions, view Garmin events, and open saved analyses. |
 | **System** | See what has synced, check import progress and tunnel status, and request a historical import. |

@@ -20,6 +20,7 @@ from .normalize import Metrics
 from .payload import build, build_activity, validate_activity
 from .planner_events import refresh_events
 from .planner_reconciliation import reconcile
+from .records import EFFORTS_VERSION, efforts, refresh_garmin_records
 from .sports import INDOOR_TYPES, activity_sport, stored_sport
 from .store import Store
 from .training import (
@@ -60,6 +61,9 @@ ARCHIVE_YEARS = 3
 ARCHIVE_ACTIVITY_DAYS = 90
 ARCHIVE_HEALTH_DAYS = 30
 ARCHIVE_STEP_SECONDS = 2
+PERSONAL_RECORDS_REFRESH_S = 86400
+PERSONAL_RECORDS_RETRY_S = 3600
+EFFORT_BATCH = 200  # Best efforts need no Garmin request; the batch only bounds one cycle.
 ARCHIVE_STOP_ERRORS = {"garmin_http_401", "garmin_token_expired", "missing_garmin_api_key"}
 # Garmin failures that stop every further analysis request until the shared backoff or next poll.
 ANALYSIS_BLOCKERS = {"garmin_http_401", "garmin_http_429", *ARCHIVE_STOP_ERRORS}
@@ -944,6 +948,16 @@ class Worker:
             self.store.garmin_retry_at(), self.clock().timestamp() + ARCHIVE_STEP_SECONDS
         )
 
+    def update_efforts(self, limit: int = EFFORT_BATCH) -> int:
+        """Cache best efforts for new or corrected recordings; no Garmin request is needed."""
+        rows = self.store.pending_efforts(EFFORTS_VERSION, limit)
+        with self.store.db:
+            for row in rows:
+                sport = activity_sport(row["kind"], bool(row["is_run"]), parent=row["parent"])
+                found = efforts(json.loads(row["bins"] or "[]"), int(row["bin_s"] or 0), sport)
+                self.store.save_efforts(row["id"], EFFORTS_VERSION, found)
+        return len(rows)
+
     def once(self) -> bool:
         now = self.clock()
         listed = self.poll_for_sync(now, scheduled=True) is True
@@ -962,11 +976,25 @@ class Worker:
         self.process_training_request()
         self.process_archive()
         self.backfill_analyses()
+        self.update_efforts()
         if self.cfg.workouts.enabled and not self.cfg.workouts.error:
             self.refresh_planner()
         if self.cfg.retain:
             self.store.prune(now.timestamp() - self.cfg.retain * 86400)
         return listed and imported and history_ok
+
+    def personal_records_due(self, service: WorkoutManager) -> bool:
+        """Daily, and soon after an activity newer than the last synchronisation."""
+        attempt = float(service.meta("personal_records_attempt") or 0)
+        elapsed = service.now() - attempt
+        if elapsed >= PERSONAL_RECORDS_REFRESH_S:
+            return True
+        latest = service.rows(
+            """SELECT max(started) FROM (SELECT started FROM activities WHERE kind!='pruned'
+               UNION ALL SELECT started FROM other_activities)"""
+        )
+        newest = latest[0][0] if latest and latest[0][0] is not None else 0
+        return newest > attempt and elapsed >= PERSONAL_RECORDS_RETRY_S
 
     def refresh_planner(self) -> None:
         service = WorkoutManager(self.cfg, self.clock)
@@ -981,6 +1009,11 @@ class Worker:
                     refresh_events(service)
                 except AppError:
                     pass
+            if self.personal_records_due(service):
+                try:
+                    refresh_garmin_records(service)
+                except AppError:
+                    pass  # Previously synchronised records stay available.
             previous = float(service.meta("reconcile_attempt") or 0)
             if service.now() - previous >= service.cfg.workouts.event_refresh_s and service.rows(
                 "SELECT 1 FROM workout_occurrences WHERE state='published' AND day>=? LIMIT 1",

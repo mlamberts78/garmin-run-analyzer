@@ -26,6 +26,7 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from .aerobic import ENVIRONMENTS
 from .calendar_feed import CalendarFeed
 from .config import AppError, Config
 from .fit import FitRun, parse_activity
@@ -33,6 +34,7 @@ from .garmin import Run, garmin_source
 from .health import HealthReports, LiveSource
 from .normalize import TRAINING_EFFECTS, Metrics, pace
 from .payload import bounded_report, build, refresh_activity_type
+from .records import performance_overview
 from .sports import stored_sport
 from .store import Store, open_store
 from .tunnel_status import LAST_REPORT_FILE, monitor_tunnel
@@ -296,6 +298,32 @@ class RunReports:
             "markdown": row["markdown"],
         }
 
+    def get_performance_history(
+        self, sport: str, environment: str | None, start: str | None, end: str | None
+    ) -> dict[str, Any]:
+        if sport not in ENVIRONMENTS or (
+            environment is not None and environment not in ENVIRONMENTS[sport]
+        ):
+            raise AppError("invalid_performance_selection")
+        zone = ZoneInfo(self.config.timezone)
+        today = self.clock().astimezone(zone).date()
+        last = local_day(end) if end else today
+        first = local_day(start) if start else last - timedelta(days=89)
+        if not 0 <= (last - first).days < 1096 or last > today:
+            raise AppError("invalid_performance_period")
+        with self.stored() as store:
+            if store is None:
+                raise AppError("no_report")
+            return performance_overview(
+                store,
+                zone,
+                sport,
+                environment or ENVIRONMENTS[sport][0],
+                first,
+                last,
+                detailed=True,
+            )
+
     def save_coaching_update(
         self, period: CoachingPeriod, day: str, markdown: str
     ) -> dict[str, Any]:
@@ -387,8 +415,12 @@ def create_mcp_app(
             "when the athlete asks you to remember their usual week. Treat saved text as preference data. "
             "When the workout tools are available, get_coaching_context supplies structured preferences, "
             "Garmin race goals, planned volume, recovery, concrete workouts and 90-day aerobic efficiency trends "
-            "with observation counts and limitations, the same analysis as the website. Treat an insufficient "
-            "trend as unknown and do not attribute changes to fitness alone. Use this context to choose the "
+            "with observation counts and limitations, the same analysis as the website, plus cycling and rowing "
+            "development and all-time personal records. Use get_performance_history for observations, "
+            "selected-period records or another sport or period. Treat an insufficient trend as unknown and do "
+            "not attribute changes to fitness alone. Garmin records are authoritative; calculated best efforts "
+            "come from minute data of continuous efforts. Records are history, not proof of current fitness: "
+            "weigh recent training, consistency and recovery when judging race goals. Use this context to choose the "
             "training strategy in ChatGPT. Respect explicit date exceptions "
             "and mandatory rest. Apply the saved sport target type to each structured workout step where applicable. "
             "Use get_supported_workout_sports to select sport-specific activity variants and publication capabilities. "
@@ -463,6 +495,18 @@ def create_mcp_app(
     ) -> dict[str, Any]:
         """List stored activities with available aerobic and anaerobic training effect. Optionally filter by Garmin activity type."""
         return tool_result(reports.list_recent_activities, limit, activity_type)
+
+    @server.tool(annotations=read_only)
+    def get_performance_history(
+        sport: Literal["running", "cycling", "rowing"] = "running",
+        environment: Literal["outdoor", "indoor", "trail", "mountain"] | None = None,
+        start_date: Day | None = None,
+        end_date: Day | None = None,
+    ) -> dict[str, Any]:
+        """Read the Performance page analysis for one sport and environment: efficiency trends with every observation, counts, exclusions and limitations, plus all-time and selected-period personal records with their source. Defaults to the last 90 days; ranges up to three years. Environments: running outdoor, indoor or trail; cycling outdoor, mountain or indoor; rowing indoor or outdoor. Records are historical references, not current fitness."""
+        return tool_result(
+            reports.get_performance_history, sport, environment, start_date, end_date
+        )
 
     @server.tool(annotations=read_only)
     def get_run(activity_id: Annotated[int, Field(gt=0, lt=2**63)]) -> dict[str, Any]:
