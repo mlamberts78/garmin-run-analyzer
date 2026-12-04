@@ -1145,11 +1145,13 @@ def workout_html(
     selected_occurrence = query.get("occurrence", [""])[0]
     with open_store(service.cfg.data) as store:
         scheduled = store.db.execute(
-            """SELECT id,day,state FROM workout_occurrences WHERE workout_id=?
+            """SELECT id,day,state,definition FROM workout_occurrences WHERE workout_id=?
                ORDER BY (id=?) DESC,day DESC LIMIT 30""",
             (ident, selected_occurrence),
         )
         for entry in scheduled:
+            if str(entry["id"]) == selected_occurrence:
+                workout = parse_model(StructuredWorkout, json.loads(entry["definition"]))
             day = date.fromisoformat(entry["day"])
             comparison = next(
                 item

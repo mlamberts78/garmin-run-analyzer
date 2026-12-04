@@ -520,6 +520,20 @@ def fingerprint(value: object) -> str:
     return sha256(compact(value).encode("utf-8")).hexdigest()
 
 
+def workout_reuse_key(workout: StructuredWorkout) -> str:
+    def executable(step: Step) -> dict[str, Any]:
+        return step.model_dump(mode="json", exclude={"intensity"})
+
+    program = [
+        ["repeat", step.repetitions, step.skips(), [executable(child) for child in step.steps]]
+        if isinstance(step, Repeat)
+        else executable(step)
+        for step in workout.steps
+    ]
+    name = " ".join(workout.name.split()).casefold()
+    return fingerprint([name, workout.sport_type, workout.activity_type, program])
+
+
 def garmin_payload(workout: StructuredWorkout, marker: str) -> dict[str, Any]:
     from garminconnect.workout import (
         CadenceTarget,

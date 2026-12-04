@@ -243,6 +243,61 @@ def test_creation_timeout_is_reconciled_and_calendar_failure_is_retried(tmp_path
     assert fake.calls == ["create", "schedule", "schedule"]
 
 
+def test_scheduling_reuses_the_program_and_keeps_each_occurrences_notes(tmp_path):
+    manager, fake = setup(tmp_path)
+    original = threshold(DAY)
+    first = manager.submit_workout("create_schedule", original)
+    next_day = "2026-12-04"
+    raw = threshold(next_day).model_dump()
+    raw.update(
+        name="threshold  3 × 6",
+        description="Adjust recovery to today's conditions",
+        purpose="Build threshold endurance",
+        notes="Synthetic day-specific note",
+    )
+    raw["steps"][0]["intensity"] = "easy"
+    revised = RunningWorkout.model_validate(raw)
+    preview = manager.preview(revised, "website")
+    assert preview["duplicate_candidates"] == [first["workout_id"]]
+    second = manager.publish(approved(manager, preview), "create_schedule")
+    assert second["status"] == "succeeded" and second["creation"] == "reused"
+    assert first["workout_id"] == second["workout_id"]
+    assert first["occurrence_id"] != second["occurrence_id"]
+    assert fake.calls == ["create", "schedule", "schedule"]
+    assert "Adjust recovery" not in fake.library[first["workout_id"]]["description"]
+
+    with open_store(tmp_path) as store:
+        original_row, revised_row = [
+            json.loads(row["definition"])
+            for row in store.db.execute("SELECT definition FROM workout_occurrences ORDER BY day")
+        ]
+    assert revised_row["name"] == original_row["name"] == original.name
+    assert original_row["notes"] == "" and revised_row["notes"] == raw["notes"]
+    assert revised_row["description"] == raw["description"]
+    assert revised_row["purpose"] == raw["purpose"]
+    assert revised_row["steps"][0]["intensity"] == "easy"
+
+    plan = TrainingPlan.model_validate(
+        {
+            "name": "Repeat later",
+            "start_date": "2026-12-05",
+            "end_date": "2026-12-05",
+            "workouts": [raw | {"scheduled_date": "2026-12-05"}],
+        }
+    )
+    plan_preview = manager.preview_plan(plan, "website")
+    assert plan_preview["entries"][0]["duplicate_candidates"] == [first["workout_id"]]
+    assert manager.publish(approved(manager, plan_preview), "plan")["status"] == "succeeded"
+    assert fake.calls.count("create") == 1
+
+    raw["steps"][1]["steps"][0]["target"]["low"] = 273
+    distinct = RunningWorkout.model_validate(raw | {"scheduled_date": "2026-12-06"})
+    assert manager.preview(distinct, "website")["duplicate_candidates"] == []
+    third = manager.submit_workout("create_schedule", distinct)
+    assert third["status"] == "succeeded" and third["creation"] == "created"
+    assert third["workout_id"] != first["workout_id"]
+
+
 def test_only_owned_occurrences_can_move_or_be_removed(tmp_path):
     manager, fake = setup(tmp_path)
     created = manager.publish(

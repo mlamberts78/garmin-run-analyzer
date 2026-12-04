@@ -23,7 +23,14 @@ from .web_components import (
     text,
     verbatim,
 )
-from .workout_model import SPORT_TARGETS, StructuredWorkout, local_day, parse_model, workout_summary
+from .workout_model import (
+    SPORT_TARGETS,
+    StructuredWorkout,
+    local_day,
+    parse_model,
+    workout_reuse_key,
+    workout_summary,
+)
 from .workout_service import WorkoutManager, positive_id
 
 SPORT_LABELS = {
@@ -512,8 +519,10 @@ def library_page(service: WorkoutManager, query: dict[str, list[str]]) -> str:
     distance_min = float(query.get("distance", [""])[0] or 0) * 1000
     workouts = []
     if ownership != "external":
+        seen: set[str] = set()
         for row in service.rows(
-            "SELECT garmin_id,definition FROM workout_library WHERE state='verified' ORDER BY updated DESC LIMIT 200"
+            """SELECT garmin_id,definition FROM workout_library WHERE state='verified'
+               ORDER BY updated DESC, local_id LIMIT 200"""
         ):
             workout = StructuredWorkout.model_validate_json(row["definition"])
             amount = workout_summary(workout)
@@ -530,6 +539,10 @@ def library_page(service: WorkoutManager, query: dict[str, list[str]]) -> str:
                 and (amount["calculable_distance_m"] or 0) < distance_min
             ):
                 continue
+            key = workout_reuse_key(workout)
+            if key in seen:
+                continue
+            seen.add(key)
             workouts.append(
                 (
                     f'<a href="{href("/planner/workout", id=row["garmin_id"])}">{verbatim(workout.name)}</a>',

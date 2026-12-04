@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from secrets import token_hex
@@ -33,6 +33,7 @@ from .workout_model import (
     garmin_payload,
     local_day,
     parse_model,
+    workout_reuse_key,
     workout_summary,
 )
 from .workout_session import WorkoutSession, library_version, sdk_client, translate_error
@@ -618,18 +619,19 @@ class WorkoutManager:
     def preview(self, workout: StructuredWorkout, source: str) -> dict[str, Any]:
         self.enabled()
         definition = workout.definition()
-        existing = self.rows(
-            "SELECT garmin_id FROM workout_library WHERE fingerprint=? AND state!='deleted'",
-            fingerprint(definition),
-        )
         day = workout.scheduled_date
         conflicts, warnings = (
             self.preview_calendar(day, day)
             if day and workout.sport_type in GARMIN_WORKOUT_SPORTS
             else ([], [])
         )
+        existing = self.reusable_workout(
+            workout, preferred_ids={entry["workout_id"] for entry in conflicts if entry["managed"]}
+        )
         advice = {
-            "duplicate_candidates": [row["garmin_id"] for row in existing if row["garmin_id"]],
+            "duplicate_candidates": [existing["garmin_id"]]
+            if existing and existing["garmin_id"]
+            else [],
             "calendar_entries": conflicts,
             "warnings": warnings,
         }
@@ -835,16 +837,22 @@ class WorkoutManager:
             for key in ("known_duration_s", "known_distance_m"):
                 total[key] += summary[key]
             definition = workout.definition()
-            duplicate = self.rows(
-                "SELECT garmin_id FROM workout_library WHERE fingerprint=? AND state='verified'",
-                fingerprint(definition),
+            duplicate = self.reusable_workout(
+                workout,
+                preferred_ids={
+                    entry["workout_id"]
+                    for entry in calendar
+                    if entry["date"] == day and entry["managed"]
+                },
             )
             entries.append(
                 {
                     "date": day,
                     "workout": definition,
                     "summary": summary,
-                    "duplicate_candidates": [row["garmin_id"] for row in duplicate],
+                    "duplicate_candidates": [duplicate["garmin_id"]]
+                    if duplicate and duplicate["garmin_id"]
+                    else [],
                 }
             )
         body: dict[str, Any] = {
@@ -1192,16 +1200,37 @@ class WorkoutManager:
             and workout_structure(item) == workout_structure(payload)
         )
 
-    def create(self, client, raw: dict[str, Any], source: str) -> tuple[int, str]:
-        workout = parse_model(StructuredWorkout, raw)
-        key = fingerprint(raw)
+    def reusable_workout(
+        self, workout: StructuredWorkout, *, preferred_ids: Collection[int] = ()
+    ) -> sqlite3.Row | None:
+        key = workout_reuse_key(workout)
+        best = None
         rows = self.rows(
-            "SELECT * FROM workout_library WHERE fingerprint=? AND state!='deleted'", key
+            """SELECT * FROM workout_library
+               WHERE state!='deleted' AND COALESCE(json_extract(definition,'$.sport_type'),'running')=?
+               ORDER BY state!='verified', updated DESC, local_id""",
+            workout.sport_type,
         )
-        existing = rows[0] if rows else None
+        for row in rows:
+            candidate = parse_model(StructuredWorkout, json.loads(row["definition"]))
+            if workout_reuse_key(candidate) == key:
+                if not preferred_ids or row["garmin_id"] in preferred_ids:
+                    return row
+                if best is None:
+                    best = row
+        return best
+
+    def create(
+        self, client, workout: StructuredWorkout, source: str, existing: sqlite3.Row | None
+    ) -> tuple[int, str]:
         local_id = existing["local_id"] if existing else token_hex(16)
         marker = existing["marker"] if existing else f"[GRA:{token_hex(12)}]"
-        payload = self.execute(lambda: garmin_payload(workout, marker))
+        template = (
+            parse_model(StructuredWorkout, json.loads(existing["definition"]))
+            if existing
+            else workout
+        )
+        payload = self.execute(lambda: garmin_payload(template, marker))
         ident = existing["garmin_id"] if existing else None
         creation = "reused" if existing else "created"
         if existing and ident is None:
@@ -1221,10 +1250,11 @@ class WorkoutManager:
                 raise AppError(AMBIGUOUS)
             ident, creation = found[0], "reconciled"
         if not existing:
+            raw = workout.definition()
             self.write(
                 "INSERT INTO workout_library VALUES (?,?,?,NULL,?,?,'creating',?,?)",
                 local_id,
-                key,
+                fingerprint(raw),
                 marker,
                 compact(raw),
                 source,
@@ -1241,7 +1271,10 @@ class WorkoutManager:
                     )
                     raise
                 try:
-                    return self.create(client, raw, source)
+                    pending = self.rows("SELECT * FROM workout_library WHERE local_id=?", local_id)[
+                        0
+                    ]
+                    return self.create(client, workout, source, pending)
                 except AppError:
                     raise AppError(AMBIGUOUS) from None
             ident = positive_id(response.get("workoutId")) if isinstance(response, dict) else None
@@ -1291,6 +1324,7 @@ class WorkoutManager:
         *,
         replace_occurrence: int | None = None,
         additional: bool = False,
+        entry: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         workout_id = owned["garmin_id"]
         entries = self.calendar_read(client, day, day)
@@ -1376,7 +1410,7 @@ class WorkoutManager:
         )
         if returned_id is not None and returned_id != occurrence["occurrence_id"]:
             return {"scheduled": True, "verified": False, "scheduling": AMBIGUOUS}
-        self.save_occurrence(occurrence["occurrence_id"], owned, day, request_id)
+        self.save_occurrence(occurrence["occurrence_id"], owned, day, request_id, entry)
         self.write(
             "UPDATE workout_calendar_attempts SET state='verified' WHERE workout_id=? AND day=?",
             workout_id,
@@ -1390,16 +1424,18 @@ class WorkoutManager:
             "scheduling": "scheduled",
         }
 
-    def save_occurrence(self, ident: int, owned: sqlite3.Row, day: str, request_id: str) -> None:
-        request = self.inspect_request(request_id)["body"]
-        linked = next(
-            (
-                entry
-                for entry in request.get("entries", ())
-                if entry["date"] == day and entry["workout"] == json.loads(owned["definition"])
-            ),
-            request,
-        )
+    def save_occurrence(
+        self,
+        ident: int,
+        owned: sqlite3.Row,
+        day: str,
+        request_id: str,
+        entry: dict[str, Any] | None = None,
+    ) -> None:
+        definition = owned["definition"]
+        if entry is not None:
+            # Keep the actual Garmin title for matching recorded workouts.
+            definition = compact(entry["workout"] | {"name": json.loads(definition)["name"]})
         self.write(
             """INSERT INTO workout_occurrences(id,local_id,workout_id,day,request_id,state,verified,definition,role,alternative_group)
                     VALUES (?,?,?,?,?, 'published', ?,?,?,?)
@@ -1411,9 +1447,9 @@ class WorkoutManager:
             day,
             request_id,
             self.now(),
-            owned["definition"],
-            linked.get("role", "required"),
-            linked.get("alternative_group"),
+            definition,
+            entry.get("role", "required") if entry else "required",
+            entry.get("alternative_group") if entry else None,
         )
 
     def modify(
@@ -1572,12 +1608,12 @@ class WorkoutManager:
         )
         if not rows or rows[0]["day"] != day:
             raise AppError("workout_occurrence_changed")
-        known = self.rows(
-            "SELECT garmin_id FROM workout_library WHERE fingerprint=? AND state='verified'",
-            fingerprint(body["workout"]),
-        )
-        new_workout = known[0]["garmin_id"] if known else None
+        workout = parse_model(StructuredWorkout, body["workout"])
         entries = self.calendar_read(client, day, day)
+        known = self.reusable_workout(
+            workout, preferred_ids={entry["workout_id"] for entry in entries if entry["managed"]}
+        )
+        new_workout = known["garmin_id"] if known else None
         original = [entry for entry in entries if entry["occurrence_id"] == old_id]
         replacement = [
             entry
@@ -1627,14 +1663,19 @@ class WorkoutManager:
             "previous_occurrence_id": old_id,
         }
         try:
-            ident, created = self.create(client, body["workout"], source)
+            ident, created = self.create(client, workout, source, known)
             result.update(
                 workout_id=ident, creation=created, creation_verified=created != "unverified"
             )
             if created == "unverified":
                 raise AppError("workout_verification_incomplete")
             scheduled = self.schedule(
-                client, self.owned(ident), day, request_id, replace_occurrence=old_id
+                client,
+                self.owned(ident),
+                day,
+                request_id,
+                replace_occurrence=old_id,
+                entry=body,
             )
             result.update(scheduled)
             result["calendar_verified"] = scheduled["verified"]
@@ -1723,7 +1764,9 @@ class WorkoutManager:
             date_value = entry["date"]
             result: dict[str, Any] = {"date": date_value, "name": entry["workout"]["name"]}
             try:
-                sport = entry["workout"]["sport_type"]
+                workout = parse_model(StructuredWorkout, entry["workout"])
+                sport = workout.sport_type
+                supported = sport in GARMIN_WORKOUT_SPORTS
                 if entry.get("alternative_group") and entry.get("selected") and date_value:
                     selected = self.rows(
                         """SELECT definition FROM workout_occurrences WHERE day=?
@@ -1735,9 +1778,15 @@ class WorkoutManager:
                         date_value,
                         entry["alternative_group"],
                     )
-                    if any(json.loads(row["definition"]) != entry["workout"] for row in selected):
+                    key = workout_reuse_key(workout)
+                    alternatives = (json.loads(row["definition"]) for row in selected)
+                    if any(
+                        workout_reuse_key(parse_model(StructuredWorkout, saved)) != key
+                        if supported
+                        else saved != entry["workout"]
+                        for saved in alternatives
+                    ):
                         raise AppError("workout_alternative_already_selected")
-                supported = sport in GARMIN_WORKOUT_SPORTS
                 if not supported or entry.get("selected") is False:
                     result.update(
                         local_id=self.save_local_workout(entry, request_id),
@@ -1752,14 +1801,16 @@ class WorkoutManager:
                 if blocked:
                     raise AppError(blocked)
                 additional = entry.get("additional", False)
+                occupied = self.calendar_read(client, date_value, date_value) if date_value else []
+                known = self.reusable_workout(
+                    workout,
+                    preferred_ids={
+                        item["workout_id"] for item in occupied if item["workout_id"] is not None
+                    },
+                )
                 if date_value:
-                    occupied = self.calendar_read(client, date_value, date_value)
-                    known = self.rows(
-                        "SELECT garmin_id FROM workout_library WHERE fingerprint=? AND state!='deleted'",
-                        fingerprint(entry["workout"]),
-                    )
                     already_present = known and any(
-                        item["workout_id"] == known[0]["garmin_id"] for item in occupied
+                        item["workout_id"] == known["garmin_id"] for item in occupied
                     )
                     if occupied and not (
                         additional
@@ -1773,7 +1824,7 @@ class WorkoutManager:
                             date_value,
                             scheduled_sessions=len(occupied) + self.local_count(date_value),
                         )
-                ident, created = self.create(client, entry["workout"], source)
+                ident, created = self.create(client, workout, source, known)
                 result.update(
                     workout_id=ident,
                     creation=created,
@@ -1784,7 +1835,12 @@ class WorkoutManager:
                     raise AppError("workout_verification_incomplete")
                 if date_value:
                     scheduled = self.schedule(
-                        client, self.owned(ident), date_value, request_id, additional=additional
+                        client,
+                        self.owned(ident),
+                        date_value,
+                        request_id,
+                        additional=additional,
+                        entry=entry,
                     )
                     result.update(scheduled)
                     result["calendar_verified"] = scheduled["verified"]

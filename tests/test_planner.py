@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 from test_dashboard import configure, request
-from test_workouts import DAY, NOW, setup, step, threshold
+from test_workouts import DAY, NOW, approved, setup, step, threshold
 
 from garmin_run_analyzer.cli import main
 from garmin_run_analyzer.config import AppError
@@ -356,7 +356,8 @@ def test_workout_details_target_the_selected_occurrence_of_a_reused_workout(tmp_
     service, fake = setup(tmp_path)
     first = service.submit_workout("create_schedule", threshold(DAY))
     later_day = (date.fromisoformat(DAY) + timedelta(days=1)).isoformat()
-    later = service.submit_workout("create_schedule", threshold(later_day))
+    revised = threshold(later_day).model_copy(update={"notes": "Synthetic later note"})
+    later = service.submit_workout("create_schedule", revised)
     assert first["workout_id"] == later["workout_id"]
     details = (
         f"/planner/workout?id={first['workout_id']}&occurrence={first['occurrence_id']}"
@@ -368,8 +369,54 @@ def test_workout_details_target_the_selected_occurrence_of_a_reused_workout(tmp_
         assert page.count('action="/planner/remove-occurrence"') == 1
         assert f'name="id" value="{first["occurrence_id"]}"' in page
         assert f'name="view_date" value="{later_day}"' in page
+        assert "Synthetic later note" not in page
+        later_details = details.replace(
+            f"occurrence={first['occurrence_id']}", f"occurrence={later['occurrence_id']}"
+        )
+        assert "Synthetic later note" in request(server, later_details)[2]
         assert remove_occurrence(server, first["occurrence_id"])[0] == 303
     assert set(fake.calendar) == {later["occurrence_id"]}
+
+
+def test_library_groups_legacy_copies_and_reuses_the_existing_calendar_occurrence(
+    tmp_path, monkeypatch
+):
+    service, fake = setup(tmp_path)
+    original = service.submit_workout("create_schedule", threshold(DAY))
+    legacy_day = "2026-12-04"
+    legacy = threshold(legacy_day).model_copy(update={"notes": "Synthetic legacy note"})
+    definition = legacy.definition()
+    marker = "[GRA:000000000000000000000000]"
+    legacy_id = fake.upload_workout(garmin_payload(legacy, marker))["workoutId"]
+    service.write(
+        "INSERT INTO workout_library VALUES (?,?,?,?,?,?,'verified',?,?)",
+        "legacy-copy",
+        fingerprint(definition),
+        marker,
+        legacy_id,
+        compact(definition),
+        "website",
+        NOW.timestamp(),
+        NOW.timestamp(),
+    )
+    scheduled = service.preview_mutation(
+        "schedule", "website", workout_id=legacy_id, day=legacy_day
+    )
+    legacy_result = service.publish(approved(service, scheduled), "schedule")
+    repeated = service.submit_workout("create_schedule", threshold(legacy_day))
+    assert repeated["status"] == "succeeded" and repeated["scheduling"] == "already_present"
+    assert repeated["occurrence_id"] == legacy_result["occurrence_id"]
+    assert set(fake.library) == {original["workout_id"], legacy_id}
+    assert len(fake.calendar) == 2
+
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        status, _, page = request(server, "/planner/library")
+        assert status == 200 and page.count(f">{threshold().name}</") == 1
+        status, _, page = request(
+            server, f"/planner/workout?id={legacy_id}&occurrence={repeated['occurrence_id']}"
+        )
+        assert status == 200 and "Synthetic legacy note" in page
 
 
 @pytest.mark.parametrize("remote_error", [None, 503])
