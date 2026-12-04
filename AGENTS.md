@@ -4,7 +4,7 @@ Communicate with the user in Dutch. Write new repository artifacts in English, i
 
 For each completed task that changes files, use an imperative Conventional Commit message of at most 72 characters without a trailing period. Commit and push the changes. End the completion summary with `Commit-Message: <message>` on its own line. For an incomplete task, use `Commit-Message: SKIP Task incomplete`.
 
-Keep the application private and single-user. Use only Garmin's official Personal API and synthetic data in tests. Never use real credentials, access real accounts, deliver email, or deploy during development. Review every field added to the recursive payload allowlist and schema. Keep storage and CLI changes covered with offline tests.
+Keep the application private and single-user. Use Garmin's official Personal API for activities, health, fitness and FIT data. Use the existing authenticated python-garminconnect session only for workouts, events and Garmin personal records, which the Personal API does not provide. Do not add other Garmin integrations or authentication mechanisms. Use synthetic data and mocked Garmin responses in tests. Never use real credentials, access real accounts, deliver email, or deploy during development. Review every field added to the recursive payload allowlist and schema. Keep storage and CLI changes covered with offline tests.
 
 ## Simplicity and functional value
 
