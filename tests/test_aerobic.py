@@ -141,6 +141,24 @@ def test_trend_assessment_requires_spread_out_and_meaningful_changes():
     assert trend[0] is None and trend[-1] is None and any(value is not None for value in trend)
 
 
+def test_trend_line_runs_through_sparse_observations_and_breaks_long_gaps():
+    days = [date(2026, 1, 1) + timedelta(days=offset) for offset in range(365)]
+    sparse = [
+        (date(2026, 1, 10) + timedelta(days=13 * index), 330.0 - index) for index in range(12)
+    ]
+    later = [(date(2026, 8, 1) + timedelta(days=13 * index), 318.0 - index) for index in range(10)]
+    line = rolling_median(sparse + later, days)
+    measured = [day for day, value in zip(days, line, strict=True) if value is not None]
+    assert measured[0] == sparse[0][0] and measured[-1] == later[-1][0]
+    first_part = [line[days.index(sparse[0][0]) + offset] for offset in range(13 * 11 + 1)]
+    assert all(value is not None for value in first_part)  # One continuous line, not fragments.
+    gap = (sparse[-1][0], later[0][0])
+    assert all(
+        value is None for day, value in zip(days, line, strict=True) if gap[0] < day < gap[1]
+    )
+    assert line[days.index(sparse[0][0])] > line[days.index(later[-1][0])]
+
+
 @pytest.fixture(scope="module")
 def history(tmp_path_factory):
     data = tmp_path_factory.mktemp("season")

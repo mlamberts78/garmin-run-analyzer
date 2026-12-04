@@ -2823,10 +2823,15 @@ def aerobic_section(report: dict[str, Any], dates: list[date]) -> str:
         for day, value in values:
             by_day.setdefault(day, []).append(value)
         points = [round(median(by_day[day]), digits) if day in by_day else None for day in dates]
-        trend = [
-            round(value, digits) if value is not None else None
-            for value in rolling_median(values, dates)
-        ]
+        # Without a reliable trend assessment only the measured runs are shown.
+        trend = (
+            [
+                round(value, digits + 1) if value is not None else None
+                for value in rolling_median(values, dates)
+            ]
+            if trends[metric]["status"] != "insufficient"
+            else []
+        )
         chart = chart_series(
             title,
             unit,

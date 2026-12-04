@@ -610,7 +610,7 @@ for (const [chart, data] of healthCharts) {
     function plot(values, color, baseline, showPoints, connect = true) {
       context.strokeStyle = color;
       context.fillStyle = color;
-      context.lineWidth = scatter && !showPoints ? 2.5 : 1;
+      context.lineWidth = scatter && !showPoints ? 3 : 1;
       let previous = null;
       values.forEach((value, index) => {
         if (value === null) return;
@@ -623,8 +623,14 @@ for (const [chart, data] of healthCharts) {
           context.lineTo(x(index), y(value));
           context.stroke();
         }
-        const size = scatter ? 4 : 3;
-        if (showPoints) context.fillRect(x(index) - size / 2, y(value) - size / 2, size, size);
+        if (showPoints && scatter) {
+          // Individual runs stay visible but subdued, so the trend line carries the message.
+          context.globalAlpha = 0.55;
+          context.beginPath();
+          context.arc(x(index), y(value), 2.5, 0, Math.PI * 2);
+          context.fill();
+          context.globalAlpha = 1;
+        } else if (showPoints) context.fillRect(x(index) - 1.5, y(value) - 1.5, 3, 3);
         previous = index;
       });
     }

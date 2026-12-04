@@ -37,7 +37,7 @@ DECOUPLING_MIN_S = 2400
 MIN_TREND_OBSERVATIONS = 8
 MIN_TREND_SPAN_DAYS = 28
 MIN_GROUP_DISTANCE_DAYS = 21
-ROLLING_DAYS = 14  # Half window of the displayed rolling median.
+MAX_TREND_GAP_DAYS = 45  # The displayed trend is not drawn across longer gaps without runs.
 MINIMUM_CHANGE = {"pace": 0.015, "heart_rate": 2.0, "power": 0.02, "decoupling": 1.5}
 LOWER_IS_BETTER = frozenset({"pace", "heart_rate", "decoupling"})
 EXCLUSIONS = (
@@ -243,14 +243,48 @@ def assess(values: list[tuple[date, float]], metric: str) -> dict[str, Any]:
 
 
 def rolling_median(values: list[tuple[date, float]], days: list[date]) -> list[float | None]:
-    """A centred rolling median within the measured range; gaps without data stay empty."""
+    """A rolling median over neighbouring runs, drawn as one line through the measured range.
+
+    The window counts runs rather than days, so sparse and dense periods both get a smooth line
+    (about a quarter of the runs, between 5 and 15), followed by a three-point mean. Between runs
+    the line is interpolated; it stops at the first and last run and breaks across gaps of more
+    than 45 days.
+    """
     if len(values) < 6:
         return [None] * len(days)
-    first, last = min(day for day, _ in values), max(day for day, _ in values)
+    ordered = sorted(values)
+    half = max(5, min(15, len(ordered) // 4)) // 2
+    smoothed: dict[date, list[float]] = {}
+    for index, (day, _) in enumerate(ordered):
+        window = ordered[max(0, index - half) : index + half + 1]
+        smoothed.setdefault(day, []).append(median(value for _, value in window))
+    medians = sorted((day, median(items)) for day, items in smoothed.items())
+    # A light three-point mean removes the steps of the median; outliers are already handled.
+    anchors = [
+        (
+            day,
+            sum(value for _, value in medians[max(0, index - 1) : index + 2])
+            / len(medians[max(0, index - 1) : index + 2]),
+        )
+        for index, (day, _) in enumerate(medians)
+    ]
     result: list[float | None] = []
+    position = 0
     for day in days:
-        window = [value for observed, value in values if abs((observed - day).days) <= ROLLING_DAYS]
-        result.append(median(window) if first <= day <= last and len(window) >= 3 else None)
+        while position + 1 < len(anchors) and anchors[position + 1][0] <= day:
+            position += 1
+        left_day, left = anchors[position]
+        if day < anchors[0][0] or day > anchors[-1][0]:
+            result.append(None)
+        elif day == left_day:
+            result.append(left)
+        else:
+            right_day, right = anchors[position + 1]
+            span = (right_day - left_day).days
+            if span > MAX_TREND_GAP_DAYS:
+                result.append(None)
+            else:
+                result.append(left + (right - left) * (day - left_day).days / span)
     return result
 
 
