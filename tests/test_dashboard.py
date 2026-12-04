@@ -426,6 +426,8 @@ def test_dashboard_run_details_and_download(tmp_path, monkeypatch):
 
 
 def test_dashboard_remembers_language_and_preserves_filters(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 3, 10, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
     with configure(tmp_path, monkeypatch, workouts=True) as server:
         path = "/health?period=week&date=2026-12-03"
         status, headers, page = request(server, path + "&lang=en")
@@ -434,7 +436,7 @@ def test_dashboard_remembers_language_and_preserves_filters(tmp_path, monkeypatc
         assert "Set-Cookie: gra_language=en;" in headers
         assert '<html lang="en">' in page
         assert "<h1>Health and recovery</h1>" in page
-        assert "Week of 30 November 2026" in page
+        assert "Week of 30 November – 6 December 2026" in page
         assert "Choose period and date" in page
         assert '<select class="language-switch" aria-label="Language">' in page
         assert 'value="/health?period=week&amp;date=2026-12-03&amp;lang=nl"' in page
@@ -452,6 +454,11 @@ def test_dashboard_remembers_language_and_preserves_filters(tmp_path, monkeypatc
             assert status == 200
             assert f"<h1>{heading}</h1>" in page
             assert '<html lang="en">' in page and "Set-Cookie:" not in headers
+
+        summary = request(server, "/summary", request_headers=english)[2]
+        assert "Week of 30 November – 6 December 2026 · Current period" in summary
+        year_end = request(server, "/health?period=week&date=2025-12-31")[2]
+        assert "Week van 29 december 2025 – 4 januari 2026" in year_end
 
         status, _, page = request(server, "/missing", request_headers=english)
         assert status == 404 and "<h1>Page not found</h1>" in page
@@ -847,7 +854,9 @@ def test_health_calendar_navigates_saved_dates_and_indexes_all_months(tmp_path, 
                 ]
             )
         week = request(server, "/health")[2]
-        assert 'aria-current="page">Week' in week and "Week van 30 november 2026" in week
+        assert (
+            'aria-current="page">Week' in week and "Week van 30 november – 6 december 2026" in week
+        )
         assert "5.000 stappen" in week and "Totaal · 2 meetdagen" in week
         assert "Gemiddelde · 2 meetdagen" in week
         assert 'period=week">Vorige' in week and 'period=week">Vandaag' in week
@@ -1147,7 +1156,7 @@ def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp
         week_code, _, week = request(server, week_url, **proxy)
         assert week_code == 200
         assert (
-            "Week van 30 november 2026" in week
+            "Week van 30 november – 6 december 2026" in week
             and "1 van 2 activiteiten" in week
             and "Zone 2</td><td>1:00" in week
         )

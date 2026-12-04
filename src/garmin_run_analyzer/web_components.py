@@ -197,9 +197,10 @@ def weekday_name(day: date) -> str:
     return (ENGLISH_WEEKDAYS if language.get() == "en" else WEEKDAYS)[day.weekday()]
 
 
-def display_date(day: date) -> str:
+def display_date(day: date, *, include_year: bool = True) -> str:
     month = ENGLISH_MONTHS if language.get() == "en" else MONTHS
-    return f"{day.day} {month[day.month - 1]} {day.year}"
+    label = f"{day.day} {month[day.month - 1]}"
+    return f"{label} {day.year}" if include_year else label
 
 
 def display_month(day: date) -> str:

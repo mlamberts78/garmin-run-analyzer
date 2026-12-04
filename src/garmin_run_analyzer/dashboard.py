@@ -22,7 +22,14 @@ from zoneinfo import ZoneInfo
 from . import workout_web
 from .calendar_feed import CalendarFeed
 from .config import AppError, AthleteProfile, Config
-from .dashboard_language import COOKIE_NAME, language, request_path, select_language, translate_page
+from .dashboard_language import (
+    COOKIE_NAME,
+    language,
+    request_path,
+    select_language,
+    translate,
+    translate_page,
+)
 from .health import Cache, calendar_days, needs_health_check, previous_date, read_health_cache
 from .health_data import (
     DATASETS,
@@ -1984,7 +1991,9 @@ def period_title(period: str, start: date) -> str:
     if period == "month":
         return display_month(start)
     if period == "week":
-        return f"Week van {display_date(start)}"
+        end = start + timedelta(days=6)
+        first = display_date(start, include_year=start.year != end.year)
+        return f"{translate('Week van')} {first} – {display_date(end)}"
     if period == "year":
         return str(start.year)
     if period in ("custom", *ROLLING_PERIODS):
