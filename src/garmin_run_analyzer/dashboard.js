@@ -24,16 +24,8 @@ for (const form of document.querySelectorAll("[data-workout-builder]")) {
   const repeatTemplate = form.querySelector("[data-repeat-template]");
   const sport = form.querySelector('[data-field="sport_type"]');
   const environment = form.querySelector('[data-field="activity_type"]');
-  const targets = {
-    running: ["pace", "heart_rate", "power", "cadence"],
-    cycling: ["speed", "heart_rate", "power", "cadence"],
-    rowing: ["rowing_pace", "heart_rate", "power", "stroke_rate"],
-  };
-  const environments = {
-    running: ["outdoor", "indoor", "treadmill", "virtual", "trail"],
-    cycling: ["outdoor", "indoor", "virtual"],
-    rowing: ["outdoor", "indoor"],
-  };
+  const sports = JSON.parse(form.dataset.workoutSports);
+  const localNotice = form.querySelector("[data-local-workout]");
 
   function filterOptions(select, supported) {
     for (const option of select.options) {
@@ -67,7 +59,7 @@ for (const form of document.querySelectorAll("[data-workout-builder]")) {
     }
     durationType.addEventListener("change", update);
     targetType.addEventListener("change", update);
-    filterOptions(targetType, targets[sport.value]);
+    filterOptions(targetType, sports[sport.value].target_types);
     update();
     container.append(node);
   }
@@ -105,14 +97,18 @@ for (const form of document.querySelectorAll("[data-workout-builder]")) {
     else addStep(steps, item);
   }
   if (!steps.children.length) addStep(steps);
-  filterOptions(environment, environments[sport.value]);
-  sport.addEventListener("change", () => {
-    filterOptions(environment, environments[sport.value]);
+  function updateSport() {
+    const capabilities = sports[sport.value];
+    filterOptions(environment, capabilities.activity_types);
+    environment.disabled = !capabilities.activity_types.length;
+    localNotice.hidden = capabilities.structured_garmin_publication;
     for (const target of steps.querySelectorAll("[data-target-type]")) {
-      filterOptions(target, targets[sport.value]);
+      filterOptions(target, capabilities.target_types);
       target.dispatchEvent(new Event("change"));
     }
-  });
+  }
+  updateSport();
+  sport.addEventListener("change", updateSport);
   form.querySelector("[data-add-step]").addEventListener("click", () => addStep(steps));
   form.querySelector("[data-add-repeat]").addEventListener("click", () => addRepeat());
   steps.addEventListener("click", event => {

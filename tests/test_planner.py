@@ -24,6 +24,7 @@ from garmin_run_analyzer.planner_reconciliation import (
     reconciliation_status,
 )
 from garmin_run_analyzer.planner_review import coaching_context, review_period, volume_metric
+from garmin_run_analyzer.sports import SPORT_TYPES
 from garmin_run_analyzer.store import open_store
 from garmin_run_analyzer.util import compact
 from garmin_run_analyzer.worker import Worker
@@ -34,6 +35,7 @@ from garmin_run_analyzer.workout_model import (
     WeeklyTrainingRoutine,
     fingerprint,
     garmin_payload,
+    sport_capabilities,
     workout_summary,
 )
 from garmin_run_analyzer.workout_service import WorkoutManager
@@ -131,6 +133,98 @@ def test_cycling_uses_its_own_sport_payload_and_rowing_is_local_without_credenti
         indoor("cycling", steps=[step("run", target={"type": "pace", "low": 300, "high": 320})])
     assert workout_summary(bike)["estimated_distance_m"] == [12000, 12000]
     assert workout_summary(rowing)["estimated_distance_m"] == [7500, 7500]
+
+
+def test_cycling_variants_are_kept_in_the_calendar_and_publish_as_cycling(tmp_path, monkeypatch):
+    service, fake = setup(tmp_path)
+    cycling_types = sport_capabilities()["cycling"]["activity_types"]
+    assert SPORT_TYPES["cycling"] - {"cycling", "indoor_cycling", "virtual_ride"} <= set(
+        cycling_types
+    )
+    assert indoor("cycling", activity_type="virtual_ride").activity_type == "virtual"
+    assert indoor("cycling", activity_type="indoor_cycling").activity_type == "indoor"
+    with pytest.raises(ValidationError, match="Unsupported activity type"):
+        indoor("cycling", activity_type="lap_swimming")
+    gravel = indoor("cycling", name="Easy ride", activity_type="gravel_cycling")
+    result = service.submit_workout("create_schedule", gravel)
+    assert result["status"] == "succeeded"
+    garmin = fake.calendar[result["occurrence_id"]]["workout"]
+    assert garmin["sportType"]["sportTypeKey"] == "cycling"
+    assert garmin["workoutSegments"][0]["sportType"]["sportTypeKey"] == "cycling"
+    assert service.completed(DAY, DAY)["workouts"][0]["activity_type"] == "gravel_cycling"
+
+    next_day = (date.fromisoformat(DAY) + timedelta(days=1)).isoformat()
+    fake.calendar[999] = {
+        "id": 999,
+        "calendarDate": next_day,
+        "workoutName": "External ride",
+        "activityType": {"typeKey": "mountain_biking"},
+    }
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        builder = request(server, "/planner/builder?lang=en")[2]
+        assert 'value="gravel_cycling">Gravel cycling</option>' in builder
+        assert 'value="mountain_biking">Mountain biking</option>' in builder
+        assert 'value="strength_training">Strength training</option>' in builder
+        assert 'value="lap_swimming">Pool swimming</option>' in builder
+        for period in ("week", "month"):
+            page = request(server, f"/planner?date={DAY}&period={period}&live=1&lang=en")[2]
+            grid = page.split('<div class="planner-calendar">', 1)[1]
+            assert "Easy ride" in grid and "Gravel cycling" in grid
+            assert "External ride" in grid and "Mountain biking" in grid
+
+
+def test_additional_sports_schedule_locally_and_count_in_calendar_totals(tmp_path, monkeypatch):
+    service, fake = setup(tmp_path, authenticate=False)
+    start = date.fromisoformat(DAY) - timedelta(days=2)
+    end = start + timedelta(days=3)
+    sports = ["walking", "hiking", "swimming", "strength_training"]
+    sessions = [
+        {
+            "workout": {
+                "name": f"Session {index}",
+                "sport_type": sport,
+                "scheduled_date": (start + timedelta(days=index)).isoformat(),
+                "steps": [step("run", value=1800)],
+            }
+        }
+        for index, sport in enumerate(sports)
+    ]
+    plan = MultisportPlan.model_validate(
+        {
+            "name": "Cross-training",
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+            "sessions": sessions,
+        }
+    )
+    preview = service.preview_multisport(plan, "mcp")
+    assert set(preview["planned_volume"]["committed"]["by_sport"]) == set(sports)
+    result = service.submit_multisport(plan)
+    assert result["status"] == "in_progress"
+    result = service.continue_plan(result["operation_id"])
+    assert result["status"] == "succeeded"
+    assert {entry["sport"] for entry in result["entries"]} == set(sports)
+    assert all(entry["planning"] == "local_only" for entry in result["entries"])
+    assert not fake.calls and not fake.reloads
+    with open_store(tmp_path, write=True) as store, store.db:
+        started = datetime.fromisoformat(f"{DAY}T07:00:00+01:00")
+        store.discover_activity(
+            Activity(4324, "strength_training", started, {"timer_s": 1200}), NOW.timestamp()
+        )
+    review = review_period(service, start, end)
+    assert review["actual"]["by_sport"]["strength_training"]["duration_s"]["recorded_sum"] == 1200
+    assert review["actual"]["total_duration_s"]["recorded_sum"] == 1200
+    assert review["planned"]["committed"]["total_duration_s"]["value"] == 7200
+
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        calendar = request(server, f"/planner?date={DAY}")[2]
+        assert all(
+            label in calendar for label in ("Wandelen", "Trektocht", "Zwemmen", "Krachttraining")
+        )
+        assert "20:00 / 2:00:00" in calendar
+        assert request(server, "/planner/preferences")[0] == 200
 
 
 def test_multisport_same_day_plan_publishes_only_selected_workouts(tmp_path):
@@ -909,7 +1003,7 @@ def test_calendar_shows_stored_metrics_status_and_compact_month_entries(tmp_path
         progress = week.split('class="panel planner-progress"', 1)[1].split("</section>", 1)[0]
         assert "10,00 km / ca." in progress and "1 van 1 sessies" in progress
         assert "25:00 / —" in progress and "niet verplicht gepland" in progress
-        assert "Duurtraining totaal" in progress
+        assert "Totale trainingstijd" in progress
         assert week.index("planner-progress") < week.index('<div class="planner-calendar">')
         assert "<summary>Trainingsoverzicht per sport en intensiteit</summary>" in week
         month = request(server, f"/planner?date={DAY}&period=month")[2]

@@ -15,12 +15,17 @@ from .planner_reconciliation import reconciliation_status
 from .sports import stored_sport
 from .store import Store, open_store
 from .util import iso_timestamp
-from .workout_model import StructuredWorkout, local_day, sport_capabilities, workout_summary
+from .workout_model import (
+    SPORT_TARGETS,
+    StructuredWorkout,
+    local_day,
+    sport_capabilities,
+    workout_summary,
+)
 
 if TYPE_CHECKING:
     from .workout_service import WorkoutManager
 
-ENDURANCE = ("running", "cycling", "rowing")
 RECOVERY_METRICS = ("hrv_nightly_average", "resting_heart_rate", "sleep_duration", "sleep_score")
 
 
@@ -74,7 +79,7 @@ def planned_volume(sessions: list[dict[str, Any]]) -> dict[str, Any]:
     for name in ("committed", "optional", "choices", "unselected"):
         items = [item for item in sessions if item["bucket"] == name]
         by_sport = {}
-        for sport in ENDURANCE:
+        for sport in SPORT_TARGETS:
             workouts = [item["summary"] for item in items if item["sport"] == sport]
             if not workouts:
                 continue
@@ -196,7 +201,7 @@ def activity_review(
                 for sport, items in by_sport.items()
             },
             "total_duration_s": summarize(
-                [item for item in activities if item["sport"] in ENDURANCE], "duration_s"
+                [item for item in activities if item["sport"] in SPORT_TARGETS], "duration_s"
             ),
             "training_load": summarize(activities, "training_load"),
             "running_friel_zones": asdict(distribution(intensity)),
@@ -443,6 +448,7 @@ def coaching_context(
                 "date",
                 "name",
                 "sport",
+                "activity_type",
                 "classification",
                 "role",
                 "status",
@@ -456,6 +462,7 @@ def coaching_context(
             "date": item["day"],
             "name": item["workout"]["name"],
             "sport": item["workout"]["sport_type"],
+            "activity_type": item["workout"].get("activity_type"),
             "classification": item["workout"]["classification"],
             "role": item["role"],
             "status": item["state"],
@@ -466,7 +473,7 @@ def coaching_context(
     planned_ahead.sort(key=lambda item: item["date"])
     latest = {
         sport: next((item for item in recent["recent_activities"] if item["sport"] == sport), None)
-        for sport in ENDURANCE
+        for sport in SPORT_TARGETS
     }
     return {
         "date": when.isoformat(),

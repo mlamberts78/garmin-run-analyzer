@@ -77,7 +77,9 @@ The latest-run tool can check Garmin between scheduled polls. ChatGPT presents i
 
 ## Manage planned workouts
 
-Set up the [workout integration](docs/workouts.md#enable-and-authenticate) to use the planner for reusable running and cycling workouts, local rowing sessions, and Garmin events. Open a scheduled workout's details to remove that occurrence from the calendar while keeping the reusable definition. The separate [Garmin calendar feed](docs/runbook.md#upcoming-garmin-workouts) can bring published Garmin workout dates and titles into the dashboard and ChatGPT.
+Set up the [workout integration](docs/workouts.md#enable-and-authenticate) to plan running and cycling workouts, including road, gravel, mountain bike and indoor rides. The planner also supports local rowing, walking, hiking, swimming and strength sessions. Open a scheduled workout's details to remove that occurrence from the calendar while keeping the reusable definition. [Sports and Garmin publication](docs/workout-planner-v2.md#sports-and-garmin-capabilities)
+
+The separate [Garmin calendar feed](docs/runbook.md#upcoming-garmin-workouts) can bring published Garmin workout dates and titles into the dashboard and ChatGPT.
 
 After publishing a weekly or monthly schedule, ChatGPT can save a short **Coach Update**. The dashboard shows the latest message, and the calendar shows the update for the selected period. [Coaching workflow for chats and scheduled tasks](docs/mcp.md#coaching-updates-for-training-schedules)
 

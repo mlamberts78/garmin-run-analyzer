@@ -36,6 +36,7 @@ SPORT_TYPES = {
     "walking": frozenset({"walking", "indoor_walking", "speed_walking"}),
     "hiking": frozenset({"hiking"}),
     "swimming": frozenset({"swimming", "lap_swimming", "open_water_swimming"}),
+    "strength_training": frozenset({"strength_training"}),
 }
 SPORT_BY_TYPE = {kind: sport for sport, kinds in SPORT_TYPES.items() for kind in kinds}
 ENRICHED_SPORTS = ("cycling", "rowing", "walking", "hiking")

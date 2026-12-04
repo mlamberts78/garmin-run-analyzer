@@ -19,10 +19,12 @@ from .planner_preferences import (
     save_exception,
     update_preferences,
 )
+from .sports import SPORT_BY_TYPE
 from .store import open_store
 from .util import compact, process_lock, utcnow
 from .workout_completion import compare_period, interval_execution, save_association
 from .workout_model import (
+    GARMIN_WORKOUT_SPORTS,
     MultisportPlan,
     StructuredWorkout,
     TrainingPlan,
@@ -95,6 +97,14 @@ def calendar_entry(raw: object) -> dict[str, Any]:
     day = raw.get("calendarDate") or raw.get("date")
     if not isinstance(day, str):
         raise AppError("workout_invalid_calendar_response")
+    activity_type = raw.get("activityType") or workout.get("activityType")
+    if isinstance(activity_type, dict):
+        activity_type = activity_type.get("typeKey")
+    kind = safe_string(activity_type, 60)
+    sport_type = raw.get("sportType") or workout.get("sportType")
+    if isinstance(sport_type, dict):
+        sport_type = sport_type.get("sportTypeKey")
+    sport = SPORT_BY_TYPE.get(kind) or SPORT_BY_TYPE.get(safe_string(sport_type, 60))
     return {
         "date": local_day(day[:10]).isoformat(),
         "workout_id": positive_id(raw.get("workoutId") or workout.get("workoutId")),
@@ -107,6 +117,8 @@ def calendar_entry(raw: object) -> dict[str, Any]:
         "name": safe_string(
             workout.get("workoutName") or raw.get("workoutName") or raw.get("title"), 80
         ),
+        **({"sport": sport} if sport else {}),
+        **({"activity_type": kind} if kind in SPORT_BY_TYPE else {}),
     }
 
 
@@ -611,7 +623,11 @@ class WorkoutManager:
             fingerprint(definition),
         )
         day = workout.scheduled_date
-        conflicts, warnings = self.preview_calendar(day, day) if day else ([], [])
+        conflicts, warnings = (
+            self.preview_calendar(day, day)
+            if day and workout.sport_type in GARMIN_WORKOUT_SPORTS
+            else ([], [])
+        )
         advice = {
             "duplicate_candidates": [row["garmin_id"] for row in existing if row["garmin_id"]],
             "calendar_entries": conflicts,
@@ -638,8 +654,14 @@ class WorkoutManager:
         self.enabled()
         if len(plan.sessions) > self.cfg.workouts.batch:
             raise AppError("workout_plan_batch_limit")
+        remote = any(
+            session.is_selected() and session.workout.sport_type in GARMIN_WORKOUT_SPORTS
+            for session in plan.sessions
+        )
         calendar, warnings = (
-            self.preview_calendar(plan.start_date, plan.end_date) if check_calendar else ([], [])
+            self.preview_calendar(plan.start_date, plan.end_date)
+            if check_calendar and remote
+            else ([], [])
         )
         entries: list[dict[str, Any]] = []
         for session in sorted(plan.sessions, key=lambda item: item.workout.scheduled_date or ""):
@@ -1014,7 +1036,8 @@ class WorkoutManager:
         if workout.scheduled_date is not None and workout.scheduled_date != day:
             raise AppError("workout_replacement_date_mismatch")
         self.require_available(day)
-        if workout.sport_type == "rowing" and not allow_local_only:
+        local = workout.sport_type not in GARMIN_WORKOUT_SPORTS
+        if local and not allow_local_only:
             raise AppError("workout_local_substitution_confirmation_required")
         request = self.request(
             "replace",
@@ -1025,7 +1048,7 @@ class WorkoutManager:
                 "workout_id": occurrences[0]["workout_id"],
                 "role": occurrences[0]["role"],
                 "alternative_group": occurrences[0]["alternative_group"],
-                **({"local_substitution": True} if workout.sport_type == "rowing" else {}),
+                **({"local_substitution": True} if local else {}),
             },
             "mcp",
         )
@@ -1081,8 +1104,11 @@ class WorkoutManager:
                 self.write("UPDATE workout_requests SET state='approved' WHERE id=?", identifier)
             if expected == "plan":
                 return self.plan_batch(item)
-            local = (item["body"].get("workout") or {}).get("sport_type") == "rowing"
-            client = None if local and expected in {"create", "create_schedule"} else self.connect()
+            local = (
+                expected in {"create", "create_schedule"}
+                and item["body"]["workout"]["sport_type"] not in GARMIN_WORKOUT_SPORTS
+            )
+            client = None if local else self.connect()
             self.write("UPDATE workout_requests SET state='in_progress' WHERE id=?", identifier)
             try:
                 result = self.apply(client, expected, item["body"], identifier, item["source"])
@@ -1117,7 +1143,7 @@ class WorkoutManager:
         start = len(processed)
         subset = body | {"entries": body["entries"][start : start + PLAN_STEP_BATCH]}
         remote = any(
-            entry.get("selected", True) and entry["workout"]["sport_type"] != "rowing"
+            entry.get("selected", True) and entry["workout"]["sport_type"] in GARMIN_WORKOUT_SPORTS
             for entry in subset["entries"]
         )
         connection_error = None
@@ -1711,13 +1737,14 @@ class WorkoutManager:
                     )
                     if any(json.loads(row["definition"]) != entry["workout"] for row in selected):
                         raise AppError("workout_alternative_already_selected")
-                if sport == "rowing" or entry.get("selected") is False:
+                supported = sport in GARMIN_WORKOUT_SPORTS
+                if not supported or entry.get("selected") is False:
                     result.update(
                         local_id=self.save_local_workout(entry, request_id),
                         status="succeeded",
                         sport=sport,
                         role=entry.get("role", "required"),
-                        publication="unsupported" if sport == "rowing" else "not_requested",
+                        publication="not_requested" if supported else "unsupported",
                         planning="choice" if entry.get("selected") is False else "local_only",
                     )
                     results.append(result)

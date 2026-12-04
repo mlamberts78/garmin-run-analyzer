@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .config import AppError
+from .sports import SPORT_TYPES
 from .util import compact
 
 Day = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
@@ -16,7 +17,9 @@ PreviewId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 Classification = Literal[
     "recovery", "easy", "long", "tempo", "threshold", "interval", "race", "other"
 ]
-Sport = Literal["running", "cycling", "rowing"]
+Sport = Literal[
+    "running", "cycling", "rowing", "walking", "hiking", "swimming", "strength_training"
+]
 WorkoutTarget = Literal[
     "pace", "heart_rate", "power", "cadence", "speed", "rowing_pace", "stroke_rate"
 ]
@@ -24,12 +27,22 @@ SPORT_TARGETS: dict[str, set[str]] = {
     "running": {"pace", "heart_rate", "power", "cadence"},
     "cycling": {"speed", "heart_rate", "power", "cadence"},
     "rowing": {"rowing_pace", "heart_rate", "power", "stroke_rate"},
+    "walking": {"pace", "heart_rate"},
+    "hiking": {"pace", "heart_rate"},
+    "swimming": set(),
+    "strength_training": set(),
 }
 SPORT_SUBTYPES = {
     "running": {"outdoor", "indoor", "treadmill", "virtual", "trail"},
-    "cycling": {"indoor", "outdoor", "virtual"},
+    "cycling": {"indoor", "outdoor", "virtual"}
+    | (SPORT_TYPES["cycling"] - {"cycling", "indoor_cycling", "virtual_ride"}),
     "rowing": {"indoor", "outdoor"},
+    "walking": {"indoor", "outdoor"},
+    "hiking": set(),
+    "swimming": {"lap_swimming", "open_water_swimming"},
+    "strength_training": set(),
 }
+GARMIN_WORKOUT_SPORTS = frozenset({"running", "cycling"})
 
 
 def local_day(value: str) -> date:
@@ -117,7 +130,10 @@ class StructuredWorkout(Model):
     name: Annotated[str, Field(min_length=1, max_length=80)]
     description: Annotated[str, Field(max_length=700)] = ""
     sport_type: Sport = "running"
-    activity_type: Literal["outdoor", "indoor", "treadmill", "virtual", "trail"] | None = None
+    activity_type: Annotated[
+        str | None,
+        Field(description="Use a subtype from get_supported_workout_sports for the chosen sport."),
+    ] = None
     classification: Classification = "other"
     purpose: Annotated[str, Field(max_length=200)] = ""
     notes: Annotated[str, Field(max_length=500)] = ""
@@ -138,6 +154,11 @@ class StructuredWorkout(Model):
             raise ValueError("Too many workout steps")
         if self.scheduled_date is not None:
             local_day(self.scheduled_date)
+        if self.sport_type == "cycling":
+            if self.activity_type == "indoor_cycling":
+                self.activity_type = "indoor"
+            elif self.activity_type == "virtual_ride":
+                self.activity_type = "virtual"
         if (
             self.activity_type is not None
             and self.activity_type not in SPORT_SUBTYPES[self.sport_type]
@@ -299,8 +320,8 @@ def sport_capabilities() -> dict[str, Any]:
         sport: {
             "target_types": sorted(targets),
             "activity_types": sorted(SPORT_SUBTYPES[sport]),
-            "structured_garmin_publication": sport in {"running", "cycling"},
-            "garmin_calendar_scheduling": sport in {"running", "cycling"},
+            "structured_garmin_publication": sport in GARMIN_WORKOUT_SPORTS,
+            "garmin_calendar_scheduling": sport in GARMIN_WORKOUT_SPORTS,
             "local_planning": True,
             "garmin_preserves_activity_subtype": False,
             "device_sync_verification": "unavailable",
@@ -518,7 +539,7 @@ def garmin_payload(workout: StructuredWorkout, marker: str) -> dict[str, Any]:
         RunningWorkout as GarminWorkout,
     )
 
-    if workout.sport_type == "rowing":
+    if workout.sport_type not in GARMIN_WORKOUT_SPORTS:
         raise AppError("workout_garmin_sport_unsupported")
     workout_factory = GarminWorkout if workout.sport_type == "running" else GarminCyclingWorkout
     sport_id = 1 if workout.sport_type == "running" else 2

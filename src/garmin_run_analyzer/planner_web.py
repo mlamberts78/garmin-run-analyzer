@@ -5,10 +5,12 @@ from typing import Any
 from urllib.parse import urlencode
 
 from .config import AppError
+from .dashboard_language import translate
 from .planner_events import event_context, refresh_events
 from .planner_preferences import WEEKDAYS, AvailabilityException, PlanningPreferences, rule_for_day
 from .planner_reconciliation import accept_calendar_change, reconcile, reconciliation_status
 from .web_components import (
+    activity_name,
     clock_time,
     days_until,
     display_date,
@@ -21,7 +23,7 @@ from .web_components import (
     text,
     verbatim,
 )
-from .workout_model import StructuredWorkout, local_day, parse_model, workout_summary
+from .workout_model import SPORT_TARGETS, StructuredWorkout, local_day, parse_model, workout_summary
 from .workout_service import WorkoutManager, positive_id
 
 SPORT_LABELS = {
@@ -31,7 +33,15 @@ SPORT_LABELS = {
     "walking": "Wandelen",
     "hiking": "Trektocht",
     "swimming": "Zwemmen",
+    "strength_training": "Krachttraining",
     "other": "Overig",
+}
+WORKOUT_ENVIRONMENTS = {
+    "outdoor": "Buiten",
+    "indoor": "Binnen",
+    "treadmill": "Loopband",
+    "virtual": "Virtueel",
+    "trail": "Trail",
 }
 DAY_LABELS: dict[str, str] = dict(
     zip(
@@ -44,6 +54,16 @@ DAY_LABELS: dict[str, str] = dict(
 
 def href(path: str, **values: Any) -> str:
     return text(f"{path}?{urlencode(values)}")
+
+
+def workout_sport_label(sport: str, activity_type: str | None) -> str:
+    if activity_type is None:
+        return translate(SPORT_LABELS[sport])
+    if activity_type in WORKOUT_ENVIRONMENTS:
+        return (
+            f"{translate(SPORT_LABELS[sport])} · {translate(WORKOUT_ENVIRONMENTS[activity_type])}"
+        )
+    return translate(activity_name(activity_type))
 
 
 def page(body: str, title: str = "Agenda", *, active: str = "/planner") -> str:
@@ -155,7 +175,7 @@ def preferences_page(service: WorkoutManager, csrf: str, exception_id: str = "")
     rest_days = configured.get("mandatory_rest_days") or []
     sport_options = {
         "": "Geen voorkeur",
-        **{key: SPORT_LABELS[key] for key in ("running", "cycling", "rowing")},
+        **{key: SPORT_LABELS[key] for key in SPORT_TARGETS},
     }
     sports = {key: value for key, value in sport_options.items() if key}
     daily = []
@@ -513,7 +533,7 @@ def library_page(service: WorkoutManager, query: dict[str, list[str]]) -> str:
             workouts.append(
                 (
                     f'<a href="{href("/planner/workout", id=row["garmin_id"])}">{verbatim(workout.name)}</a>',
-                    SPORT_LABELS[workout.sport_type],
+                    workout_sport_label(workout.sport_type, workout.activity_type),
                     "Beheerd",
                 )
             )
@@ -545,7 +565,7 @@ def library_page(service: WorkoutManager, query: dict[str, list[str]]) -> str:
             "Sport",
             {
                 "": "Alle sporten",
-                **{key: SPORT_LABELS[key] for key in ("running", "cycling", "rowing", "other")},
+                **SPORT_LABELS,
             },
             sport,
         )

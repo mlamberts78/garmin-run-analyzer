@@ -394,6 +394,10 @@ def test_mcp_workout_preview_and_explicit_publication_share_the_same_definition(
         } <= tools.keys()
         assert tools["delete_workout"].annotations.destructiveHint
         assert tools["preview_running_workout"].annotations.readOnlyHint
+        _, capabilities = await server.call_tool("get_supported_workout_sports", {})
+        assert "gravel_cycling" in capabilities["sports"]["cycling"]["activity_types"]
+        assert capabilities["sports"]["swimming"]["local_planning"]
+        assert not capabilities["sports"]["swimming"]["garmin_calendar_scheduling"]
         assert not fake.calls
         _, outcome = await server.call_tool(
             "create_and_schedule_running_workout", {"preview_id": identifier}

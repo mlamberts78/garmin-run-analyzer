@@ -406,6 +406,7 @@ def compare_period(
                 "name": workout.name,
                 "classification": workout.classification,
                 "sport": workout.sport_type,
+                "activity_type": workout.activity_type,
                 "role": role,
                 "alternative_group": entry["alternative_group"],
                 "status": state,

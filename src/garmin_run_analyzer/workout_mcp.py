@@ -111,19 +111,19 @@ def register_workout_tools(server: FastMCP, service: WorkoutManager) -> None:
 
     @server.tool(annotations=read)
     async def get_supported_workout_sports() -> dict[str, Any]:
-        """Get allowed structured workout targets and calendar capabilities. Rowing is planned locally. Cycling speed uses km/h and rowing pace uses seconds per 500 m."""
+        """List supported sports, sport-specific activity variants, target types and local or Garmin calendar capabilities. Cycling speed uses km/h and rowing pace uses seconds per 500 m."""
         return {"sports": sport_capabilities(), "watch_sync": "unknown"}
 
     @server.tool(annotations=write)
     async def preview_workout(workout: StructuredWorkout) -> dict[str, Any]:
-        """Validate a structured running, cycling or rowing workout and estimate volume without publishing it."""
+        """Validate a structured workout for a supported sport and estimate volume without publishing it."""
         return await result(service.preview, workout, "mcp")
 
     @server.tool(annotations=write)
     async def create_workout(
         workout: StructuredWorkout, schedule: bool = True, additional_session: bool = False
     ) -> dict[str, Any]:
-        """On explicit request publish a running or cycling workout, or save rowing locally. A scheduled workout without a date defaults to today. Set additional_session only when asked to add an extra same-day session."""
+        """On explicit request publish a running or cycling workout, or save another supported sport in the local planner. A scheduled workout without a date defaults to today. Set additional_session only when asked to add an extra same-day session."""
         return await result(
             service.submit_workout,
             "create_schedule" if schedule else "create",
@@ -135,7 +135,7 @@ def register_workout_tools(server: FastMCP, service: WorkoutManager) -> None:
     async def replace_scheduled_workout(
         occurrence_id: GarminId, workout: StructuredWorkout, allow_local_only: bool = False
     ) -> dict[str, Any]:
-        """Replace one managed occurrence on its original date. For rowing, set allow_local_only only once the athlete agrees that the replacement will be in the local planner and the original will be removed from Garmin."""
+        """Replace one managed occurrence on its original date. For a local-only sport, set allow_local_only only once the athlete agrees that the replacement stays in the local planner and the original will be removed from Garmin."""
         return await result(
             service.submit_replacement, occurrence_id, workout, allow_local_only=allow_local_only
         )
@@ -152,7 +152,7 @@ def register_workout_tools(server: FastMCP, service: WorkoutManager) -> None:
 
     @server.tool(annotations=write)
     async def publish_multisport_plan(plan: MultisportPlan) -> dict[str, Any]:
-        """Publish explicitly requested selected running and cycling sessions, and save rowing and unselected choices locally. Optional sessions and alternatives must be explicitly selected. Continue batch operations with continue_training_plan."""
+        """Publish explicitly requested selected running and cycling sessions. Save other supported sports and unselected choices locally. Continue batch operations with continue_training_plan."""
         return await result(service.submit_multisport, plan)
 
     @server.tool(annotations=read)
