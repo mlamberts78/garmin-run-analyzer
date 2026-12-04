@@ -995,7 +995,7 @@ def test_dashboard_shows_todays_workouts_and_distinct_garmin_events(tmp_path, mo
         assert top.count("Synthetic 10 Miles") == 1 and top.count("Synthetic Marathon") == 1
         assert '<p class="label">Eerstvolgend</p>' in top and "Primair in Garmin" in top
         assert "Geen doeltijd ingesteld" in top
-        assert top.index("Vandaag") < top.index("Trainingsperiode")
+        assert top.index("Vandaag") < top.index("Periode en datum kiezen")
 
 
 @pytest.mark.parametrize(
@@ -1061,6 +1061,12 @@ def test_calendar_shows_stored_metrics_status_and_compact_month_entries(tmp_path
         assert "Hardlopen · Drempel" not in linked and "150 bpm" not in linked
         assert 'href="/runs/4321">Activiteit</a>' in linked
         assert 'action="/planner/remove-occurrence"' not in month
+
+        year = request(server, f"/planner?date={DAY}&period=year")[2]
+        assert "Workouts in de planner" in year
+        assert (
+            'date=2026-12-01&amp;period=month">December 2026</a></td><td>1</td><td>3</td>' in year
+        )
 
 
 def test_calendar_marks_missed_optional_and_problem_entries(tmp_path, monkeypatch):

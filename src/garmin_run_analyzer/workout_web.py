@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from calendar import monthrange
+from collections import Counter
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from typing import Any
@@ -31,18 +31,22 @@ from .planner_web import (
 )
 from .sports import stored_sport
 from .store import open_store
-from .util import calendar_period_start, compact
+from .util import compact
 from .web_components import (
+    PERIOD_CHOICES,
     activity_metrics,
     activity_name,
     analysis_link,
     coaching_update_panel,
     display_date,
     display_month,
+    display_range,
     distance,
     duration,
     kpi_strip,
     per_km,
+    period_bounds,
+    period_picker,
     table,
     text,
     verbatim,
@@ -475,6 +479,50 @@ def calendar_entry(
     )
 
 
+def calendar_year(service: WorkoutManager, start: date, stop: date) -> str:
+    planned = {
+        row["month"]: row["sessions"]
+        for row in service.rows(
+            """SELECT substr(day,1,7) AS month, count(*) AS sessions FROM (
+                   SELECT day FROM workout_occurrences WHERE state='published' AND day>=? AND day<?
+                   UNION ALL
+                   SELECT day FROM local_training_sessions WHERE state='planned' AND day>=? AND day<?
+               ) GROUP BY month""",
+            start.isoformat(),
+            stop.isoformat(),
+            start.isoformat(),
+            stop.isoformat(),
+        )
+    }
+    recorded: Counter[str] = Counter()
+    if (service.cfg.data / "analyzer.sqlite3").is_file():
+        with open_store(service.cfg.data) as store:
+            rows = store.training_activities(
+                datetime.combine(start, time.min, service.zone).timestamp(),
+                datetime.combine(stop, time.min, service.zone).timestamp(),
+            )
+            recorded.update(
+                datetime.fromtimestamp(row["started"], service.zone).strftime("%Y-%m")
+                for row in rows
+            )
+    months = (start.replace(month=index) for index in range(1, 13))
+    return (
+        '<section class="panel">'
+        + table(
+            ("Maand", "Workouts in de planner", "Uitgevoerde activiteiten"),
+            [
+                (
+                    f'<a href="{href("/planner", date=month, period="month")}">{display_month(month)}</a>',
+                    str(planned.get(month.isoformat()[:7], 0)),
+                    str(recorded[month.isoformat()[:7]]),
+                )
+                for month in months
+            ],
+        )
+        + "</section>"
+    )
+
+
 def calendar_html(
     service: WorkoutManager,
     selected: date,
@@ -482,12 +530,43 @@ def calendar_html(
     csrf: str,
     live: bool,
 ) -> str:
-    if period not in {"week", "month"}:
+    if period not in PERIOD_CHOICES:
         raise AppError("invalid_workout_calendar_range")
-    compact = period == "month"
-    start = calendar_period_start(selected, period)
-    days = 7 if period == "week" else monthrange(start.year, start.month)[1]
-    end = start + timedelta(days=days - 1)
+    start, stop = period_bounds(period, selected)
+    end = stop - timedelta(days=1)
+    days = (stop - start).days
+    compact = days > 7
+    today = service.today()
+    period_name = (
+        f"Week {start.isocalendar().week}"
+        if period == "week"
+        else display_month(start)
+        if period == "month"
+        else display_date(start)
+        if period == "day"
+        else str(start.year)
+        if period == "year"
+        else PERIOD_CHOICES[period]
+    )
+    span = (
+        ""
+        if period == "day"
+        else f"{display_date(start)} t/m {display_date(end)}"
+        if period in {"week", "month"}
+        else display_range(start, end)
+    )
+    page_heading = f"""<div class="heading"><div><h1>Agenda</h1><p class="planner-period"><strong>{period_name}</strong> <span class="muted">{span}</span></p></div>
+<a class="button" href="/planner/builder">Workout maken</a></div>"""
+    actions = (
+        f'<a href="{href("/planner", date=selected, period=period, live=1)}">Garmin-agenda ophalen</a>'
+        if period != "year"
+        else ""
+    )
+    controls = period_picker(
+        "/planner", period, selected, today, (start, stop), actions=actions, allow_future=True
+    )
+    if period == "year":
+        return page(f"{page_heading}{controls}{calendar_year(service, start, stop)}")
     report = review_period(service, start, end, activity_limit=None)
     entries = report["workouts"]
     local_workouts = report["local_workouts"]
@@ -724,11 +803,13 @@ def calendar_html(
                         )
                     )
     active_days = []
-    today = service.today()
     for index in range(days):
         day = start + timedelta(days=index)
         key = day.isoformat()
         weekday = WEEKDAYS_SHORT[language.get()][day.weekday()]
+        day_label = (
+            display_date(day, include_year=False) if period.startswith("rolling") else day.day
+        )
         local = local_days.get(key)
         rule = rule_for_day(preferences, day)
         local_card = ""
@@ -776,27 +857,16 @@ def calendar_html(
         classes = "planner-day" + (" planner-today" if day == today else "")
         classes += "" if content else " planner-empty"
         heading = (
-            f'<time datetime="{key}" aria-current="date">{weekday} {day.day}</time> '
+            f'<time datetime="{key}" aria-current="date">{weekday} {day_label}</time> '
             '<span class="today-badge">Vandaag</span>'
             if day == today
-            else f'<time datetime="{key}">{weekday} {day.day}</time>'
+            else f'<time datetime="{key}">{weekday} {day_label}</time>'
         )
         active_days.append(
             f'<section class="{classes}"><h3>{heading}</h3><ul>{content}</ul></section>'
         )
-    if period == "month":
+    if compact:
         active_days[:0] = ['<div class="planner-skip" aria-hidden="true"></div>'] * start.weekday()
-    prev, following = start - timedelta(days=1), end + timedelta(days=1)
-    week_number = start.isocalendar().week
-    period_name = f"Week {week_number}" if period == "week" else display_month(start)
-    span = f"{display_date(start)} t/m {display_date(end)}"
-    controls = f'''<div class="planner-toolbar"><nav class="tabs" aria-label="Agendaweergave">
-<a href="{href("/planner", date=selected, period="week")}"{" aria-current=page" if period == "week" else ""}>Week</a>
-<a href="{href("/planner", date=selected, period="month")}"{" aria-current=page" if period == "month" else ""}>Maand</a></nav>
-<nav class="tabs" aria-label="Agendaperiode"><a href="{href("/planner", date=prev, period=period)}">Vorige<span class="visually-hidden"> {"week" if period == "week" else "maand"}</span></a>
-<a href="{href("/planner", period=period)}">Vandaag</a>
-<a href="{href("/planner", date=following, period=period)}">Volgende<span class="visually-hidden"> {"week" if period == "week" else "maand"}</span></a></nav>
-<a class="button secondary" href="{href("/planner", date=selected, period=period, live=1)}">Garmin-agenda ophalen</a></div>'''
     waiting = (
         table(("Workout of plan", "Actie", "Status", "Bron"), pending)
         if pending
@@ -815,9 +885,9 @@ def calendar_html(
         notice += '<p class="message">De Garmin-agenda wijkt af van de planning. <a href="/planner/reconcile">Bekijk de verschillen</a>.</p>'
     weekdays = "".join(f"<span>{name}</span>" for name in WEEKDAYS_SHORT[language.get()])
     header = f'<div class="planner-weekdays" aria-hidden="true">{weekdays}</div>' if compact else ""
-    return page(f"""<div class="heading"><div><h1>Agenda</h1><p class="planner-period"><strong>{period_name}</strong> <span class="muted">{span}</span></p></div>
-<a class="button" href="/planner/builder">Workout maken</a></div>{controls}{notice}{coaching_update_panel(update, service.zone)}{progress_summary(report, period)}
-<section class="panel{" planner-month" if compact else ""}" aria-label="Agenda {text(period_name)}">{event_link}{header}<div class="planner-calendar">{"".join(active_days)}</div></section>{period_progress(report)}{comparisons(entries)}
+    calendar_class = " planner-month" if compact else " planner-single-day" if days == 1 else ""
+    return page(f"""{page_heading}{controls}{notice}{coaching_update_panel(update, service.zone)}{progress_summary(report)}
+<section class="panel{calendar_class}" aria-label="Agenda {text(period_name)}">{event_link}{header}<div class="planner-calendar">{"".join(active_days)}</div></section>{period_progress(report)}{comparisons(entries)}
 <details class="panel"><summary>Publicatie en verzoeken</summary>{waiting}</details>""")
 
 
@@ -831,7 +901,7 @@ def planned_amount(value: dict[str, Any], formatter: Callable[[float | None], st
     return formatter(value["value"])
 
 
-def progress_summary(report: dict[str, Any], period: str) -> str:
+def progress_summary(report: dict[str, Any]) -> str:
     """Compact planned-versus-completed totals per sport, shown above the calendar."""
     planned, actual, items = report["planned"], report["actual"], []
     for sport in SPORT_TARGETS:
@@ -862,11 +932,10 @@ def progress_summary(report: dict[str, Any], period: str) -> str:
                 " · ".join(notes),
             )
         )
-    label = "deze week" if period == "week" else "deze maand"
     if not items:
         return (
             '<section class="panel planner-progress"><h2>Voortgang</h2>'
-            f'<p class="muted">Nog geen geplande of uitgevoerde trainingen {label}.</p></section>'
+            '<p class="muted">Nog geen geplande of uitgevoerde trainingen in deze periode.</p></section>'
         )
     total = (actual.get("total_duration_s") or {}).get("recorded_sum")
     items.append(
@@ -1481,7 +1550,7 @@ def handle_post(service: WorkoutManager, path: str, form: dict[str, list[str]]) 
     if path == "/planner/remove-occurrence":
         selected = local_day(field("view_date"))
         period = field("period")
-        if period not in {"week", "month"}:
+        if period not in PERIOD_CHOICES:
             raise AppError("invalid_workout_calendar_range")
         occurrence_id: int | str | None = (
             ident

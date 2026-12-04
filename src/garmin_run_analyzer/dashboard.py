@@ -98,6 +98,8 @@ from .util import (
 )
 from .web_components import (
     ANALYSIS_MARKDOWN,
+    PERIOD_CHOICES,
+    ROLLING_DAYS,
     RUN_NAMES,
     activity_name,
     activity_rate,
@@ -107,6 +109,7 @@ from .web_components import (
     coaching_update_panel,
     display_date,
     display_month,
+    display_range,
     distance,
     duration,
     format_number,
@@ -116,6 +119,8 @@ from .web_components import (
     layout,
     measure,
     per_km,
+    period_bounds,
+    period_picker,
     running_distribution,
     table,
     text,
@@ -155,19 +160,7 @@ REMOVE_CHATGPT_ANALYSIS_PATH = re.compile(
 )
 WEEK_PATH = re.compile(r"/weeks/([0-9]{4}-[0-9]{2}-[0-9]{2})")
 CALENDAR_PERIODS = ("day", "week", "month")
-ROLLING_PERIODS = {"rolling7": 7, "rolling28": 28, "weeks12": 84}
-SUMMARY_PERIODS = (*CALENDAR_PERIODS, *ROLLING_PERIODS, "year", "custom")
-PERIOD_LABELS = {
-    "day": "Dag",
-    "week": "Week",
-    "month": "Maand",
-    "rolling7": "7 dagen",
-    "rolling28": "28 dagen",
-    "weeks12": "12 weken",
-    "year": "Jaar",
-    "custom": "Zelf kiezen",
-}
-COMPARISON_PERIODS = {"week": "Weken", "month": "Maanden"}
+SUMMARY_PERIODS = {*PERIOD_CHOICES, *ROLLING_DAYS, "custom"}
 COMPARISON_COLUMNS = 6
 COMPARISON_HEALTH = (
     ("Slaap totaal", "sleep_duration", sum),
@@ -600,25 +593,6 @@ def health_url(day: date, period: str | int, metric: str = "") -> str:
     )
 
 
-def health_tabs(day: date, period: str | int, metric: str, *, view: str = "") -> str:
-    labels: dict[str | int, str] = {
-        "day": "Dag",
-        "week": "Week",
-        "month": "Maand",
-        7: "7 dagen",
-        28: "28 dagen",
-        90: "90 dagen",
-        180: "6 maanden",
-        365: "1 jaar",
-        "archive": "Volledige historie",
-    }
-    tabs = "".join(
-        f'<a href="{text(health_url(day, item, metric))}{f"&amp;view={view}" if view else ""}"{' aria-current="page"' if item == period else ""}>{label}</a>'
-        for item, label in labels.items()
-    )
-    return f'<nav aria-label="Gezondheidsperiode">{tabs}</nav>'
-
-
 def health_archive(config: Config, selected: date, today: date, metric: str) -> str:
     months = []
     composition = metric == BODY_COMPOSITION_VIEW
@@ -651,7 +625,7 @@ def health_archive(config: Config, selected: date, today: date, metric: str) -> 
         context = f'<p class="muted">{text(label)} · <a href="{text(health_url(selected, "archive"))}">Alle metingen</a></p>'
     return layout(
         "Gezondheidsarchief",
-        f'<h1 class="heading">Gezondheidsarchief</h1><section class="panel">{health_tabs(selected, "archive", metric)}</section>'
+        f'<h1 class="heading">Gezondheidsarchief</h1>{period_picker("/health", "archive", selected, today, None, filters={"metric": metric})}'
         f'<section class="panel" id="health-archive"><h2>Opgeslagen maanden</h2>{context}{content}</section>',
     )
 
@@ -1152,16 +1126,9 @@ def health_overview(
     today = now.astimezone(zone).date()
     composition = metric == BODY_COMPOSITION_VIEW
     legacy = isinstance(period, int)
-    if isinstance(period, int):
-        end = selected_date
-        start = previous_date(end, period - 1)
-        next_date = min(today, end + timedelta(days=period)) if end < today else None
-        title = f"{display_date(start)} t/m {display_date(end)}"
-    else:
-        start, stop = summary_window(period, selected_date.isoformat(), today)
-        end = min(today, stop - timedelta(days=1))
-        next_date = stop if stop <= today else None
-        title = period_title(period, start)
+    start, stop = period_bounds(period, selected_date)
+    end = min(today, stop - timedelta(days=1))
+    title = period_title(period, start, stop)
     day_period = period if legacy else "day"
     days = (end - start).days + 1
     cache: Cache = {}
@@ -1360,7 +1327,6 @@ def health_overview(
         else ""
     )
     unsupported = ", ".join(UNSUPPORTED_LABELS[name] for name in UNSUPPORTED_METRICS)
-    hidden_metric = f'<input type="hidden" name="metric" value="{text(metric)}">' if metric else ""
     groups = (
         '<nav class="tabs health-groups" aria-label="Gezondheidsweergaven">'
         + "".join(
@@ -1407,23 +1373,24 @@ def health_overview(
         if metric
         else ""
     )
-    previous_url = text(health_url(previous_date(start, 1), period, metric))
-    today_url = text(health_url(today, period, metric))
-    next_link = (
-        f'<a href="{text(health_url(next_date, period, metric))}">Volgende</a>' if next_date else ""
+    controls = period_picker(
+        "/health",
+        period,
+        selected_date,
+        today,
+        (start, stop),
+        filters={"metric": metric, "view": view},
+        actions=(
+            f'<a href="{text(comparison_url(period, selected_date))}">Periodes vergelijken</a>'
+            f'<a href="{text(health_url(selected_date, "archive", metric))}">Volledige historie</a>'
+        ),
     )
-    period_parameter = "days" if legacy else "period"
     heading = BODY_COMPOSITION_LABEL if composition else "Gezondheid en herstel"
     main = f"{content}{status}"
-    hidden_view = f'<input type="hidden" name="view" value="{view}">' if view else ""
     return layout(
         "Gezondheid",
         f'''{back}<div class="heading"><div><h1>{heading}</h1><p class="muted">{text(title)}</p></div><a class="button secondary" href="{text(health_url(selected_date, period, metric))}">Vernieuwen</a></div>
-{groups}<section class="panel" aria-labelledby="health-period-picker"><h2 id="health-period-picker">Periode en datum kiezen</h2><div class="heading health-controls">{health_tabs(selected_date, period, metric, view=view)}<form class="controls" action="/health">
-<input type="hidden" name="{period_parameter}" value="{period}">{hidden_metric}{hidden_view}
-<label>Datum <input type="date" name="date" value="{selected_date.isoformat()}" max="{today.isoformat()}" required></label>
-<button class="secondary" type="submit">Tonen</button></form></div>
-<nav class="health-period-actions" aria-label="Periodes in het gezondheidsoverzicht"><a href="{previous_url}">Vorige</a><a href="{today_url}">Vandaag</a>{next_link}<a href="{text(comparison_url(period, selected_date))}">Periodes vergelijken</a></nav></section>
+{groups}{controls}
 {main}<details class="panel"><summary>Synchronisatie en beschikbare gegevens</summary>{sync}{sync_note}{other_sync}{day_detail}
 <p class="muted">De Garmin Personal API levert geen gegevens voor {text(unsupported)}.</p></details>''',
     )
@@ -1965,44 +1932,33 @@ def summary_window(period: str, value: str, today: date, from_value: str = "") -
     selected = date.fromisoformat(value)
     if value != selected.isoformat() or selected > today or period not in SUMMARY_PERIODS:
         raise ValueError("invalid_summary_window")
-    if period == "month":
-        start = selected.replace(day=1)
-        return start, (start + timedelta(days=32)).replace(day=1)
-    if period == "week":
-        start = selected - timedelta(days=selected.weekday())
-        return start, start + timedelta(days=7)
-    if period == "year":
-        return selected.replace(month=1, day=1), date(selected.year + 1, 1, 1)
-    if period in ROLLING_PERIODS:
-        return previous_date(selected, ROLLING_PERIODS[period] - 1), selected + timedelta(days=1)
     if period == "custom":
         start = date.fromisoformat(from_value) if from_value else previous_date(selected, 27)
         if not 0 <= (selected - start).days < 366:
             raise ValueError("invalid_summary_window")
         return start, selected + timedelta(days=1)
-    return selected, selected + timedelta(days=1)
+    return period_bounds(period, selected)
 
 
 def summary_url(period: str, day: date, sport: str = "") -> str:
     return f"/summary?period={period}&date={day.isoformat()}" + (f"&sport={sport}" if sport else "")
 
 
-def period_title(period: str, start: date) -> str:
+def period_title(period: str | int, start: date, stop: date) -> str:
     if period == "month":
         return display_month(start)
-    if period == "week":
-        end = start + timedelta(days=6)
-        first = display_date(start, include_year=start.year != end.year)
-        return f"{translate('Week van')} {first} – {display_date(end)}"
     if period == "year":
         return str(start.year)
-    if period in ("custom", *ROLLING_PERIODS):
-        return f"{PERIOD_LABELS[period]} vanaf {display_date(start)}"
-    return display_date(start)
+    if period == "day" or stop == start + timedelta(days=1):
+        return display_date(start)
+    dates = display_range(start, stop - timedelta(days=1))
+    return f"{translate('Week van')} {dates}" if period == "week" else dates
 
 
 def comparison_url(period: str | int, day: date) -> str:
-    if period not in COMPARISON_PERIODS:
+    if isinstance(period, int):
+        period = f"rolling{period}"
+    if period not in PERIOD_CHOICES:
         period = "week"
     return f"/compare?period={period}&date={day.isoformat()}"
 
@@ -2054,7 +2010,7 @@ def period_comparison(config: Config, period: str, value: str) -> str:
     zone = ZoneInfo(config.timezone)
     now = utcnow().astimezone(zone)
     today = now.date()
-    if period not in COMPARISON_PERIODS:
+    if period not in PERIOD_CHOICES:
         raise ValueError("invalid_comparison_period")
     start, stop = summary_window(period, value, today)
     selected = date.fromisoformat(value)
@@ -2103,7 +2059,8 @@ def period_comparison(config: Config, period: str, value: str) -> str:
             )
         )
         ongoing_label = '<span class="muted summary-note">Lopende periode</span>' if ongoing else ""
-        label = display_month(begin) if period == "month" else display_date(begin)
+        label = display_date(begin) if period == "week" else period_title(period, begin, end)
+        anchor = period_end if period in ROLLING_DAYS else begin
         runs = [row for row in zone_rows if row["is_run"] and start_s <= row["started"] < stop_s]
         if runs:
             intensity = running_distribution(
@@ -2114,8 +2071,8 @@ def period_comparison(config: Config, period: str, value: str) -> str:
             )
             intensities.append(f"<section><h3>{text(label)}</h3>{intensity}</section>")
         headings.append(
-            f'<th scope="col"><a href="{text(summary_url(period, begin))}">{text(label)}</a>'
-            f'{ongoing_label}<a class="comparison-health-link" href="{text(health_url(begin, period))}">Gezondheid</a></th>'
+            f'<th scope="col"><a href="{text(summary_url(period, anchor))}">{text(label)}</a>'
+            f'{ongoing_label}<a class="comparison-health-link" href="{text(health_url(anchor, period))}">Gezondheid</a></th>'
         )
 
     tables = comparison_group(
@@ -2131,15 +2088,7 @@ def period_comparison(config: Config, period: str, value: str) -> str:
         training,
     )
     tables += comparison_group("Gezondheid", [row[0] for row in COMPARISON_HEALTH], health)
-    tabs = "".join(
-        f'<a href="{text(comparison_url(key, selected))}"{' aria-current="page"' if key == period else ""}>{label}</a>'
-        for key, label in COMPARISON_PERIODS.items()
-    )
-    previous_url = text(comparison_url(period, previous_date(start, 1)))
-    today_url = text(comparison_url(period, today))
-    next_link = (
-        f'<a href="{text(comparison_url(period, stop))}">Volgende</a>' if stop <= today else ""
-    )
+    controls = period_picker("/compare", period, selected, today, (start, stop))
     zone_comparison = (
         f'<details class="panel"><summary>Hardloopintensiteit per periode</summary><div class="compare-zones">{"".join(intensities)}</div></details>'
         if intensities
@@ -2147,17 +2096,13 @@ def period_comparison(config: Config, period: str, value: str) -> str:
     )
     return layout(
         "Periodes vergelijken",
-        f'''<h1 class="heading">Periodes vergelijken</h1>
-<section class="panel"><div class="heading health-controls"><nav aria-label="Soort periode">{tabs}</nav>
-<form class="controls" action="/compare"><input type="hidden" name="period" value="{period}">
-<label>Datum <input type="date" name="date" value="{selected.isoformat()}" max="{today.isoformat()}" required></label>
-<button class="secondary" type="submit">Tonen</button></form></div>
-<nav class="pagination" aria-label="Vergelijkingsperiodes"><a href="{previous_url}">Vorige</a><a href="{today_url}">Vandaag</a>{next_link}</nav></section>
+        f"""<h1 class="heading">Periodes vergelijken</h1>
+{controls}
 <section class="panel">
 <p class="muted chart-note">De tabel gebruikt lokaal opgeslagen gegevens. De lopende periode is nog onvolledig. Slaaptotalen tellen alleen gemeten dagen.</p>
 <div class="table-scroll" tabindex="0" role="region" aria-label="Vergelijking van training en gezondheid">
 <table class="comparison-table"><thead><tr><th scope="col">Meting</th>{"".join(headings)}</tr></thead>{tables}</table>
-</div></section>{zone_comparison}''',
+</div></section>{zone_comparison}""",
     )
 
 
@@ -2440,11 +2385,12 @@ def week_volume_view(
 
 
 def week_buckets(
-    rows: list[sqlite3.Row], now: datetime
+    rows: list[sqlite3.Row], now: datetime, start: date | None = None
 ) -> tuple[list[date], dict[date, list[sqlite3.Row]]]:
     today = now.date()
     current = today - timedelta(days=today.weekday())
-    weeks = [current - timedelta(weeks=offset) for offset in range(11, -1, -1)]
+    first = start - timedelta(days=start.weekday()) if start else previous_date(current, 77)
+    weeks = [first + timedelta(weeks=offset) for offset in range((current - first).days // 7 + 1)]
     bucket: dict[date, list[sqlite3.Row]] = {week: [] for week in weeks}
     for row in rows:
         day = datetime.fromtimestamp(row["started"], now.tzinfo).date()
@@ -2518,8 +2464,10 @@ def sport_volume(rows: list[sqlite3.Row], period_days: int, *, partial: bool) ->
     return kpi_strip(item for item in items if item[1] != "—")
 
 
-def weekly_charts(rows: list[sqlite3.Row], now: datetime) -> str:
-    weeks, bucket = week_buckets(rows, now)
+def weekly_charts(
+    rows: list[sqlite3.Row], now: datetime, start: date | None = None, *, ongoing: bool = True
+) -> str:
+    weeks, bucket = week_buckets(rows, now, start)
     totals = [running_totals(bucket[week]) for week in weeks]
     running_load = []
     all_load = []
@@ -2573,7 +2521,8 @@ def weekly_charts(rows: list[sqlite3.Row], now: datetime) -> str:
     )
     if not charts:
         return '<p class="muted">Na de eerste import verschijnen hier je trainingstrends.</p>'
-    return f'<div class="health-charts">{charts}</div><p class="muted chart-note">Grafieken uit opgeslagen gegevens. De laatste week loopt nog. Garmin-punten tellen mee voor activiteiten met een score.</p>'
+    partial = " De laatste week loopt nog." if ongoing else ""
+    return f'<div class="health-charts">{charts}</div><p class="muted chart-note">Grafieken uit opgeslagen gegevens.{partial} Garmin-punten tellen mee voor activiteiten met een score.</p>'
 
 
 def workload_charts(
@@ -2642,31 +2591,17 @@ def volume_comparison(
     return f'<p class="insight">{change} dan in de voorafgaande vergelijkbare periode.</p>'
 
 
-DASHBOARD_PERIODS = {
-    "week": "Deze week",
-    "previous-week": "Vorige week",
-    "month": "Deze maand",
-    "previous-month": "Vorige maand",
-    "rolling28": "Laatste 28 dagen",
-}
+DASHBOARD_PERIOD_ALIASES = {"previous-week": "week", "previous-month": "month"}
 
 
 def athlete_dashboard(
-    config: Config, selected: str, upcoming: str, queued: bool, today_view: str = ""
+    config: Config, period: str, anchor: date, upcoming: str, queued: bool, today_view: str = ""
 ) -> str:
     zone = ZoneInfo(config.timezone)
     now = utcnow().astimezone(zone)
     today = now.date()
     start_of_week = today - timedelta(days=today.weekday())
-    previous_week = selected == "previous-week"
-    previous_month = selected == "previous-month"
-    anchor = (
-        start_of_week - timedelta(days=1)
-        if previous_week
-        else (today.replace(day=1) - timedelta(days=1) if previous_month else today)
-    )
-    period = selected.removeprefix("previous-")
-    start, end = summary_window(period, anchor.isoformat(), today)
+    start, end = period_bounds(period, anchor)
     windows, prior = load_windows(
         period, start, end, now, previous_date(start, max(35, (end - start).days * 6))
     )
@@ -2678,7 +2613,8 @@ def athlete_dashboard(
     if (config.data / "analyzer.sqlite3").is_file():
         with open_store(config.data) as store:
             rows = store.activities_between(
-                min(history_start, prior[-1].start).timestamp(), now.timestamp()
+                min(history_start, prior[-1].start if prior else windows.start).timestamp(),
+                now.timestamp(),
             )
             daily = health_days(
                 read_health_cache(store, config.timezone, previous_date(today, 41), today)
@@ -2757,10 +2693,7 @@ def athlete_dashboard(
                 )
             )
         )
-    tabs = "".join(
-        f'<a href="/?period={key}"{" aria-current=page" if key == selected else ""}>{label}</a>'
-        for key, label in DASHBOARD_PERIODS.items()
-    )
+    picker = period_picker("/", period, anchor, today, (start, end))
     queued = queued or any((config.data / name).is_file() for name in (SYNC_REQUEST, SYNC_CLAIM))
     feedback = (
         '<p class="message" role="status">Garmin-synchronisatie staat in de wachtrij.</p>'
@@ -2773,8 +2706,8 @@ def athlete_dashboard(
 <p class="muted">{text(weekday_name(today).capitalize())} {display_date(today)}</p></div></div>{feedback}
 {f'<div class="today-grid">{today_view}</div>' if today_view else ""}
 {coaching_update_panel(update, zone, calendar_link=True)}
-<div class="heading period-heading"><h2>Trainingsperiode</h2><nav class="tabs" aria-label="Dashboardperiode">{tabs}</nav></div>
-<div class="athlete-grid"><section class="panel athlete-training"><div class="heading"><h2>Training</h2><a href="{summary_url(period, anchor)}">Naar training</a></div>{volume}{targets}
+{picker}
+<div class="athlete-grid"><section class="panel athlete-training"><div class="heading"><div><h2>Training</h2><p class="muted">{text(period_title(period, start, end))}</p></div><a href="{summary_url(period, anchor)}">Naar training</a></div>{volume}{targets}
 <h3>Trainingsintensiteit</h3>{intensity}</section>
 <section class="panel athlete-recovery"><div class="heading"><h2>Herstel</h2><a href="/health">Naar gezondheid</a></div>{recovery_overview(daily, today)}</section>
 <section class="panel athlete-latest"><h2>Laatste hardlooptraining</h2>{activity}</section></div>
@@ -2782,18 +2715,21 @@ def athlete_dashboard(
     )
 
 
-def performance_view(config: Config, span: int, surface: str) -> str:
+def performance_view(config: Config, period: str | int, selected: date, surface: str) -> str:
     zone = ZoneInfo(config.timezone)
     now = utcnow().astimezone(zone)
     today = now.date()
-    start = previous_date(today, span - 1)
+    start, stop = period_bounds(period, selected)
+    end = min(today, stop - timedelta(days=1))
+    period_end = datetime.combine(stop, time.min, zone)
+    cutoff = min(now, period_end)
     local_start = datetime.combine(start, time.min, zone)
     rows: list[sqlite3.Row] = []
     daily: dict[date, dict[str, Any]] = {}
     if (config.data / "analyzer.sqlite3").is_file():
         with open_store(config.data) as store:
-            rows = store.activities_between(local_start.timestamp(), now.timestamp())
-            daily = health_days(read_health_cache(store, config.timezone, start, today))
+            rows = store.activities_between(local_start.timestamp(), cutoff.timestamp())
+            daily = health_days(read_health_cache(store, config.timezone, start, end))
     runs = [row for row in rows if row["is_run"] and running_surface(row["kind"]) == surface]
     steady = []
     for row in runs:
@@ -2802,7 +2738,7 @@ def performance_view(config: Config, span: int, surface: str) -> str:
         value = aerobic_sample(json.loads(row["trend"] or "{}"), kind)
         if value is not None:
             steady.append((row, metrics, value))
-    dates = list(calendar_days(start, today))
+    dates = list(calendar_days(start, end))
     days: dict[date, dict[str, list[float]]] = {}
     if steady:
         ref_row, ref_metrics, (ref_pace, ref_heart, _) = steady[0]
@@ -2893,26 +2829,34 @@ def performance_view(config: Config, span: int, surface: str) -> str:
             ),
         )
     )
-    choices = select_options(
-        ((90, "90 dagen"), (180, "6 maanden"), (365, "1 jaar"), (1096, "3 jaar")), span
-    )
     surfaces = select_options(
         (("outdoor", "Buiten"), ("indoor", "Indoor en virtueel"), ("trail", "Trail")), surface
     )
-    controls = f'<form class="controls" action="/performance"><label>Periode <select name="days">{choices}</select></label><label>Omgeving <select name="surface">{surfaces}</select></label><button class="secondary">Tonen</button></form>'
+    controls = period_picker(
+        "/performance",
+        period,
+        selected,
+        today,
+        (start, stop),
+        filters={"surface": surface},
+        fields={"surface": f'<label>Omgeving <select name="surface">{surfaces}</select></label>'},
+    )
+    trends = weekly_charts(
+        runs, min(now, period_end - timedelta(microseconds=1)), start, ongoing=stop > today
+    )
     races = '<p class="muted">Geen expliciet gemarkeerde wedstrijden in deze selectie.</p>'
     if race_rows:
         races = table(("Datum", "Afstand", "Tijd"), race_rows[-15:])
     return layout(
         "Prestaties",
-        f"""<div class="heading page-intro"><div><h1>Prestaties</h1><p class="muted">Vergelijk constante lopen en volg je ontwikkeling</p></div>{controls}</div>
+        f"""<div class="heading page-intro"><div><h1>Prestaties</h1><p class="muted">{text(period_title(period, start, stop))}</p></div></div>{controls}
 <section class="panel"><h2>Aerobe efficiëntie</h2><p class="insight">{text(trend)}</p>
 <p class="muted">{sample_count} passen bij de meest recente vergelijkbare constante loop · {len(steady)} voldoen aan de meetcriteria.</p>
 <div class="health-charts">{efficiency}</div>
 <details><summary>Hoe de vergelijking werkt</summary><p>Tempo wordt vergeleken bij maximaal 7 bpm hartslagverschil, vergelijkbare duur, afstand en waar beschikbaar hoogteprofiel. Voor hartslag en vermogen geldt maximaal 5% verschil in tempo. De constante lopen voldoen aan de bestaande FIT-criteria voor pauzes, terrein, duur en meetdekking. Weersinvloeden kunnen meespelen.</p></details></section>
 <section class="panel"><h2>Conditie en afstand</h2><div class="health-charts">{fitness}</div>{'<p class="muted">Nog geen prestatiemetingen in deze periode.</p>' if not fitness else ""}
 <details><summary>Wedstrijden</summary>{races}</details></section>
-<details class="panel"><summary>Loopvolume en regelmaat</summary>{weekly_charts(runs, now)}</details>""",
+<details class="panel"><summary>Loopvolume en regelmaat</summary>{trends}</details>""",
     )
 
 
@@ -3268,26 +3212,25 @@ def period_detail(
                 )
             )
         by_date = f'<details class="panel"><summary>Dagelijkse trainingstotalen</summary>{table(("Datum", "Activiteiten", "Afstand", "Tijd", "Trainingsbelasting"), daily)}</details>'
-    period_label = period_title(period, start)
+    period_label = period_title(period, start, end)
     partial = start <= today < end
     latest = min(today, end - timedelta(days=1))
     selected_days = (latest - start).days + 1
-    options = select_options(PERIOD_LABELS.items(), period)
-    from_control = f'<label class="custom-range">Vanaf <input type="date" name="from" value="{start.isoformat()}" max="{today.isoformat()}"></label>'
-    previous_link = (
-        f'<a href="{text(summary_url(period, previous_date(start, 1), sport))}">Vorige</a>'
-        if period != "custom"
-        else ""
+    fields = {"sport": sport_select(sports or {}, sport)}
+    if period == "custom":
+        fields["from"] = (
+            f'<label>Vanaf <input type="date" name="from" value="{start.isoformat()}" max="{today.isoformat()}"></label>'
+        )
+    controls = period_picker(
+        "/summary",
+        period,
+        selected,
+        today,
+        (start, end),
+        filters={"sport": sport},
+        fields=fields,
+        actions=f'<a href="{text(comparison_url(period, selected))}">Periodes vergelijken</a>',
     )
-    next_link = (
-        f'<a href="{text(summary_url(period, end, sport))}">Volgende</a>'
-        if end <= today and period in (*CALENDAR_PERIODS, "year")
-        else ""
-    )
-    controls = f'''<div class="period-controls"><form class="controls" action="/summary"><label>Periode <select name="period">{options}</select></label>
-{from_control}<label>Datum <input type="date" name="date" value="{selected.isoformat()}" max="{today.isoformat()}" required></label>{sport_select(sports or {}, sport)}
-<button class="secondary" type="submit">Tonen</button></form>
-<nav aria-label="Periodes in het overzicht">{previous_link}{next_link}<a href="{text(comparison_url(period, selected))}">Periodes vergelijken</a></nav></div>'''
     types = (
         '<section class="panel"><h2>Trainingstypen</h2>'
         + kpi_strip(
@@ -4251,7 +4194,7 @@ class Handler(BaseHTTPRequestHandler):
                         if (
                             day.isoformat() != day_value
                             or day > today
-                            or period not in (*CALENDAR_PERIODS, "archive")
+                            or period not in {*PERIOD_CHOICES, *ROLLING_DAYS, "archive"}
                         ):
                             raise ValueError("invalid_health_period")
                 except ValueError:
@@ -4275,18 +4218,38 @@ class Handler(BaseHTTPRequestHandler):
                 )
             elif route.path == "/performance":
                 query = parse_qs(route.query)
-                span = query.get("days", ["90"])[0]
+                today = self.summary_today()
+                day_value = query.get("date", [today.isoformat()])[0]
                 surface = query.get("surface", ["outdoor"])[0]
-                if span not in {"90", "180", "365", "1096"} or surface not in {
-                    "outdoor",
-                    "indoor",
-                    "trail",
-                }:
+                try:
+                    performance_day = date.fromisoformat(day_value)
+                    if (
+                        performance_day.isoformat() != day_value
+                        or performance_day > today
+                        or surface not in {"outdoor", "indoor", "trail"}
+                    ):
+                        raise ValueError("invalid_performance_view")
+                    performance_period: str | int = query.get("period", ["rolling90"])[0]
+                    if "days" in query and "period" not in query:
+                        span = query["days"][0]
+                        if span not in {"90", "180", "365", "1096"}:
+                            raise ValueError("invalid_performance_period")
+                        performance_period = int(span)
+                    if (
+                        isinstance(performance_period, str)
+                        and performance_period not in PERIOD_CHOICES
+                    ):
+                        raise ValueError("invalid_performance_period")
+                except ValueError:
                     self.reply(
                         "Kies een geldige periode en omgeving.", status=HTTPStatus.BAD_REQUEST
                     )
                     return
-                self.reply(performance_view(self.server.config, int(span), surface))
+                self.reply(
+                    performance_view(
+                        self.server.config, performance_period, performance_day, surface
+                    )
+                )
             elif route.path == "/compare":
                 query = parse_qs(route.query, keep_blank_values=True)
                 try:
@@ -4339,8 +4302,24 @@ class Handler(BaseHTTPRequestHandler):
                 query = parse_qs(route.query)
                 if route.path == "/" and not {"page", "size", "quality"}.intersection(query):
                     selected = query.get("period", ["week"])[0]
-                    if selected not in DASHBOARD_PERIODS:
-                        self.reply("Kies een geldige periode.", status=HTTPStatus.BAD_REQUEST)
+                    today = self.summary_today()
+                    day_value = query.get("date", [today.isoformat()])[0]
+                    period = DASHBOARD_PERIOD_ALIASES.get(selected, selected)
+                    try:
+                        anchor = date.fromisoformat(day_value)
+                        if (
+                            anchor.isoformat() != day_value
+                            or anchor > today
+                            or period not in {*PERIOD_CHOICES, "rolling28"}
+                        ):
+                            raise ValueError("invalid_dashboard_period")
+                        if selected in DASHBOARD_PERIOD_ALIASES:
+                            first, _ = period_bounds(period, anchor)
+                            anchor = previous_date(first, 1)
+                    except ValueError:
+                        self.reply(
+                            "Kies een geldige datum en periode.", status=HTTPStatus.BAD_REQUEST
+                        )
                         return
                     config = self.server.config
                     upcoming = (
@@ -4363,7 +4342,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(
                         athlete_dashboard(
                             config,
-                            selected,
+                            period,
+                            anchor,
                             upcoming,
                             query.get("sync") == ["queued"],
                             today_view + workout_web.next_event_panel(workouts),

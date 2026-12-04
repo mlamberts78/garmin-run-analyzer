@@ -97,8 +97,10 @@ body:has(.chart-dialog[open]) { overflow: hidden; }
 .controls { display: flex; align-items: center; flex-wrap: wrap; gap: 0.7rem; }
 .controls label { color: var(--muted); }
 select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; padding: 0.4rem; color: inherit; background: #101b24; border: 1px solid var(--border); border-radius: 0.45rem; font: inherit; }
-.health-controls { margin-bottom: 0; }
-.health-period-actions { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .75rem; margin-block: .8rem .35rem; }
+.period-picker-line, .period-picker-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem 1rem; margin-top: .75rem; }
+.period-picker-line { justify-content: space-between; }
+.period-navigation { gap: .35rem; }
+.period-picker-actions { font-size: .9rem; }
 #archive { margin-bottom: 1.15rem; }
 #archive h3 { margin-block: 0 .4rem; }
 #archive p + p { margin-top: .45rem; }
@@ -155,8 +157,6 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .kpi-strip dd { margin: .15rem 0 0; font-size: clamp(1.05rem, 1.15vw, 1.5rem); font-weight: 690; font-variant-numeric: tabular-nums; }
 .kpi-strip small, .zone-row small { color: var(--muted); font-size: .78rem; }
 .insight { font-weight: 600; margin-block: .4rem .8rem; }
-.period-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .65rem; margin-block: 1rem; }
-.period-controls form:not(:has(option[value="custom"]:checked)) .custom-range { display: none; }
 .weekly-volume { margin-block: .7rem 1rem; }
 .volume-reference { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem; }
 .volume-reference strong { font-size: 1.15rem; }
@@ -181,12 +181,11 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .zone-distribution { margin-block: .65rem; }
 .health-groups { margin-block: .5rem 1rem; }
 .planner-calendar { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: .55rem; margin-top: 1rem; }
+.planner-single-day .planner-calendar { grid-template-columns: minmax(0, 1fr); }
 .planner-day { border: 1px solid var(--border); border-radius: .5rem; min-height: 7rem; padding: .5rem; }
 .planner-day h3 { margin: 0 0 .35rem; font-size: .88rem; color: var(--muted); }
 .planner-day ul { list-style: none; padding: 0; margin: 0; }
 .planner-nav { margin-block: 0.6rem 1rem; }
-.planner-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.4rem; margin-bottom: 1rem; }
-.planner-toolbar .button { margin-inline-start: auto; }
 .planner-today { border-color: var(--accent); background: #173029; box-shadow: inset 0 0 0 1px var(--accent); }
 .planner-today h3 { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; color: var(--accent); font-size: .95rem; font-weight: 750; }
 .today-badge { padding: 0 .4rem; border-radius: .3rem; background: var(--accent); color: #0d2420; font-size: .75rem; font-weight: 700; }
@@ -257,8 +256,6 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 .today-state { margin-block: .55rem .15rem; font-size: 1.25rem; font-weight: 650; }
 .event-summary + .event-summary { margin-top: .7rem; padding-top: .7rem; border-top: 1px solid var(--border); }
 .event-name { font-size: 1.15rem; font-weight: 650; overflow-wrap: anywhere; }
-.period-heading { margin-block: 1.4rem .8rem; }
-.period-heading h2 { margin: 0; }
 .planner-period { margin-top: .35rem; font-size: 1.1rem; }
 .planner-period .muted { margin-inline-start: .35rem; font-size: 1rem; }
 .planner-next-event { margin-bottom: .2rem; }
@@ -304,7 +301,6 @@ select, input[type="date"] { min-height: 2.6rem; margin-inline-start: 0.2rem; pa
 @media (max-width: 50rem) {
   .planner-calendar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .planner-skip, .planner-weekdays { display: none; }
-  .planner-toolbar .button { margin-inline-start: 0; }
   .planner-day.planner-empty, .planner-month .planner-day.planner-empty { min-height: 0; }
 }
 @media (max-width: 31rem) {

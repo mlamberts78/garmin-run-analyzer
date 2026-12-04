@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
-from datetime import date, datetime
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import date, datetime, timedelta
 from html import escape
 from itertools import pairwise
 from sqlite3 import Row
 from typing import Any
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from markdown_it import MarkdownIt
@@ -13,10 +14,20 @@ from markdown_it import MarkdownIt
 from .config import AthleteProfile
 from .dashboard_language import language, language_url, translate
 from .intelligence import Distribution, assess_distribution
-from .util import compact, iso_timestamp
+from .util import calendar_period_start, compact, iso_timestamp
 
 NUMBER_SEPARATORS = str.maketrans(",.", ".,")
 ANALYSIS_MARKDOWN = MarkdownIt("js-default").disable(["link", "autolink", "image"])
+PERIOD_CHOICES = {
+    "day": "Dag",
+    "week": "Week",
+    "month": "Maand",
+    "year": "Jaar",
+    "rolling7": "Laatste 7 dagen",
+    "rolling30": "Laatste 30 dagen",
+    "rolling90": "Laatste 90 dagen",
+}
+ROLLING_DAYS = {"rolling7": 7, "rolling30": 30, "rolling90": 90, "rolling28": 28, "weeks12": 84}
 
 
 ZONE_NAMES = ("Herstel", "Duur", "Tempo", "Drempel", "Hoge intensiteit")
@@ -201,6 +212,98 @@ def display_date(day: date, *, include_year: bool = True) -> str:
     month = ENGLISH_MONTHS if language.get() == "en" else MONTHS
     label = f"{day.day} {month[day.month - 1]}"
     return f"{label} {day.year}" if include_year else label
+
+
+def display_range(start: date, end: date) -> str:
+    first = display_date(start, include_year=start.year != end.year)
+    return f"{first} – {display_date(end)}"
+
+
+def period_bounds(period: str | int, day: date) -> tuple[date, date]:
+    """Return local calendar bounds with an exclusive end date."""
+    days = period if isinstance(period, int) else ROLLING_DAYS.get(period)
+    if days is not None:
+        start = date.fromordinal(max(1, day.toordinal() - days + 1))
+        return start, day + timedelta(days=1)
+    if period == "day":
+        return day, day + timedelta(days=1)
+    if period == "week":
+        start = calendar_period_start(day, period)
+        return start, start + timedelta(days=7)
+    if period == "month":
+        start = calendar_period_start(day, period)
+        return start, (start + timedelta(days=32)).replace(day=1)
+    if period == "year":
+        return date(day.year, 1, 1), date(day.year + 1, 1, 1)
+    raise ValueError("invalid_period")
+
+
+def period_picker(
+    path: str,
+    period: str | int,
+    selected: date,
+    today: date,
+    bounds: tuple[date, date] | None,
+    *,
+    filters: Mapping[str, str] | None = None,
+    fields: Mapping[str, str] | None = None,
+    actions: str = "",
+    allow_future: bool = False,
+) -> str:
+    filters = {name: value for name, value in (filters or {}).items() if value}
+    fields = fields or {}
+
+    def url(key: str | int, day: date | None) -> str:
+        params = {"date": day.isoformat()} if day else {}
+        params["days" if isinstance(key, int) else "period"] = str(key)
+        params.update(filters)
+        return text(f"{path}?{urlencode(params)}")
+
+    active = next((key for key, days in ROLLING_DAYS.items() if days == period), period)
+    tabs = "".join(
+        f'<a href="{url(key, selected)}"{' aria-current="page"' if key == active else ""}>{label}</a>'
+        for key, label in PERIOD_CHOICES.items()
+    )
+    line = ""
+    if bounds is not None:
+        start, stop = bounds
+        previous = start - timedelta(days=1) if start > date.min else None
+        next_day = stop
+        if isinstance(period, int) or period in ROLLING_DAYS:
+            next_day = selected + (stop - start)
+        if not allow_future and stop <= today:
+            next_day = min(next_day, today)
+
+        def link(label: str, day: date | None, *, available: bool = True) -> str:
+            if not available:
+                return f'<button type="button" class="secondary" disabled>{label}</button>'
+            return f'<a class="button secondary" href="{url(period, day)}">{label}</a>'
+
+        navigation = (
+            link("Vorige", previous, available=previous is not None and period != "custom")
+            + link("Vandaag", None)
+            + link(
+                "Volgende",
+                next_day,
+                available=(allow_future or stop <= today) and period != "custom",
+            )
+        )
+        parameter = "days" if isinstance(period, int) else "period"
+        latest = "" if allow_future else f' max="{today.isoformat()}"'
+        hidden = "".join(
+            f'<input type="hidden" name="{text(name)}" value="{text(value)}">'
+            for name, value in filters.items()
+            if name not in fields
+        )
+        line = f'''<div class="period-picker-line">
+<nav class="period-navigation" aria-label="Periodenavigatie">{navigation}</nav>
+<form class="controls" action="{text(path)}"><input type="hidden" name="{parameter}" value="{text(period)}">{hidden}
+<label>Datum <input type="date" name="date" value="{selected.isoformat()}"{latest} required></label>{"".join(fields.values())}
+<button class="secondary" type="submit">Tonen</button></form></div>'''
+    extra = f'<div class="period-picker-actions">{actions}</div>' if actions else ""
+    return f"""<section class="panel period-picker" aria-labelledby="period-picker-title">
+<h2 id="period-picker-title">Periode en datum kiezen</h2>
+<nav class="tabs" aria-label="Periode">{tabs}</nav>{line}{extra}</section>"""
 
 
 def display_month(day: date) -> str:

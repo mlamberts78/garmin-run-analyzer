@@ -348,6 +348,47 @@ def test_athlete_sections_and_extended_periods_remain_useful_without_data(tmp_pa
         assert request(server, "/summary?period=custom&from=2023-10-25&date=2026-11-25")[0] == 400
 
 
+def test_period_pages_share_choices_and_navigate_by_the_selected_range(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 4, 12, tzinfo=UTC)
+    monkeypatch.setattr("garmin_run_analyzer.dashboard.utcnow", lambda: now)
+    choices = (
+        "Dag",
+        "Week",
+        "Maand",
+        "Jaar",
+        "Laatste 7 dagen",
+        "Laatste 30 dagen",
+        "Laatste 90 dagen",
+    )
+    keys = ("day", "week", "month", "year", "rolling7", "rolling30", "rolling90")
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts.clock = lambda: now
+        for path in ("/", "/summary", "/health", "/performance", "/planner", "/compare"):
+            for key, label in zip(keys, choices, strict=True):
+                status, _, page = request(server, f"{path}?date=2026-11-30&period={key}")
+                assert status == 200, (path, key)
+                picker = page.split('class="panel period-picker"', 1)[1].split("</section>", 1)[0]
+                tabs = picker.split('aria-label="Periode">', 1)[1].split("</nav>", 1)[0]
+                assert tuple(re.findall(r">([^<>]+)</a>", tabs)) == choices
+                assert f'aria-current="page">{label}</a>' in tabs
+                assert ">Vorige</a>" in picker and ">Vandaag</a>" in picker
+                assert ">Volgende</a>" in picker or "disabled>Volgende</button>" in picker
+
+        sleep = request(server, "/health?date=2026-11-30&period=rolling30&view=sleep")[2]
+        assert 'date=2026-10-31&amp;period=rolling30&amp;view=sleep">Vorige' in sleep
+        assert 'date=2026-12-04&amp;period=rolling30&amp;view=sleep">Volgende' in sleep
+        assert 'name="view" value="sleep"' in sleep
+        assert "1 november – 30 november 2026" in sleep
+        latest = request(server, "/health?period=rolling30&date=2026-12-04&lang=en")[2]
+        assert 'aria-current="page">Last 30 days</a>' in latest
+        assert "disabled>Next</button>" in latest
+        future = request(server, "/planner?period=day&date=2026-12-04")[2]
+        assert 'date=2026-12-05&amp;period=day">Volgende' in future
+        historical = request(server, "/performance?period=month&date=2026-02-13&surface=indoor")[2]
+        assert 'date=2026-03-01&amp;period=month&amp;surface=indoor">Volgende' in historical
+        assert '<option value="indoor" selected>Indoor en virtueel</option>' in historical
+
+
 def test_weekly_distance_range_uses_only_preceding_running_weeks(tmp_path, monkeypatch):
     now = datetime(2026, 12, 2, 14, tzinfo=UTC)
     monday = datetime(2026, 11, 30, 12, tzinfo=UTC)
@@ -863,9 +904,9 @@ def test_health_calendar_navigates_saved_dates_and_indexes_all_months(tmp_path, 
         assert 'select name="days"' not in week
 
         month = request(server, "/health?period=month&date=2026-11-03")[2]
-        picker = month.split('<section class="panel" aria-labelledby="health-period-picker">', 1)[
-            1
-        ].split("</section>", 1)[0]
+        picker = month.split(
+            '<section class="panel period-picker" aria-labelledby="period-picker-title">', 1
+        )[1].split("</section>", 1)[0]
         assert "Periode en datum kiezen</h2>" in picker and 'type="date"' in picker
         assert "<details" not in picker
         assert 'aria-current="page">Maand' in month and "November 2026" in month
@@ -881,13 +922,14 @@ def test_health_calendar_navigates_saved_dates_and_indexes_all_months(tmp_path, 
         assert data["links"][-1] == "/health?date=2026-11-30&period=day&metric=steps"
 
         archive = request(server, "/health?period=archive")[2]
-        assert 'aria-current="page">Volledige historie' in archive and "Juni 2024" in archive
+        assert '<h1 class="heading">Gezondheidsarchief</h1>' in archive and "Juni 2024" in archive
         assert "Juli 2024" not in archive and "Januari 2024" not in archive
         assert "date=2024-06-01&amp;period=month" in archive
         filtered = request(server, "/health?period=archive&metric=stress_average")[2]
         assert "Juni 2024" not in filtered and "November 2026" in filtered
         assert "period=month&amp;metric=stress_average" in filtered
-        assert request(server, "/health?period=year")[0] == 400
+        year = request(server, "/health?period=year")[2]
+        assert 'aria-current="page">Jaar' in year and "6.000 stappen" in year
         assert request(server, "/health?period=month&date=2026-12-03")[0] == 400
         assert not list(tmp_path.glob(".health-request-*"))
 
@@ -1061,6 +1103,10 @@ def test_sparse_health_chart_keeps_missing_dates_and_links(tmp_path, monkeypatch
         assert data["unit"] == "mL/kg/min"
         assert "Stippellijnen verbinden meetpunten over dagen zonder meting." in page
         assert 'tabindex="0"' in page and 'aria-live="polite"' in page
+        performance = request(server, "/performance?date=2026-12-02&period=rolling7")[2]
+        data = json.loads(unescape(re.search(r'data-health-chart="([^"]+)"', performance)[1]))
+        assert data["start"] == "2026-11-26" and data["end"] == "2026-12-02"
+        assert data["points"][-2:] == [49.6, None]
 
 
 def test_summary_respects_calendar_periods_and_queues_only_missing_zone_time(tmp_path, monkeypatch):
@@ -1254,7 +1300,7 @@ def test_period_comparison_uses_local_boundaries_and_reports_coverage(tmp_path, 
             return page.split(f'<th scope="row">{label}</th>', 1)[1]
 
         week = request(server, "/compare")[2]
-        assert 'aria-current="page">Weken' in week and 'role="region"' in week
+        assert 'aria-current="page">Week' in week and 'role="region"' in week
         assert "Lopende periode" in week and "23 november 2026" in week
         assert week.count('<th scope="col">') == 7
         assert row_prefix(week, "Hardloopsessies").startswith("<td>2</td><td>1</td><td>0</td>")
@@ -1274,7 +1320,7 @@ def test_period_comparison_uses_local_boundaries_and_reports_coverage(tmp_path, 
         assert "/health?date=2026-11-30&amp;period=week" in week
         assert "period=week&amp;date=2026-11-23" in week
         month = request(server, "/compare?period=month&date=2026-12-02")[2]
-        assert 'aria-current="page">Maanden' in month and "November 2026" in month
+        assert 'aria-current="page">Maand' in month and "November 2026" in month
         assert row_prefix(month, "Hardloopsessies").startswith("<td>1</td><td>2</td>")
         assert row_prefix(month, "Hardloopafstand").startswith(
             '<td>6,00 km<span class="muted summary-note">1/1 met meting</span></td><td>8,00 km'
@@ -1287,11 +1333,13 @@ def test_period_comparison_uses_local_boundaries_and_reports_coverage(tmp_path, 
             '<td>8 u 00 min<span class="muted summary-note">1/2 meetdagen</span></td><td>13 u 00 min'
         )
         past = request(server, "/compare?period=month&date=2026-11-12")[2]
-        assert "Lopende periode" not in past and 'date=2026-12-01">Volgende' in past
+        assert (
+            "Lopende periode" not in past and 'date=2026-12-01&amp;period=month">Volgende' in past
+        )
         assert 'href="/compare?period=week&amp;date=2026-12-02"' in request(server, "/summary")[2]
         assert 'href="/compare?period=week&amp;date=2026-12-02"' in request(server, "/health")[2]
         assert request(server, "/compare", peer="8.8.8.8")[0] == 403
-        assert request(server, "/compare?period=day")[0] == 400
+        assert request(server, "/compare?period=day")[0] == 200
         assert request(server, "/compare?date=2026-12-03")[0] == 400
         assert not list(tmp_path.glob(".health-request-*"))
 
@@ -1750,7 +1798,7 @@ def test_sport_filter_uses_history_and_shows_only_relevant_figures(tmp_path, mon
         assert "/activities/201" in month and "/activities/202" in month
         assert "/runs/100" not in month and "/activities/301" not in month
         assert "Trainingstypen" not in month and "Alle sporten en trainingstotalen" not in month
-        assert 'href="/summary?period=month&amp;date=2026-11-30&amp;sport=cycling">Vorige' in month
+        assert 'href="/summary?date=2026-11-30&amp;period=month&amp;sport=cycling">Vorige' in month
         assert "Afstand per week" in month and "Rustige hardlooptijd" not in month
         assert '<option value="cycling" selected>Fietsen</option>' in month
         lifting = request(server, "/summary?period=month&date=2026-12-03&sport=strength_training")[

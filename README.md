@@ -19,6 +19,8 @@ The screenshots use synthetic data. [Dutch dashboard](docs/screenshots/dashboard
 | **Calendar** | With the workout integration enabled, see completed activities, plan sessions, view Garmin events, and open saved analyses. |
 | **System** | See what has synced, check import progress and tunnel status, and request a historical import. |
 
+The period picker on Dashboard, Training, Health, Performance, Calendar and Compare periods offers **Day**, **Week**, **Month**, **Year**, and **Last 7, 30 or 90 days**. Use **Previous**, **Today** and **Next** to move through periods, or jump to a date. The Calendar year view links to each month.
+
 ## Install on your server
 
 You need a Linux host with Docker Engine and Docker Compose v2, a Garmin Connect Personal API key, and an OpenAI Secure MCP Tunnel associated with your ChatGPT workspace for the Work connection. The [Linux runbook](docs/runbook.md#first-start) and [tunnel guide](docs/mcp.md#start-on-rocky) cover credentials and troubleshooting.
