@@ -6,6 +6,7 @@ from dataclasses import asdict
 from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 
+from .aerobic import aerobic_efficiency, period_rows
 from .config import AppError
 from .health import comparison, read_health_cache, statistics
 from .intelligence import aerobic_sample, classify, distribution, running_surface, weekly_volume
@@ -440,6 +441,15 @@ def review_period(
     return review
 
 
+def aerobic_summary(rows: list[sqlite3.Row], zone: Any) -> dict[str, Any]:
+    """The website's aerobic efficiency analysis per surface, without the chart series."""
+    return {
+        surface: {key: value for key, value in report.items() if key not in {"series", "surface"}}
+        for surface in ("outdoor", "indoor", "trail")
+        if (report := aerobic_efficiency(rows, zone, surface))["counts"]["activities_evaluated"]
+    }
+
+
 def coaching_context(
     service: WorkoutManager,
     day: str | None = None,
@@ -472,8 +482,12 @@ def coaching_context(
         service, when - timedelta(days=history_days - 1), when, performance=True
     )
     reference = None
+    efficiency: dict[str, Any] = {}
     if (service.cfg.data / "analyzer.sqlite3").is_file():
         with open_store(service.cfg.data) as store:
+            efficiency = aerobic_summary(
+                period_rows(store, service.zone, when - timedelta(days=89), when), service.zone
+            )
             first = monday - timedelta(weeks=service.cfg.athlete.volume_weeks)
             runs = store.completed_metrics(
                 datetime.combine(first, time.min, service.zone).timestamp(),
@@ -595,6 +609,13 @@ def coaching_context(
         ],
         "week": weekly,
         "historical_running_distance_range": reference,
+        "aerobic_efficiency": {
+            "period": {
+                "start_date": (when - timedelta(days=89)).isoformat(),
+                "end_date": when.isoformat(),
+            },
+            "by_surface": efficiency,
+        },
         "recent": recent,
         "recent_history_days": history_days,
         "calendar": calendar,

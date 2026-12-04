@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 from . import workout_web
+from .aerobic import aerobic_efficiency, rolling_median
 from .calendar_feed import CalendarFeed
 from .config import AppError, AthleteProfile, Config
 from .dashboard_language import (
@@ -45,10 +46,8 @@ from .intelligence import (
     Classification,
     Distribution,
     PersonalTrend,
-    aerobic_sample,
     classify,
     comparable,
-    comparable_conditions,
     distribution,
     personal_trend,
     running_surface,
@@ -2776,6 +2775,129 @@ def athlete_dashboard(
     )
 
 
+AEROBIC_STATUS = {
+    "improving": "verbetert",
+    "stable": "stabiel",
+    "declining": "neemt af",
+    "mixed": "wisselend",
+    "higher": "hoger",
+    "lower": "lager",
+    "insufficient": "onvoldoende gegevens voor een betrouwbare trend",
+}
+AEROBIC_EXCLUSIONS = {
+    "no_recording": "geen opgeslagen meetreeks",
+    "not_aerobic": "geen aerobe inspanning (wedstrijd, tempo of intervallen)",
+    "terrain": "te veel hoogteverschil of onbekend hoogteprofiel",
+    "heart_rate_coverage": "onvoldoende hartslagmetingen",
+    "no_steady_segment": "geen constant deel van minstens 15 minuten",
+}
+
+
+def aerobic_value(metric: str, value: float) -> str:
+    if metric == "pace":
+        return per_km(value)
+    if metric == "decoupling":
+        return measure(value, "%", 1)
+    return measure(value, "W" if metric == "power" else "bpm")
+
+
+def aerobic_section(report: dict[str, Any], dates: list[date]) -> str:
+    """Aerobic efficiency charts with individual observations, a rolling median and counts."""
+    counts, trends, basis = report["counts"], report["trends"], report["comparison_basis"]
+    heart, pace_basis = basis["heart_rate_bpm"], basis["pace_s_per_km"]
+    charts = []
+    for metric, title, unit, note, digits in (
+        ("pace", "Tempo bij vergelijkbare hartslag", "min/km", "lager is sneller", 0),
+        ("heart_rate", "Hartslag bij vergelijkbaar tempo", "bpm", "lager is efficiënter", 0),
+        (
+            "power",
+            "Vermogen bij vergelijkbaar tempo",
+            "W",
+            "gemeten belasting, geen efficiëntie",
+            0,
+        ),
+        ("decoupling", "Aerobe ontkoppeling", "%", "lager is beter vol te houden", 1),
+    ):
+        values = report["series"][metric]
+        by_day: dict[date, list[float]] = {}
+        for day, value in values:
+            by_day.setdefault(day, []).append(value)
+        points = [round(median(by_day[day]), digits) if day in by_day else None for day in dates]
+        trend = [
+            round(value, digits) if value is not None else None
+            for value in rolling_median(values, dates)
+        ]
+        chart = chart_series(
+            title,
+            unit,
+            dates,
+            points,
+            overlays=[trend] if any(value is not None for value in trend) else [],
+            overlay_labels=["Trend (lopende mediaan)"],
+            scatter=True,
+        )
+        if chart:
+            status = AEROBIC_STATUS[trends[metric]["status"]]
+            charts.append(
+                f'<div>{chart}<p class="muted chart-note">'
+                f"<span>{len(values)} lopen</span> · <span>{note}</span> · <span>Trend: {status}</span></p></div>"
+            )
+    status = AEROBIC_STATUS[report["assessment"]]
+    lines = []
+    for metric, label in (
+        ("pace", f"Tempo bij {heart} bpm"),
+        ("heart_rate", f"Hartslag bij {per_km(pace_basis)}" if pace_basis else ""),
+    ):
+        item = trends[metric]
+        if item["status"] != "insufficient":
+            lines.append(
+                f"<li>{text(label)}: {aerobic_value(metric, item['earlier']['median'])} → "
+                f"{aerobic_value(metric, item['recent']['median'])}</li>"
+            )
+    period = ""
+    if lines:
+        item = next(
+            trends[key] for key in ("pace", "heart_rate") if trends[key]["status"] != "insufficient"
+        )
+        period = (
+            f'<p class="muted chart-note">Eerste derde ({display_date(date.fromisoformat(item["earlier"]["from"]))} – '
+            f"{display_date(date.fromisoformat(item['earlier']['to']))}) tegenover laatste derde "
+            f"({display_date(date.fromisoformat(item['recent']['from']))} – "
+            f"{display_date(date.fromisoformat(item['recent']['to']))}) van de gemeten lopen.</p>"
+        )
+    metric_counts = (
+        f"<li>Tempo bij vergelijkbare hartslag: {counts['pace']}</li>"
+        f"<li>Hartslag bij vergelijkbaar tempo: {counts['heart_rate']}</li>"
+        f"<li>Vermogen bij vergelijkbaar tempo: {counts['power']}</li>"
+        f"<li>Aerobe ontkoppeling: {counts['decoupling']}</li>"
+    )
+    exclusions = "".join(
+        f"<li>{AEROBIC_EXCLUSIONS[reason]}: {count}</li>"
+        for reason, count in sorted(report["exclusions"].items(), key=lambda item: -item[1])
+    )
+    summary = (
+        f"<p>{counts['eligible_efficiency_activities']} vergelijkbare aerobe lopen"
+        + (f" · vergeleken bij {heart} bpm en {per_km(pace_basis)}" if heart else "")
+        + "</p>"
+    )
+    empty = (
+        '<p class="muted">Nog geen vergelijkbare aerobe lopen in deze periode.</p>'
+        if not charts
+        else ""
+    )
+    return f"""<section class="panel"><h2>Aerobe efficiëntie</h2>
+<p class="insight">Trend: {status}</p>{summary}{f'<ul class="aerobic-changes">{"".join(lines)}</ul>' if lines else ""}{period}
+<div class="health-charts">{"".join(charts)}</div>{empty}
+<details><summary>Hoe de vergelijking werkt</summary>
+<p>Lopen beoordeeld: {counts["activities_evaluated"]} · geschikt voor aerobe efficiëntie: {counts["eligible_efficiency_activities"]}</p>
+<ul>{metric_counts}</ul>
+{f"<p>Niet meegeteld:</p><ul>{exclusions}</ul>" if exclusions else ""}
+<p>Per loop telt één meting: het eerste constante, aerobe deel van 15 tot 30 minuten na de eerste 6 minuten. Korte stops tellen niet mee, net als de minuut erna. Lopen met veel hoogteverschil, wedstrijden, tempo- en intervaldelen vallen af. Buiten, binnen en trail worden apart vergeleken.</p>
+<p>Tempo wordt vergeleken met de mediane hartslag van de periode (±7 bpm), hartslag en vermogen met het mediane tempo (±5%). Kleine verschillen binnen die marge worden omgerekend met de verhouding tussen snelheid en hartslag. Ontkoppeling gebruikt alleen ononderbroken, constante lopen van minstens 40 minuten.</p>
+<p>De trend vergelijkt de mediaan van het eerste en laatste derde van de lopen. Daarvoor zijn minstens 8 lopen over 4 weken nodig. Een verschil kleiner dan de normale spreiding geldt als stabiel. Weer, terrein, vermoeidheid en materiaal kunnen meespelen. Vermogen toont gemeten belasting, geen fysiologische efficiëntie.</p>
+</details></section>"""
+
+
 def performance_view(config: Config, period: str | int, selected: date, surface: str) -> str:
     zone = ZoneInfo(config.timezone)
     now = utcnow().astimezone(zone)
@@ -2786,53 +2908,17 @@ def performance_view(config: Config, period: str | int, selected: date, surface:
     cutoff = min(now, period_end)
     local_start = datetime.combine(start, time.min, zone)
     rows: list[sqlite3.Row] = []
+    aerobic_rows: list[sqlite3.Row] = []
     daily: dict[date, dict[str, Any]] = {}
     if (config.data / "analyzer.sqlite3").is_file():
         with open_store(config.data) as store:
             rows = store.activities_between(local_start.timestamp(), cutoff.timestamp())
+            aerobic_rows = store.aerobic_runs(local_start.timestamp(), cutoff.timestamp())
             daily = health_days(read_health_cache(store, config.timezone, start, end))
     runs = [row for row in rows if row["is_run"] and running_surface(row["kind"]) == surface]
-    steady = []
-    for row in runs:
-        metrics = json.loads(row["metrics"] or "{}")
-        kind = classify(row["kind"], metrics, row_run_analysis(row))
-        value = aerobic_sample(json.loads(row["trend"] or "{}"), kind)
-        if value is not None:
-            steady.append((row, metrics, value))
     dates = list(calendar_days(start, end))
-    days: dict[date, dict[str, list[float]]] = {}
-    if steady:
-        ref_row, ref_metrics, (ref_pace, ref_heart, _) = steady[0]
-        for row, metrics, (sample_pace, heart, drift) in steady:
-            day = datetime.fromtimestamp(row["started"], zone).date()
-            values = days.setdefault(day, {})
-            if comparable(
-                {**ref_metrics, "heart_rate_bpm": ref_heart},
-                {**metrics, "heart_rate_bpm": heart, "speed_mps": 1000 / sample_pace},
-                ref_row["kind"],
-                row["kind"],
-            ):
-                values.setdefault("pace", []).append(sample_pace)
-                values.setdefault("drift", []).append(drift)
-            if (
-                comparable_conditions(ref_metrics, metrics, ref_row["kind"], row["kind"])
-                and abs(sample_pace / ref_pace - 1) <= 0.05
-                and abs(heart - ref_heart) <= 15
-            ):
-                values.setdefault("heart", []).append(heart)
-                if "power_w" in metrics:
-                    values.setdefault("power", []).append(metrics["power_w"])
-
-    def series(key: str) -> list[float | None]:
-        return [median(days[day][key]) if key in days.get(day, {}) else None for day in dates]
-
-    sample_count = sum(len(day.get("pace", ())) for day in days.values())
-    trend = "Te weinig vergelijkbare constante lopen om een trend te beoordelen."
-    picks = [value for value in series("pace") if value is not None]
-    if len(picks) >= 6:
-        half = len(picks) // 2
-        earlier, recent = median(picks[:half]), median(picks[half:])
-        trend = f"Bij vergelijkbare hartslag liep je recent {per_km(recent)} tegenover {per_km(earlier)} eerder."
+    report = aerobic_efficiency(aerobic_rows, zone, surface)
+    efficiency_view = aerobic_section(report, dates)
     thresholds: dict[date, float] = {}
     threshold_pace: dict[date, float] = {}
     threshold_power: dict[date, float] = {}
@@ -2860,14 +2946,6 @@ def performance_view(config: Config, period: str | int, selected: date, surface:
                     duration(metrics.get("timer_s")),
                 )
             )
-    efficiency = "".join(
-        (
-            chart_series("Tempo bij vergelijkbare hartslag", "min/km", dates, series("pace")),
-            chart_series("Hartslag bij vergelijkbaar tempo", "bpm", dates, series("heart")),
-            chart_series("Vermogen bij vergelijkbaar tempo", "W", dates, series("power")),
-            chart_series("Aerobe ontkoppeling", "%", dates, series("drift")),
-        )
-    )
     fitness = "".join(
         (
             chart_series(
@@ -2911,10 +2989,7 @@ def performance_view(config: Config, period: str | int, selected: date, surface:
     return layout(
         "Prestaties",
         f"""<div class="heading page-intro"><div><h1>Prestaties</h1><p class="muted">{text(period_title(period, start, stop))}</p></div></div>{controls}
-<section class="panel"><h2>Aerobe efficiëntie</h2><p class="insight">{text(trend)}</p>
-<p class="muted">{sample_count} passen bij de meest recente vergelijkbare constante loop · {len(steady)} voldoen aan de meetcriteria.</p>
-<div class="health-charts">{efficiency}</div>
-<details><summary>Hoe de vergelijking werkt</summary><p>Tempo wordt vergeleken bij maximaal 7 bpm hartslagverschil, vergelijkbare duur, afstand en waar beschikbaar hoogteprofiel. Voor hartslag en vermogen geldt maximaal 5% verschil in tempo. De constante lopen voldoen aan de bestaande FIT-criteria voor pauzes, terrein, duur en meetdekking. Weersinvloeden kunnen meespelen.</p></details></section>
+{efficiency_view}
 <section class="panel"><h2>Conditie en afstand</h2><div class="health-charts">{fitness}</div>{'<p class="muted">Nog geen prestatiemetingen in deze periode.</p>' if not fitness else ""}
 <details><summary>Wedstrijden</summary>{races}</details></section>
 <details class="panel"><summary>Loopvolume en regelmaat</summary>{trends}</details>""",

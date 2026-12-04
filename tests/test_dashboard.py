@@ -352,7 +352,9 @@ def test_athlete_sections_and_extended_periods_remain_useful_without_data(tmp_pa
         for path in ("/activities", "/performance", "/health?view=sleep&days=365", "/status"):
             assert request(server, path, peer="8.8.8.8")[0] == 403
             assert request(server, path)[0] == 200
-        assert "Te weinig vergelijkbare constante lopen" in request(server, "/performance")[2]
+        performance = request(server, "/performance")[2]
+        assert "Trend: onvoldoende gegevens voor een betrouwbare trend" in performance
+        assert "Nog geen vergelijkbare aerobe lopen in deze periode." in performance
         assert request(server, "/performance?days=1096&surface=indoor")[0] == 200
         assert request(server, "/health?view=recovery&days=180")[0] == 200
         assert request(server, "/summary?period=custom&from=2026-10-25&date=2026-11-25")[0] == 200

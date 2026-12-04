@@ -620,6 +620,7 @@ def chart_series(
     *,
     overlays: Sequence[Sequence[float | None]] = (),
     overlay_labels: Sequence[str] = (),
+    scatter: bool = False,
 ) -> str:
     if not any(value is not None for value in values):
         return ""
@@ -634,6 +635,7 @@ def chart_series(
             "dates": dates,
             "overlays": list(overlays),
             "overlayLabels": list(overlay_labels),
+            **({"scatter": True} if scatter else {}),
         },
     )
 

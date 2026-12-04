@@ -493,6 +493,7 @@ for (const [chart, data] of healthCharts) {
   const {
     points, label, unit, start, end, timestamps, timezone,
     links = [], overlays = [], overlayLabels = [], markers = [], stacks = [], dates = [],
+    scatter = false,
   } = data;
   const canvas = chart.querySelector("canvas");
   const context = canvas?.getContext("2d");
@@ -605,13 +606,16 @@ for (const [chart, data] of healthCharts) {
       context.lineTo(x(index), bottom);
       context.stroke();
     }
-    function plot(values, color, baseline, showPoints) {
+    // Scatter charts show independent observations as points and never bridge trend gaps.
+    function plot(values, color, baseline, showPoints, connect = true) {
       context.strokeStyle = color;
       context.fillStyle = color;
+      context.lineWidth = scatter && !showPoints ? 2.5 : 1;
       let previous = null;
       values.forEach((value, index) => {
         if (value === null) return;
-        if (previous !== null && (!timestamps || index - previous === 1)) {
+        if (connect && previous !== null && (!timestamps || index - previous === 1)
+          && (!scatter || index - previous === 1)) {
           const gap = index - previous > 1;
           context.setLineDash(gap ? [2, 4] : baseline ? [5, 3] : []);
           context.beginPath();
@@ -619,11 +623,14 @@ for (const [chart, data] of healthCharts) {
           context.lineTo(x(index), y(value));
           context.stroke();
         }
-        if (showPoints) context.fillRect(x(index) - 1.5, y(value) - 1.5, 3, 3);
+        const size = scatter ? 4 : 3;
+        if (showPoints) context.fillRect(x(index) - size / 2, y(value) - size / 2, size, size);
         previous = index;
       });
     }
-    overlays.forEach((values, index) => plot(values, index === 0 ? "#ffda8f" : "#7994a6", index !== 0, false));
+    const drawOverlays = () => overlays.forEach((values, index) =>
+      plot(values, index === 0 ? "#ffda8f" : "#7994a6", index !== 0 && !scatter, false));
+    if (!scatter) drawOverlays();
     if (stacks.length) {
       const barWidth = Math.max(2, Math.min(20, (right - left) / points.length * 0.7));
       const colors = ["#78aaff", "#74efbf", "#caafff", "#ffda8f"];
@@ -637,8 +644,10 @@ for (const [chart, data] of healthCharts) {
         });
       });
     } else {
-      plot(points, "#74efbf", false, true);
+      plot(points, "#74efbf", false, true, !scatter);
     }
+    if (scatter) drawOverlays();  // The trend stays visible on top of the observations.
+    context.lineWidth = 1;
     if (selected !== null) {
       const cursor = x(selected);
       context.setLineDash([]);

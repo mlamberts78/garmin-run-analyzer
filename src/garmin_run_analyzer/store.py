@@ -372,6 +372,23 @@ class Store:
             (start, end, start, end),
         ).fetchall()
 
+    def aerobic_runs(self, start: float, end: float) -> list[sqlite3.Row]:
+        """Runs with their stored per-minute series and training analysis, newest first."""
+        return self.db.execute(
+            """SELECT a.id, a.kind, a.started, a.metrics,
+                      json_extract(a.payload, '$.time_series.bins') AS bins,
+                      json_extract(a.payload, '$.time_series.bin_s') AS bin_s,
+                      json_extract(a.payload, '$.trend') AS trend,
+                      json_extract(t.payload, '$.friel') AS friel,
+                      json_extract(t.payload, '$.workouts') AS workouts,
+                      json_extract(t.payload, '$.interval_workout') AS interval_workout,
+                      json_extract(t.payload, '$.race') AS race
+               FROM activities AS a LEFT JOIN training_analysis AS t ON t.activity_id=a.id
+               WHERE a.kind!='pruned' AND a.started>=? AND a.started<?
+               ORDER BY a.started DESC, a.id DESC""",
+            (start, end),
+        ).fetchall()
+
     def previous_threshold(self, started: float) -> dict[str, Any] | None:
         row = self.db.execute(
             """SELECT json_extract(t.payload, '$.friel') AS threshold, a.started
