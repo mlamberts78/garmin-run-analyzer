@@ -1,107 +1,83 @@
 # Garmin Training Hub
 
-Garmin Training Hub brings your Garmin Connect activities, health trends, and training calendar together in a private dashboard you run on your own server. Use it to compare training weeks, inspect an individual session, or ask ChatGPT Work to analyze a workout alongside recent recovery data.
+Garmin Training Hub is a self-hosted Garmin MCP server and training dashboard for one athlete. It brings activities, health and recovery, performance trends, race goals, and workouts into one place. Use it alongside Garmin Connect to compare training over time, understand a session in the context of your recovery, and review what you planned against what you did.
 
-![Garmin Training Hub dashboard showing today's training, the coach update, recovery, the latest activity, and weekly progress](docs/screenshots/dashboard-en.png)
+![Garmin Training Hub dashboard with today's training, a coaching update, recovery, and weekly progress](docs/screenshots/dashboard-en.png)
 
-The dashboard opens in Dutch. Use the language dropdown in the top-right corner to choose **ENG** or **NLD**. Each browser remembers its choice.
+*Dashboard with synthetic activity and health data. The interface is available in English and Dutch.*
 
-The screenshots use synthetic data. [Dutch dashboard](docs/screenshots/dashboard.png)
+The **web dashboard** works on its own. The **MCP server** lets a compatible AI assistant retrieve the same data and use tools for tasks such as analyzing a run, saving feedback, or scheduling a workout. The hub supplies data, calculations, and tools. You choose the client that provides coaching and interpretation.
 
 ## What you can do
 
-| Open | Use it to |
+| Area | Features |
 | --- | --- |
-| **Dashboard** | Review today's planned and completed training, the coach update for the current week, recovery signals, the latest activity of any sport, and planned-versus-completed progress per sport. |
-| **Activities** | Filter by sport and open a run, ride, row, walk, or hike. Inspect recorded laps, charts, and sport-specific measurements such as cycling cadence or rowing pace per 500 m. Running reports can also be downloaded as JSON. |
-| **Training** and **Performance** | Compare days, weeks, and months by volume, duration, Garmin training load and training effect. Review heart-rate zone time, running, cycling and rowing efficiency trends, recorded FTP, and personal records from Garmin Connect and calculated best efforts. |
-| **Health** | Browse daily, weekly, monthly, and archived measurements. Open a metric to see its history, including available sleep, HRV, resting heart rate, and body composition. |
-| **Calendar** | With the workout integration enabled, see completed activities, plan sessions, view Garmin events, and open saved analyses. |
-| **System** | See what has synced, check import progress and tunnel status, and request a historical import. |
+| Activities and training | Sync Garmin activities across sports, inspect laps and recording charts, compare volume, training load and effects, and review recorded time in heart-rate zones. |
+| Performance and records | Compare running, cycling, and rowing efficiency over time. Review recorded cycling FTP, Garmin personal records when connected, and locally calculated best efforts. |
+| Health and recovery | Review sleep, HRV, resting heart rate, stress, Body Battery, body composition, and other available Garmin metrics. Compare periods and open the measurements behind each chart. |
+| Calendar and workouts | Track Garmin events and race goals, set training preferences and ambition, reuse structured workouts, and compare the plan with completed activities. The optional Garmin Connect integration publishes running and cycling workouts. Other supported sports can be planned locally. |
+| AI-assisted coaching | Ask a compatible client about a recent activity or training block, use recovery and race context to plan the next week, and save activity analyses and coaching updates for later review. |
 
-The period picker on Dashboard, Training, Health, Performance, Calendar and Compare periods offers **Day**, **Week**, **Month**, **Year**, and **Last 7, 30 or 90 days**. Use **Previous**, **Today** and **Next** to move through periods, or jump to a date. The Calendar year view links to each month.
+[Dashboard and workflows](docs/user-guide.md) · [Workout management](docs/workouts.md) · [MCP tools and examples](docs/mcp.md)
 
-## Install on your server
+## How it works
 
-You need a Linux host with Docker Engine and Docker Compose v2, a Garmin Connect Personal API key, and an OpenAI Secure MCP Tunnel associated with your ChatGPT workspace for the Work connection. The [Linux runbook](docs/runbook.md#first-start) and [tunnel guide](docs/mcp.md#start-on-rocky) cover credentials and troubleshooting.
-
-1. Clone the repository and prepare the local configuration and data directory. On a server where you are already root, omit `sudo`.
-
-   ```sh
-   git clone https://github.com/mlamberts78/garmin-run-analyzer.git
-   cd garmin-run-analyzer
-   install -m 600 docker-compose.yml.example docker-compose.yml
-   sudo install -d -o 10001 -g 10001 -m 0700 data
-   ```
-
-2. Enter `GARMIN_API_KEY` in your local `docker-compose.yml`. Set `OPENAI_TUNNEL_ID`, `OPENAI_TUNNEL_API_KEY`, and `MCP_ACCESS_TOKEN` in the local `.env` as described in the [tunnel guide](docs/mcp.md#start-on-rocky).
-3. Validate and start the services.
-
-   ```sh
-   docker compose config --quiet
-   docker compose up -d --build
-   docker compose ps
-   ```
-
-4. Open [localhost:2000](http://127.0.0.1:2000) on the server or enter the server's private address followed by `:2000` on your local network. The dashboard has no built-in sign-in. Keep it on your trusted network or behind an authenticated proxy. [Access and security](docs/runbook.md#private-dashboard)
-
-The first start imports 42 days of activity summaries by default. The database, exports, and session files live in the private `data/` directory, which Git and Docker builds exclude. If your existing install uses a named Docker volume, follow the [migration steps](docs/runbook.md#migrate-from-the-docker-named-volume) before changing the mount.
-
-## After a workout
-
-1. Sync your device with Garmin Connect. The server checks for activities every 15 minutes by default. Choose **Activities → Sync now** to request a check sooner.
-2. Open the activity to review the available measurements and charts. Garmin can publish the summary before the FIT recording arrives. A partial report can gain laps and recordings as the server retries. **System → Garmin imports** shows progress.
-3. For an older archive, use **System → Garmin imports → Import 3 years** once. The server checks activities and available health history in batches and keeps existing records. In **Health**, use **Update now** to refresh recent health measurements. [History and health details](docs/runbook.md#health-dashboard)
-
-### Example activity
-
-Cycling and rowing show both Garmin training effects when available. Open **Training analysis → Garmin zones and diagnostics** for recorded time in each heart-rate zone. The analysis uses the sport profile where Garmin provides it and the default profile otherwise.
-
-![Cycling activity details showing speed, cadence in rpm, power, and a recording timeline](docs/screenshots/cycling-activity-en.png)
-
-[Dutch cycling activity](docs/screenshots/cycling-activity.png)
-
-### Example health overview
-
-![Weekly health view showing recovery, heart rate variability, sleep, and resting heart rate](docs/screenshots/health-en.png)
-
-[Dutch health overview](docs/screenshots/health.png)
-
-## Ask ChatGPT Work about your training
-
-Connect the Garmin plugin in the same workspace as your private tunnel, then select it in a Work conversation. You can ask directly in your own words. [Connect and test in Work](docs/mcp.md#connect-and-test-in-work)
-
-- “How steady was my pace on my latest run?”
-- “Compare my recent rides. How did my power and heart rate change?”
-- “How does my recent training load compare with my sleep and recovery?”
-
-The latest-run tool can check Garmin between scheduled polls. ChatGPT presents its interpretation in the conversation and can save the analysis once the activity has been imported locally. Open the activity or its **Analysis** link in the calendar to read the saved result. Asking for a new analysis can replace the saved version. [Saved activity analyses](docs/mcp.md#saved-activity-analyses)
-
-## Manage planned workouts
-
-Set up the [workout integration](docs/workouts.md#enable-and-authenticate) to plan running and cycling workouts, including road, gravel, mountain bike and indoor rides. The planner also supports local rowing, walking, hiking, swimming and strength sessions. Open a scheduled workout's details to remove that occurrence from the calendar while keeping the reusable definition. [Sports and Garmin publication](docs/workout-planner-v2.md#sports-and-garmin-capabilities)
-
-The separate [Garmin calendar feed](docs/runbook.md#upcoming-garmin-workouts) can bring published Garmin workout dates and titles into the dashboard and ChatGPT.
-
-After publishing a weekly or monthly schedule, ChatGPT can save a short **Coach Update**. The dashboard shows the update for the current training week or month, and the calendar shows the update for the selected period. [Coaching workflow for chats and scheduled tasks](docs/mcp.md#coaching-updates-for-training-schedules)
-
-## Update, troubleshoot, or contribute
-
-- [Updating, operations, backups, and recovery](docs/runbook.md)
-- [ChatGPT Work and the MCP tools](docs/mcp.md)
-- [Architecture and data sources](docs/architecture.md) · [Garmin API and FIT field mapping](docs/garmin-api.md)
-- [Payload schema](docs/payload.schema.json) · [Synthetic run report](docs/examples/run.json) · [Verification record](docs/verification.md)
-
-To check the worker, run `docker compose exec analyzer garmin-run-analyzer status`. For container logs, use `docker compose logs --tail=60 analyzer dashboard`.
-
-Development uses Python 3.12 and uv, with mocked Garmin responses and synthetic FIT recordings.
-
-```sh
-uv sync --locked --extra dev --extra workouts
-uv run --no-sync ruff check .
-uv run --no-sync ruff format --check .
-uv run --no-sync mypy
-uv run --no-sync pytest
+```mermaid
+flowchart LR
+    Personal["Garmin Personal API"] -->|Activities, FIT and health| Worker["Synchronization worker"]
+    Connect["Garmin Connect"] -->|Events and personal records| Worker
+    Worker --> Data[("Private local data")]
+    Data <--> Web["Web dashboard"]
+    Data <--> MCP["Garmin MCP server"]
+    Personal -->|On-demand run and health data| MCP
+    Client["Compatible MCP client"] <-->|Tools and results| MCP
+    Web -->|Workout requests| Workouts["Optional workout integration"]
+    MCP -->|Workout requests| Workouts
+    Workouts <-->|Workout library and schedule| Connect
 ```
 
-Data provided by Garmin. Derived values are calculated locally. Garmin does not endorse this project.
+The official **Garmin Personal API** is the read path for activities, FIT recordings, and health. Garmin workout publication, event synchronization, and Garmin personal records use a separate, optional Garmin Connect session. The worker, dashboard, and MCP server share a private `data/` directory on your host. A remote MCP client needs a secure route to the MCP server. [Garmin access and data sources](docs/garmin-api.md)
+
+## Quick start
+
+You need a Linux host with Git, Docker Engine, and Docker Compose, plus a Garmin Connect account that can create a **Personal API key**. Check the key page first. A regular Garmin Connect login alone does not provide API access. A compatible AI client, remote connection, and Garmin Connect workout session are optional. [Prerequisites and key setup](docs/runbook.md#prerequisites)
+
+1. [Clone the repository and prepare the local Compose file and data directory](docs/runbook.md#first-start).
+2. [Enter your Personal API key, validate Compose, and start the worker and dashboard](docs/runbook.md#first-start).
+3. [Open the dashboard on port 2000 and verify the first sync](docs/runbook.md#verify-the-first-sync). The first successful listing imports 42 days of activity summaries by default. You can [queue a deeper historical import](docs/runbook.md#historical-sync-and-enrichment) from the dashboard.
+4. If you want coaching through an AI assistant, [start the MCP service and connect a compatible client](docs/mcp.md#connect-a-client). Guides cover [OpenAI and ChatGPT](docs/chatgpt.md), [Claude](docs/claude.md), and clients that support Streamable HTTP and the hub's access-token header.
+5. To publish workouts and sync Garmin events and records, [enable and verify the optional Garmin Connect session](docs/workouts.md#enable-and-authenticate).
+
+Keep the dashboard on a trusted network or behind an authenticated proxy. It has no built-in sign-in. [Network access and privacy](docs/runbook.md#private-dashboard)
+
+## Documentation
+
+| I want to | Read |
+| --- | --- |
+| Install, update, back up, or troubleshoot | [Installation and operations](docs/runbook.md) · [Configuration reference](docs/configuration.md) |
+| Use the dashboard and manage workouts | [User guide](docs/user-guide.md) · [Workout management](docs/workouts.md) |
+| Connect an assistant and discover available tools | [MCP connection and tools](docs/mcp.md) · [OpenAI and ChatGPT](docs/chatgpt.md) · [Claude](docs/claude.md) |
+| Understand data sources, calculations, or the payload | [Garmin integration](docs/garmin-api.md) · [Architecture](docs/architecture.md) · [Report schema](docs/payload.schema.json) · [Synthetic run report](docs/examples/run.json) |
+| Verify a change | [Development checks](docs/verification.md) · [Changelog](CHANGELOG.md) |
+
+## Screenshots
+
+All examples use synthetic data. Select an image to open it at full size.
+
+| Training calendar | Performance |
+| --- | --- |
+| [![Weekly calendar with completed running, a scheduled threshold workout, local rowing, and a coaching update](docs/screenshots/calendar-en.png)](docs/screenshots/calendar-en.png) | [![Performance view with 90 days of aerobic efficiency, sample counts, and personal records](docs/screenshots/performance-en.png)](docs/screenshots/performance-en.png) |
+| See the training plan beside completed sessions. | Compare recorded efforts with coverage and trends. |
+
+| Activity details | Health and recovery |
+| --- | --- |
+| [![Cycling activity with speed, cadence, power, and a recording timeline](docs/screenshots/cycling-activity-en.png)](docs/screenshots/cycling-activity-en.png) | [![Weekly health view with HRV, sleep, and resting heart rate](docs/screenshots/health-en.png)](docs/screenshots/health-en.png) |
+| Inspect sport-specific measurements and recording coverage. | Open a measurement to review its history and recorded days. |
+
+[View a structured workout with step targets and estimated distance](docs/screenshots/workout-en.png).
+
+## Limitations and license
+
+This independent project is designed for private, single-user use. Data availability depends on your device, Garmin synchronization, and the endpoints Garmin provides. Features using the unofficial Garmin Connect session may change when Garmin changes its web service. MCP clients differ in supported transports, authentication, and tool permissions. Data returned to an external client is handled under that provider's policies.
+
+Garmin Training Hub is unaffiliated with Garmin and AI providers. Recovery and performance displays are training information. The repository currently has no declared software license.

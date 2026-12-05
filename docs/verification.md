@@ -1,44 +1,14 @@
-# v1.0 verification
+# Verify a change
 
-This records the original v1.0 checks. The former `compose.yaml` and `config/analyzer.env.example` are referenced here as historical command inputs. Use `docker-compose.yml.example` for a new installation.
+The [CI workflow](../.github/workflows/ci.yml) runs the pinned Python dependencies, offline regression tests, Compose validation, a Linux image build, and a container smoke test with synthetic data. To verify a change locally with Python 3.12 and uv, run these commands from the repository root.
 
-Development verification ran on Windows with CPython 3.12.1, uv 0.13.10, and Docker Compose v2.40.3. All authenticated API responses, FIT activities, and mail submissions were synthetic. The CI workflow repeats the checks on Linux and builds the image.
-
-| Command from the repository root | Observed result |
-| --- | --- |
-| `.venv/Scripts/uv.exe lock` | Resolved and locked 28 packages. |
-| `.venv/Scripts/uv.exe lock --check --offline` | Confirmed that the 28-package lock matches the project. |
-| `.venv/Scripts/uv.exe sync --locked --extra dev --python $graPythonInstall` | Installed the locked development environment at `.wheelhouse/locked-venv` and built the editable package. |
-| `.wheelhouse/locked-venv/Scripts/python.exe -m ruff check .` | All checks passed. |
-| `.wheelhouse/locked-venv/Scripts/python.exe -m ruff format --check .` | All 26 files checked were already formatted. |
-| `.wheelhouse/locked-venv/Scripts/python.exe -m mypy` | No issues in 13 source files. |
-| `.wheelhouse/locked-venv/Scripts/python.exe -m pytest -q` | 32 passed. One POSIX SIGTERM test skipped on Windows. |
-| `.wheelhouse/locked-venv/Scripts/python.exe -m pytest -q tests/test_worker.py::test_synthetic_ingest_repoll_restart_and_local_to_smtp tests/test_analysis.py::test_real_synthetic_fit_cli_worker_and_privacy` | Two offline smoke tests passed. They cover bootstrap, multi-run import, FIT subprocess decoding, privacy filtering, restart and opt-in delivery. |
-| `.wheelhouse/docker-compose.exe --env-file config/analyzer.env.example config --quiet` | Exit 0 with the Linux template. |
-| `.wheelhouse/docker-compose.exe --env-file .wheelhouse/compose-smoke/analyzer.env config --quiet` | Exit 0 with real scratch-directory bind paths. |
-| `.venv/Scripts/uv.exe sync --locked --offline --no-dev --no-editable --python $graPythonInstall` | Built and installed a non-editable package at `.wheelhouse/package-venv` using the populated cache. |
-| `.wheelhouse/package-venv/Scripts/garmin-run-analyzer.exe status`, `doctor`, `once` | Status and offline doctor returned valid JSON and exit 0 with a synthetic key. `once` returned `bootstrap_required` on stderr and exit 1. The installed package also validated `docs/examples/run.json`. |
-
-`$graPythonInstall` denotes the locally installed Python 3.12 executable. The uv commands used a workspace-local `UV_CACHE_DIR` and `UV_PROJECT_ENVIRONMENT` for the verification environments. For a clean checkout, use the portable `uv sync` and `uv run` commands in the README.
-
-Docker Engine was unavailable on this host. The Linux image build, container smoke test and POSIX SIGTERM test still need verification. These checks used synthetic data. The Linux runbook and MCP guide describe the current owner-run Garmin, FIT and ChatGPT Work checks. [Linux runbook](runbook.md) · [MCP guide](mcp.md)
-
-## Source tree
-
-```text
-compose.yaml, Dockerfile, .dockerignore
-pyproject.toml, uv.lock
-config/analyzer.env.example
-src/garmin_run_analyzer/
-  cli.py, config.py, worker.py, store.py, util.py
-  garmin.py, fit.py, normalize.py, analysis.py
-  payload.py, payload.schema.json, mail.py
-tests/
-  conftest.py, test_garmin.py, test_analysis.py
-  test_worker.py, test_cli_mail.py
-docs/
-  architecture.md, garmin-api.md, runbook.md, chatgpt.md, verification.md
-  payload.schema.json, examples/run.json
-.github/workflows/ci.yml
-README.md, AGENTS.md, CHANGELOG.md, .gitignore
+```sh
+uv sync --locked --extra dev --extra workouts
+uv run --no-sync ruff check .
+uv run --no-sync ruff format --check .
+uv run --no-sync mypy
+uv run --no-sync pytest
+docker compose -f docker-compose.yml.example config --quiet
 ```
+
+Garmin responses in the regression suite are synthetic or mocked. A test of the protocol and token handling does not establish that a specific account or remote client can connect. For owner-run setup checks, see [first sync](runbook.md#verify-the-first-sync), [MCP client verification](mcp.md#verify-the-connection), and [workout publication](workouts.md#verify-publication).

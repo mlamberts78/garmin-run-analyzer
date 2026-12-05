@@ -1,154 +1,120 @@
-# Linux runbook
+# Installation and operations
+
+## Prerequisites
+
+- **Linux host with Git, Docker Engine, and the Docker Compose plugin.** Run `docker compose version` to check the plugin. The tracked Compose example builds the application with Python 3.12 and its pinned dependencies, so the host only needs the container tooling. [Install Docker Compose](https://docs.docker.com/compose/install/linux/)
+- **Garmin Connect account with Personal API access.** In Garmin Connect Web, open the Personal API key page, select **Create Key**, accept the applicable terms, and choose an expiration. Copy the key before closing the dialog. If Garmin does not offer key creation for your account, resolve access with Garmin before continuing. Garmin documents self-service keys for personal use separately from its business developer program. [Personal API key page](https://connect.garmin.com/app/settings/personalApiToken) · [Garmin Personal API FAQ](https://developer.garmin.com/gc-developer-program/personal/personal-faq/)
+- **Optional integrations.** A separate Garmin Connect sign-in enables [workouts, structured events, and Garmin personal records](workouts.md#enable-and-authenticate). An [MCP client](mcp.md#connect-a-client) is only needed to use the tools outside the dashboard. A tunnel or proxy is only needed when the client cannot reach the server securely by an existing private route.
 
 ## First start
 
-Use Docker Engine and Docker Compose v2. Clone this repository anywhere you normally keep your projects, then run the commands from the checkout.
+1. Clone the repository and create your private Compose file and data directory. Omit `sudo` if you are already root.
+
+   ```sh
+   git clone https://github.com/mlamberts78/garmin-run-analyzer.git
+   cd garmin-run-analyzer
+   install -m 600 docker-compose.yml.example docker-compose.yml
+   sudo install -d -o 10001 -g 10001 -m 0700 data
+   ```
+
+   Your Compose file and `data/` are ignored by Git. The analyzer, dashboard, and MCP containers run as UID/GID `10001` and share the bind mount `./data:/data:z`. The `:z` label lets these containers share the directory on an SELinux host. SQLite, exports, cached data, and session files persist here across container updates. [Docker bind mounts and SELinux](https://docs.docker.com/engine/storage/bind-mounts/#configure-the-selinux-label)
+
+2. Edit the analyzer's `GARMIN_API_KEY: &garmin-api-key ""` entry in your private `docker-compose.yml` and put the key between the quotes. Preserve the anchor because the MCP service references the same value. In a double-quoted Compose value, write a literal dollar sign as `$$`. Keep your private Compose file and any `.env` file out of Git and restrict access. [Configuration reference](configuration.md) · [Compose interpolation](https://docs.docker.com/reference/compose-file/interpolation/)
+
+3. Validate and start the dashboard and worker.
+
+   ```sh
+   docker compose config --quiet
+   docker compose up -d --build analyzer dashboard
+   docker compose ps
+   ```
+
+   The config check should exit successfully without printing values. Both services should appear in `ps`, with the analyzer becoming healthy after its first successful Garmin listing. Targeting these two services keeps the MCP server and OpenAI tunnel out of a dashboard-only installation. The template includes all four services, so an untargeted `up` also starts the MCP server and the OpenAI tunnel, which need their own credentials.
+
+### Verify the first sync
+
+Open `http://<server-private-ip>:2000` on your local network or [127.0.0.1:2000](http://127.0.0.1:2000) on the Docker host. Choose **ENG** or **NLD** from the language selector. In **System**, look for the last successful Garmin check and import progress. **Activities** should show any workouts Garmin returned.
 
 ```sh
-git clone https://github.com/mlamberts78/garmin-run-analyzer.git
-cd garmin-run-analyzer
-install -m 600 docker-compose.yml.example docker-compose.yml
-sudo install -d -o 10001 -g 10001 -m 0700 data
-```
-
-Edit `docker-compose.yml`. Put your Garmin Personal API key under `GARMIN_API_KEY`. The template has empty credential fields and Git ignores the local copy. Keep the local file private. These values are passed to their respective containers and can be read by anyone with Docker administration access. Use `docker compose config --quiet` to validate the file without printing credentials. When entering a literal dollar sign in a Compose value, write it as `$$`. [Garmin Personal API key portal](https://connect.garmin.com/app/settings/personalApiToken) · [Compose interpolation](https://docs.docker.com/reference/compose-file/interpolation/)
-
-Set up the private tunnel and its `.env` credentials before starting the application. [Tunnel setup](mcp.md#start-on-rocky)
-
-```sh
-docker compose up -d --build
-docker compose logs -f analyzer
-```
-
-An empty `data/` directory triggers a local bootstrap of the last `HISTORY_DAYS` days. The default is 42. Bootstrap stores summaries. It runs once after a successful listing. Normal polling then detects new activities and imports FIT detail. The analyzer, dashboard, and MCP server share `./data:/data:z`. The containers run as UID and GID `10001`, so create the directory with the owner and mode shown above. The `:z` suffix applies a shared SELinux label on hosts such as Rocky Linux so all three services can access the directory. All container paths still use `/data`. [Docker bind mounts and SELinux](https://docs.docker.com/engine/storage/bind-mounts/#configure-the-selinux-label)
-
-```sh
-docker compose ps
 docker compose exec analyzer garmin-run-analyzer status
+docker compose logs --tail=60 analyzer dashboard
 ```
 
-The status should show an initialized database and a healthy worker after the first successful listing. To compare a live FIT with Garmin Connect, run `docker compose exec -T analyzer garmin-run-analyzer preview --latest`. Confirm the time offset, timer/moving/elapsed time, distance, cadence, laps and available metrics.
+Expect `"initialized":true`, a populated `last_successful_poll`, and `"worker":"healthy"` after bootstrap. The first successful listing imports activity summaries for the previous 42 days by default. Activity details and FIT recordings appear as the worker processes them. To try the MCP tools or Garmin workout publication, follow the linked prerequisites before starting those integrations. [Connect an MCP client](mcp.md#connect-a-client) · [Verify workout publication](workouts.md#verify-publication)
+
+## Historical sync and enrichment
+
+1. Sync the device with Garmin Connect. The worker checks for new activities every 15 minutes by default. Use **Activities → Sync now** to request a check between polls.
+2. For older data, go to **System → Garmin imports** and start a history import for the desired window, up to three years. It checks activity summaries and available daily health data in batches and preserves the existing listing watermark. It resumes after restarts and rate limits. Garmin determines which dates and measurements are still available.
+3. The worker enriches new and historical summaries in bounded batches. Check **System** for the queue, recent errors, and retries. The activity's import panel can request or retry details for one activity. After Garmin returns usable FIT data, refresh to see available laps, charts, and zone time. Coverage and partial labels explain gaps.
+
+Health history imports daily summaries, HRV, sleep, VO₂max, and body composition where Garmin returns them. Intraday detail uses separate date requests. Use **Health → Update now** to refresh recent health or open the [health history view](user-guide.md#health-and-recovery) for a specific day. A repeating full archive import is unnecessary once the range was checked. Retry gaps using the controls shown in **System**.
 
 ## Private dashboard
 
-Open `http://<server-private-ip>:2000` from your trusted local network, or use [127.0.0.1:2000](http://127.0.0.1:2000) on the Docker host. A local hostname such as `rocky.lan` also works. The dashboard has no built-in login. Keep port 2000 private at the router and firewall. For remote access, Cloudflare Access handles sign-in and the tunnel connects to the dashboard from the Docker host or a private network address. Preserve the browser's hostname in the upstream `Host` header so form submissions match the browser's origin. Garmin Connect and the MCP tunnel use their own authentication. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+The dashboard publishes port 2000 to the host and has no built-in sign-in. Keep it on your trusted LAN. For machine-local access, change the host port mapping in your private Compose file to `127.0.0.1:2000:2000`. For remote access, use an authenticated HTTPS proxy or a trusted private network. An HTTPS proxy must preserve the browser's host (including any non-default port) in the upstream `Host` header so form submissions match the browser's origin. The dashboard accepts private or loopback peers and checks origin and CSRF tokens on writes. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
-Open **Activiteiten** for **Laatste hardlooptraining**, **Nu synchroniseren** and the recent activity list. Choose **Nu synchroniseren** after Garmin Connect has received the activity. The worker runs its normal discovery and import checks between scheduled polls. Sync requests remain queued during Garmin backoff.
+The template publishes no MCP ports. MCP has a single access token with access to the data and enabled write tools. Keep it private and share it only with trusted clients. A **read-only tool hint** describes tool behavior. It does not create a separate permission scope. Review which tools your client permits to save analyses, edit preferences, or publish or remove workouts. [MCP network access and permissions](mcp.md#security-and-permissions)
 
-Open **Status** for worker health, recent errors, and import requests. The **MCP-tunnel** card shows the latest 15-second readiness check and the last time an MCP tool returned a run report. Refresh the page to see new results. A running tunnel can show as unreachable until its internal readiness listener is enabled in the local Compose file. [Tunnel setup](mcp.md)
-
-Choose **Status → Geschiedenis importeren → 3 jaar importeren** once to scan activity summaries and available daily health data across the preceding three calendar years. The worker processes 90-day activity blocks and up to 30 days of health summaries at a time. It keeps existing records and the regular activity discovery watermark. It skips cached health days, including days that Garmin confirmed were empty. The page shows checked activity days and health coverage by dataset. The worker resumes after a restart or rate limit. If datasets remain unchecked after the scan, **Ontbrekende gegevens opnieuw proberen** revisits incomplete work. Activity FIT details are available on request. Health history covers daily summaries, HRV summaries, sleep, VO₂max and weigh-ins. Intraday data uses individual date requests. Availability depends on what Garmin returns.
-
-The default `RETENTION_DAYS=0` keeps the local archive. If you have an explicit positive setting on the analyzer service, set it to `0` to keep records indefinitely. Positive values expire records based on when they were fetched, discovered, or processed locally. The setting does not affect what Garmin retains.
-
-**Recente activiteiten** includes every listed sport with a valid start time. Choose **Sport** to show one sport. The list offers the sports found in your stored history and leaves out columns without measured values, such as pace for other sports. New activities enter the detail queue during a poll or after **Nu synchroniseren**. Weekly run totals include only running activities.
-
-The worker enriches existing summaries automatically after new imports, newest first, in bounded batches that respect Garmin backoff. **Garmin-imports → Trainingsanalyse** shows the eligible, processed and remaining activities, temporary failures and the next retry time. To prioritize one activity, open it and choose **Activiteitsdetails ophalen** or **Loopimport opnieuw proberen** under **Importstatus**. An idle worker checks for requests every two seconds. Remaining imports and automatic retries continue during scheduled polls. Refresh to see available heart rate and power charts, laps and time series. Run detail pages also plot pace. Use the pointer or arrow keys to inspect a sample. The activity page shows the latest known error and retry time when available.
-
-Choose **Naar grafieken** on an activity to jump to the recorded timeline. Runs show cadence in steps per minute and can include a **Loopdynamiek** section for step length, ground contact time, vertical oscillation, and vertical ratio. Cycling charts use speed in km/h and cadence in rpm. Rowing charts use pace per 500 m and stroke rate in strokes per minute. Heart rate, power, and elevation appear where recorded and relevant. The charts leave gaps where readings are missing.
-
-**Volledig** for other sports requires Garmin details and usable FIT laps or recording samples. Activities with unavailable files or unsupported FIT sessions can remain **Gedeeltelijk**. Only supported measurements are retained, and the FIT reader currently supports single-session recordings. Filter **Recente activiteiten** by data quality to review the queue or find complete reports.
-
-To use a different dashboard host port, edit the first number in `2000:2000`.
-
-## Health dashboard
-
-Open **Gezondheid** and choose **Dag**, **Week**, **Maand**, or **Archief**. Weeks start on Monday in the configured time zone. **Vorige**, **Volgende**, **Vandaag**, and the date picker move through calendar periods. Week and month panels show averages, totals or latest values, together with the number of measured days. Graph points and daily table rows open the underlying date. **Archief** lists every month with saved data, including measurements older than 90 days. Open it from a measurement page to find months containing that measurement.
-
-**Nu bijwerken** checks recent health for the last seven days through today, regardless of the visible dates. Single-day datasets in this update are requested for today. Older daily details can be fetched on the corresponding measurement page with **Dagdetails ophalen**. Open **Recente synchronisatie** to see whether the recent request is queued, running, paused or finished. Expand **Dekking per gegevenssoort** for saved, empty, waiting, unchecked and failed days, plus the latest saved date in the selected window. Paused requests resume after Garmin backoff or the current work budget.
-
-The page shows the available HRV, resting heart rate, sleep, Body Battery, stress, activity and other wellness measurements from the same private cache as MCP. Trend charts use separate scales for nightly HRV, sleep duration and Garmin's resting-or-minimum heart rate. **Dagelijkse metingen** provides the underlying dates and values. Dashes indicate unavailable measurements. Today's totals can still change.
-
-Select a measurement to open its history. Hover over a point, tap it or use the arrow keys to see its date and value. Click a point, tap it again or press Enter to open the corresponding day. Dashes connect measured days across gaps, and the daily table keeps the missing dates visible. Nightly HRV shows the rolling average and available Garmin baseline limits. Sleep bars show phase durations. Intraday heart rate and Body Battery show timestamps and retain recording gaps, with links to activities on that date.
-
-**Laatst opgeslagen weging** shows the most recent saved weight on or before the selected date and available body composition for that day. **Nu bijwerken** rechecks recent weigh-ins, including dates previously reported empty. The analyzer starts with the official Garmin SDK's daily summaries, checks individual entries for gaps, and tries the latest-reading summary when no measurements are found. It keeps the latest valid observation for each metric, which can come from different weigh-ins on the same day.
-
-Select **Lichaamssamenstelling** to compare weight, body fat and muscle mass in vertically stacked charts with the same date axis. Hover, tap, or use the arrow keys on any chart to select the same date across all three. A missing measurement is shown explicitly on that date. Use the calendar tabs and **Archief** to browse the saved weigh-in months.
-
-If a weigh-in visible in Garmin Connect is missing here, pick its date and run `docker compose exec -T analyzer garmin-run-analyzer diagnose-weight --date YYYY-MM-DD`. The output shows each request's response shape, counts, recognized field presence and any error codes. It omits measurement values, raw responses and credentials. The command leaves the health cache unchanged. If an active sync holds the worker lock, wait for that request to finish and retry the check. Garmin Connect's **Health Stats → Weight** page also supports exporting weight records as CSV. [Garmin weight export](https://support.garmin.com/en-SG/?faq=W1TvTPW8JZ6LfJSfK512Q8)
-
-## Training comparisons
-
-Open **Periodes vergelijken** from **Training** or **Gezondheid**. Choose one of the shared calendar or rolling periods to see up to six consecutive periods in adjacent columns. The date picker anchors the newest column. **Vorige** and **Volgende** move by one period. The current calendar period includes the data available through today and is flagged as ongoing. The table shows run counts, distance and timer time, all-sport time and load, total and average sleep, weight, body composition, HRV, resting heart rate, stress, and steps. Health totals and averages use recorded days with the available-day count displayed. Select a column's links to open its training or health details.
-
-**Training → Week → Weekoverzicht** shows this week and the preceding seven calendar weeks. Select a week to open its totals by sport and activity links. **Vergelijkbare hardlooptrainingen** links to matches in the preceding 42 days of the same Garmin run type, within 20% in distance and 10 bpm in average heart rate. The table shows available elevation gain and links to Health for each day.
-
-**Vergelijking trainingsbelasting** sums Garmin's available activity scores and shows how many activities supplied a score. It uses all eligible earlier periods of the same kind in the available history, with **Meer periodes** for older rows. The typical reference is the median of at least two periods with full score coverage. Earlier periods may have different numbers of activities. For an ongoing period they are cut off after the same number of calendar days at the same local time. The table shows why periods with insufficient coverage are excluded. Totals use individual Garmin Exercise Load scores. [Garmin Training Load reference](https://support.garmin.com/en-SG/?faq=SEkNpdGyhR917js0qQL3Q6)
-
-Activities and rated periods use the same relative scale and the displayed percentage difference rounded to one decimal. **Laag** is more than 25% below the personal median, **Gemiddeld** is from 25% below to less than 25% above, **Hoog** is 25% to less than 60% above, and **Zeer hoog** is at least 60% above. The rows in a period view share one reference. Each activity uses one personal reference from all scored activities in the preceding 90 days, across all sports, and requires at least eight earlier scores. The history import includes available activity load scores. The automatic training analysis fills in a missing score when Garmin has one.
-
-**Belasting en herstel** shows the current week's points and usual range up to the same point in earlier weeks. It combines the weekly rating with today's cached Garmin HRV status, resting heart rate and sleep duration. The latter two use the median of the previous 28 days and require at least seven measurements each. Resting heart rate at least 5 bpm above that median and sleep at least 30 minutes shorter trigger a flag. High load with two flags or very high load with any flag prompts a rest or easy-training suggestion. The dashboard identifies missing signals and requires at least two available signals before showing a favorable assessment. The ranges and flags are local coaching heuristics. The panel links to health history for additional context. [IOC load and recovery consensus](https://bjsm.bmj.com/content/50/17/1030)
-
-Every imported activity receives its training analysis automatically, including Garmin Coach, daily suggested and other Garmin workouts. Historical activities are completed in the background and resume after restarts. Information that Garmin confirms is unavailable is shown as such and not requested again. A temporary failure is retried automatically with an increasing delay; the activity page then offers **Nu opnieuw proberen**. Time in each zone uses valid, timed heart rate samples and the current Garmin sport profile (or the configured default). The report shows its zone lookup time and sample coverage. Workout comparisons show plan steps and any FIT laps linked by the recorded workout step index. Automatic laps lacking a matching index are left out of the comparison. A FIT file or Garmin workout may be unavailable for an activity, including on earlier imports. Refresh a queued request to see progress or Garmin backoff.
+The Garmin key is in your private Compose file by default. The official bearer-token cache is under `data/`, as are the optional Garmin Connect session tokens, database, and exports. Keep Docker administrator access, backup access, and any calendar feed URL private. Anyone with a published Garmin feed URL can read its entries. A remote assistant receives returned training or health data, so its provider's data handling policies apply.
 
 ## Upcoming Garmin workouts
 
-1. In Garmin Connect on the web, open **Calendar → ⋯ → Publish Calendar** and copy the export URL. Treat the URL like a password because anyone with the link can read the published entries. [Garmin calendar sharing](https://support.garmin.com/en-CA/?faq=UVAoDoRAgl1d75WQc4aGEA)
-2. Set `GARMIN_CALENDAR_URL` to that URL in the ignored `.env` file next to your local `docker-compose.yml`.
-3. If you already have a local Compose file, add the following line under `environment:` for both the `dashboard` and `mcp` services. The example Compose file already includes it.
-
-   ```yaml
-   GARMIN_CALENDAR_URL: ${GARMIN_CALENDAR_URL:-}
-   ```
-
-4. Run `docker compose config --quiet` and `docker compose up -d --build`. Open **Training** on the current week to see the upcoming seven days, including today. Refresh the existing ChatGPT connection to discover `list_planned_workouts`. [Refresh the ChatGPT connection](mcp.md#refresh-an-existing-garmin-connection)
-
-Garmin publishes up to 30 days of scheduled workouts and events. The analyzer reads dates and titles. Run Coach entries appear when Garmin includes them in the export. For workout steps and targets, use Garmin Connect. Each service refreshes the feed on demand after five minutes. Following a failed refresh, the previous snapshot can appear with its fetch time for up to one day. The calendar URL stays in the server configuration. Calendar data is cached in memory.
-
-## Calendar summaries
-
-Open **Training** and select **Dag**, **Week** or **Maand**. Select a date to choose its calendar period. Weeks start on Monday in the configured time zone. Activities count toward the date they started. The summary includes all stored sports, run distance, timer time, elevation gain, training load and links to individual activities. Daily totals link to the corresponding **Dag** view. Choose **Sport** to limit the view to one sport from your history. Running keeps the running volume, intensity and weekly overview. Other sports show their own volume, zone time, load comparison and weekly trends with only the values Garmin measured. Personal load ratings of individual activities still compare against all sports.
-
-**Trainingseffect** shows Garmin's aerobic and anaerobic scores from 0 to 5, per activity and as a mean and highest recorded score for the selected period. Coverage is counted separately for each score. Missing scores stay blank and recorded zeros are included. Historical activity summaries contribute any scores Garmin provides. Fetch activity details to check for additional scores from Garmin Connect or the saved FIT recording. [Garmin Training Effect](https://support.garmin.com/en-US/?faq=Vi2undejXR5Mmq662o4lO9)
-
-**Tijd per hartslagzone** sums measured duration per zone from saved activity analyses. The coverage count shows which share of activities contributed. Expand **Per Garmin-zoneprofiel** to see groups with the same sport profile and bpm thresholds. **Zonetijd ophalen** queues the activities with missing coverage. The worker reuses the saved Garmin zone settings, reads the FIT recordings and keeps any saved workout comparison. Refresh the page to follow the queue. Garmin backoff can delay the remaining imports.
-
-The dashboard, training periods, and running activities use Friel's original running heart rate method. Zone 2 starts at 85% and ends before 90% of the threshold. Each boundary starts at the first whole bpm that meets its percentage, with zone 5c starting above 106%. The website combines the three zone 5 subdivisions for readability. Expand the advanced details to see the original subdivisions, Garmin zone profiles, and threshold dates.
-
-New FIT imports calculate running zone time automatically and save the heartbeat-duration histogram locally for reuse. The worker first checks a dated manual override, then the value Garmin reports for the activity. An earlier recorded threshold up to 42 days old or a profile observed within 14 days of a run can provide an explicitly estimated reference. Existing measured results remain saved, and a later recorded activity value can improve an earlier estimate. The current profile does not fill undated years of missing history. Use **Training → Garmin-zones en historische verwerking → Zonetijd ophalen** for a historical period. Requests resume on restart and use the worker's existing Garmin backoff.
-
-The policy weighs each session by its valid FIT heart rate time. It displays the share of running covered, marks estimated references, and avoids a strong interpretation during an ongoing period, a race, a taper, or inadequate coverage. [Joe Friel's running heart-rate zones](https://www.trainingpeaks.com/learn/articles/joe-friel-s-quick-guide-to-setting-zones/)
-
-## Athlete settings
-
-The defaults work with existing installations. To use custom settings with an existing Compose file, copy the `x-athlete` mapping and the analyzer and dashboard environment merges from `docker-compose.yml.example`. Set the variables in `.env` or directly in the service environments. The analyzer needs the threshold override and effective date. The dashboard needs the coaching policy and targets.
-
-| Environment variable | Default | Purpose |
-| --- | --- | --- |
-| `GRA_VOLUME_WEEKS` / `GRA_VOLUME_MIN_WEEKS` | `6` / `3` | Weeks to look back and minimum usable weeks for the personal distance range |
-| `GRA_WEEKLY_KM` | `0` | Optional fixed planning goal in km, shown in the range details when configured |
-| `GRA_WEEKLY_RUNS` | `5` | Weekly running frequency |
-| `GRA_EASY_MIN_PERCENT` / `GRA_EASY_MAX_PERCENT` | `75` / `85` | Guideline for combined Z1–Z2 time |
-| `GRA_ZONE_MIN_COVERAGE` | `70` | Minimum percentage of eligible running time with valid heart rate |
-| `GRA_ZONE_MIN_RUNS` | `2` | Minimum number of runs with usable zone time |
-| `GRA_LTHR_BPM` / `GRA_LTHR_FROM` | unset | Optional threshold in bpm and effective local date in YYYY-MM-DD |
-
-The aerobic efficiency charts use one steady aerobic segment per run, show individual runs with a rolling median, and report a trend only when enough spread-out observations change more than their normal variation. Outdoor, indoor and trail running stay separate; **How comparisons work** lists the counts per metric and why runs were left out. They display the conditions used for matching and leave unavailable threshold pace, threshold power, and weather context blank. Recovery compares a dated observation with the previous 28 days, requiring at least seven prior measurements. The website reports coaching context from wearable data.
-
-The weekly running range updates at the start of each local Monday. It displays the 25th to 75th percentiles of usable weekly distances in the six preceding calendar weeks by default. Weeks without saved runs and weeks with missing distances do not enter the reference. The current week is compared with the historical range as distance accumulates. This is a local distance reference. Garmin Running Tolerance uses biomechanical impact as well as running history. [Garmin Running Tolerance](https://www.garmin.com/en-GB/garmin-technology/running-science/physiological-measurements/running-tolerance/)
-
-**Gezondheidsgegevens aanvullen** appears when the selected training period contains unchecked days. It requests those dates and reuses the saved data. **Alle gezondheidsmetingen** lists available values and measured-day counts. Steps, step distance, active calories and intensity minutes are totaled. Weight, body fat, muscle mass, VO₂max and Garmin HRV reference values show their latest available measurement within the period. Other numeric measurements show available-day averages. Open **Gezondheidsdetails** for individual readings.
+The optional Garmin calendar feed provides upcoming dates and titles, including suggested workouts only when Garmin includes them. See [calendar feed setup](garmin-api.md#optional-calendar-feed). The feed does not grant workout publication access.
 
 ## Operation and recovery
 
-- `docker compose logs -f analyzer` follows the worker log. Use `docker compose logs -f dashboard` for the web service.
-- When the dashboard cannot read data or save a request, the page and the dashboard log show a diagnostic code. For a history or detail request that remains pending beyond the poll interval, check the run page and analyzer log for errors.
-- `status` includes unclaimed dashboard requests, queued historical imports, the last complete listing, gaps in data coverage, errors, and tunnel status. `doctor` checks the configuration and database. Add `--online` for an authenticated Garmin list check. If a one-shot command reports `worker_lock_busy`, retry after the active cycle.
-- `fit_timeout` means the local FIT subprocess exceeded its time limit. The worker retries pending imports according to their backoff and may publish a partial report after the import grace period. The dashboard keeps recent errors for reference after a successful retry.
-- `health` checks worker liveness and listing freshness. Docker Compose reports an unhealthy service. The restart policy acts on process exit. Check status and logs if the worker repeatedly fails.
-- To rotate a key or password, update the value in `docker-compose.yml` and run `docker compose up -d`. The token cache is scoped to the Garmin key. Revoke the old credential after verifying the replacement.
+```sh
+docker compose ps
+docker compose logs --tail=60 analyzer dashboard
+docker compose exec analyzer garmin-run-analyzer status
+docker compose exec analyzer garmin-run-analyzer health
+docker compose run --rm --no-deps -T analyzer doctor
+```
 
-## Update
+`status` reports the latest successful listing, gaps and pending requests, recent errors, and worker status. `health` exits successfully when the worker is healthy. `doctor` checks local configuration, data permissions, and SQLite. Add `--online` only when you want an authenticated Garmin list check. Use `docker compose stop` to stop services without removing data. Restart the same services with `docker compose up -d analyzer dashboard`, adding `mcp` and `mcp-tunnel` only as used by your setup.
 
-Run `git pull --ff-only` from the checkout and keep your local `docker-compose.yml` and credentials. If the file still has `profiles: [mcp]`, remove that line under both `mcp` and `mcp-tunnel`. Make sure the `mcp-tunnel` environment includes `HEALTH_LISTEN_ADDR: ":8080"` for the dashboard status card.
+### Troubleshooting
 
-For older installations that lack the MCP services, copy them and the top-level `networks` from `docker-compose.yml.example`. Add the `&garmin-api-key` anchor to the analyzer key as shown in the example and configure the tunnel credentials. Remove any obsolete `DELIVERY_MODE` and `SMTP_*` entries. [Tunnel setup](mcp.md#start-on-rocky)
+| Symptom | What to check |
+| --- | --- |
+| No activities or bootstrap stays incomplete | Confirm a device sync in Garmin Connect, then check `status` and the analyzer log. For a Garmin credential error, generate a new Personal API key, replace the analyzer value in Compose, and recreate the analyzer and MCP containers you use. `doctor --online` tests the new key. Keep the same Compose anchor. |
+| History is partial or a request is waiting | Review coverage and the next retry in **System**. The worker resumes after Garmin backoff. `fit_timeout` indicates a local FIT decoding timeout. The worker can retry and the report can stay partial until usable samples are available. |
+| A health metric or weigh-in is missing | Check the date, Garmin Connect, and **Health** dataset coverage. Garmin often returns an empty day for devices that lack the metric or have not synced. For a weigh-in visible in Garmin Connect, run `docker compose exec -T analyzer garmin-run-analyzer diagnose-weight --date YYYY-MM-DD`. It reports counts and field presence without the values or credentials, and leaves the cache unchanged. If it reports `worker_lock_busy`, retry after the current cycle. |
+| Performance charts or records are empty | Widen the date range and check the sport, environment, and sample counts. Local best efforts need eligible activity data. Garmin records also need the optional session and a successful sync. [Performance and records](user-guide.md#compare-training-and-performance) |
+| Dashboard says the request origin does not match | Open a single consistent URL. With a proxy, preserve the browser's host and any non-default port. Check that authentication happens before traffic reaches the dashboard. |
+| MCP times out or returns HTTP 401 or 421 | Check the route, transport, header, and upstream host. [MCP connection troubleshooting](mcp.md#troubleshooting) |
+| Workouts cannot be published, or a verified workout is missing on the watch | Check `workouts status` and renew the optional Garmin Connect session if needed. Confirm the date and workout in Garmin Connect, sync the watch, and open the matching sport profile. [Verify publication](workouts.md#verify-publication) |
 
-If your local Compose file still uses `data:/data`, follow the migration below before switching to the bind mount. Run `docker compose up -d --build` to start all four services. The database upgrade runs automatically and retains run reports.
+### Update
+
+1. Back up your private data and local configuration. If your installation still uses a named Docker volume, follow the migration below before switching the mount.
+2. From the checkout, run `git pull --ff-only`. Keep your ignored Compose file, `.env`, and `data/`. Compare the local Compose file with the updated template and apply needed changes without replacing your credentials. `docker compose config --quiet` validates the result.
+3. Rebuild and restart the services you use with `docker compose up -d --build analyzer dashboard`, adding `mcp` and `mcp-tunnel` for installations using those services. Startup applies SQLite schema migrations. Verify worker status and refresh your client's tool list when MCP tools have changed.
+
+### Backup and restore
+
+The backup includes personal data, pending requests, exports and Garmin session tokens. Finish one-shot commands and stop all services that share `data/` so SQLite and its journal files are copied consistently.
+
+```sh
+docker compose stop
+install -d -m 0700 backups
+(umask 077; sudo tar -C data -cf - . > "backups/state-$(date -u +%Y%m%dT%H%M%SZ).tar")
+```
+
+Restart the same services after the backup completes. Back up your private Compose file and `.env` separately. For recovery, inspect a trusted archive with `tar -tf` and move the existing `data/` aside with the services stopped. Restore into an empty directory.
+
+```sh
+sudo install -d -o 10001 -g 10001 -m 0700 data
+sudo sh -ec 'test -z "$(ls -A data)"; tar --numeric-owner -xpf "$1" -C data' sh backups/state-YYYYMMDDTHHMMSSZ.tar
+docker compose run --rm --no-deps -T analyzer doctor
+```
+
+After the doctor check, restart your usual service set and verify the worker. Use a compatible backup when rolling back across a schema change. Positive `RETENTION_DAYS` can prune local records. The default `0` keeps the archive. [Retention and sync settings](configuration.md#synchronization-and-activity-import)
 
 ## Migrate from the Docker named volume
 
-Run the following on the Linux Docker host from the checkout, while your local `docker-compose.yml` still uses the named volume. Finish any one-shot analyzer or workout commands first. The copy starts after `docker compose stop` has stopped the analyzer, dashboard, MCP server, and tunnel. This keeps the SQLite files and their write-ahead logs consistent. Omit `sudo` if you are already root.
+On the Linux host, finish one-shot commands and run these steps while your local Compose file still points to the named volume. The copy preserves file ownership, permissions, timestamps, SQLite sidecars, and Garmin sessions. The existing named volume remains available.
 
 ```sh
 (
@@ -170,37 +136,6 @@ Run the following on the Linux Docker host from the checkout, while your local `
 )
 ```
 
-If the analyzer container has already been removed, identify the previous volume with `docker volume ls --filter label=com.docker.compose.volume=data`. The default project uses `garmin-run-analyzer_data`. Confirm the correct volume with `docker volume inspect`, then set `source_volume` to its name in the example instead of discovering it from the analyzer container.
+If the analyzer container has already been removed, use `docker volume ls --filter label=com.docker.compose.volume=data` to identify the volume. Confirm it with `docker volume inspect` and substitute its name for the discovery steps. The template project name produces `garmin-run-analyzer_data`.
 
-The copy includes hidden files, SQLite sidecars, exports, and Garmin session tokens. It preserves ownership, permissions, and timestamps while the destination uses its shared SELinux label. The old volume remains available as a backup.
-
-After the copy succeeds, set the shared mount in your local `docker-compose.yml` to `./data:/data:z` and remove the old top-level `data` volume declaration. If your file defines mounts per service, change each mount that uses the old volume. Keep your existing credentials and other settings, then validate and start the services.
-
-```sh
-docker compose config --quiet
-docker compose up -d --build
-docker compose exec analyzer garmin-run-analyzer status
-```
-
-## Backup and restore
-
-Stop the services and finish all one-shot commands before backing up `data/`. The archive contains personal training data and Garmin session files. Keep it private.
-
-```sh
-docker compose stop
-mkdir -p backups
-(umask 077; sudo tar -C data -cf - . > "backups/state-$(date -u +%Y%m%dT%H%M%SZ).tar")
-docker compose up -d
-```
-
-Back up your private Compose file separately. To restore a trusted backup, inspect it with `tar -tf` and prepare a new, empty `data/` directory with the services stopped. Set the archive path in this example.
-
-```sh
-docker compose stop
-sudo install -d -o 10001 -g 10001 -m 0700 data
-sudo sh -ec 'test -z "$(ls -A data)"; tar --numeric-owner -xpf "$1" -C data' sh backups/state-YYYYMMDDTHHMMSSZ.tar
-docker compose run --rm analyzer doctor
-docker compose up -d
-```
-
-For a rollback across a database schema change, restore a compatible backup with the earlier app image.
+After the copy succeeds, set the shared mount to `./data:/data:z` wherever the old named volume was used, remove the old top-level `data` volume declaration, and validate Compose. Start your usual services and verify the database with `status`.
