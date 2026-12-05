@@ -377,6 +377,101 @@ def test_removing_from_workout_details_preserves_definitions_and_publication_his
         assert service.local_structured(DAY, DAY) == [] and not fake.calls
 
 
+@pytest.mark.parametrize(
+    ("role", "selected", "bucket"),
+    [
+        ("optional", True, "optional"),
+        ("optional", False, "choices"),
+        ("alternative", True, "committed"),
+        ("alternative", False, "choices"),
+        ("alternative", False, "unselected"),
+    ],
+)
+def test_local_calendar_removal_excludes_optional_and_alternative_workouts_from_totals(
+    tmp_path, monkeypatch, role, selected, bucket
+):
+    service, fake = setup(tmp_path, authenticate=False)
+    preferences = service.save_preferences(
+        PlanningPreferences.model_validate({"weekly_days": {"thursday": {"sport": "rowing"}}})
+    )
+    workout = indoor("rowing", name="Synthetic rowing workout")
+    group = "main" if role == "alternative" else None
+    sessions = [
+        {
+            "workout": workout.model_dump(),
+            "role": role,
+            "alternative_group": group,
+            "selected": selected,
+        }
+    ]
+    if bucket == "unselected":
+        sessions.append(
+            {
+                "workout": indoor("walking", steps=[step("run", value=1800)]).model_dump(),
+                "role": "alternative",
+                "alternative_group": group,
+                "selected": True,
+            }
+        )
+    plan = MultisportPlan.model_validate(
+        {"name": "Synthetic plan", "start_date": DAY, "end_date": DAY, "sessions": sessions}
+    )
+    published = service.submit_multisport(plan)
+    assert published["status"] == "succeeded"
+    identifier = published["entries"][0]["local_id"]
+    day = date.fromisoformat(DAY)
+    with open_store(tmp_path, write=True) as store, store.db:
+        store.discover_activity(Activity(4325, "walking", NOW, {"timer_s": 1200}), NOW.timestamp())
+    week_start = day - timedelta(days=day.weekday())
+    before = review_period(service, week_start, day)
+    assert before["planned"][bucket]["by_sport"]["rowing"]["duration_s"]["value"] == 1800
+
+    details = f"/planner/local-workout?id={identifier}&date={DAY}&period=month"
+    path = f"/planner?date={DAY}&period=month"
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        calendar = request(server, path)[2]
+        assert f'href="{escape(details)}"' in calendar
+        assert 'action="/planner/remove-occurrence"' not in calendar
+        if bucket == "unselected":
+            grid = calendar.split('<div class="planner-calendar">', 1)[1].split(
+                "</div></section>", 1
+            )[0]
+            assert workout.name not in grid and "Niet gekozen alternatieven" in calendar
+        status, _, page = request(server, details)
+        assert status == 200 and 'action="/planner/remove-occurrence"' in page
+        assert "Verwijderen uit agenda" in page and "data-confirm=" in page
+        status, headers, _ = remove_occurrence(server, identifier)
+        assert status == 303 and f"Location: {path}" in headers
+        assert f'href="{escape(details)}"' not in request(server, path)[2]
+        assert 'action="/planner/remove-occurrence"' not in request(server, details)[2]
+        assert remove_occurrence(server, identifier)[0] == 400
+
+    after = review_period(service, week_start, day)
+    assert "rowing" not in after["planned"][bucket]["by_sport"]
+    assert after["actual"] == before["actual"]
+    if bucket == "unselected":
+        assert after["planned"]["committed"] == before["planned"]["committed"]
+    assert service.preferences() == preferences
+    assert service.inspect_request(published["operation_id"])["state"] == "succeeded"
+    assert not fake.calls and not fake.reloads
+
+
+def test_local_calendar_removal_leaves_past_and_undated_workouts_alone(tmp_path, monkeypatch):
+    service, fake = setup(tmp_path, authenticate=False)
+    past = service.submit_workout("create_schedule", indoor("rowing"))["local_id"]
+    undated = service.submit_workout("create", indoor("rowing", day=None))["local_id"]
+    service.clock = lambda: NOW + timedelta(days=2)
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        for identifier in (past, undated):
+            page = request(server, f"/planner/local-workout?id={identifier}")[2]
+            assert 'action="/planner/remove-occurrence"' not in page
+            assert remove_occurrence(server, identifier)[0] == 400
+    assert service.local_structured(DAY, DAY)[0]["id"] == past
+    assert not fake.calls and not fake.reloads
+
+
 def test_workout_details_target_the_selected_occurrence_of_a_reused_workout(tmp_path, monkeypatch):
     service, fake = setup(tmp_path)
     first = service.submit_workout("create_schedule", threshold(DAY))

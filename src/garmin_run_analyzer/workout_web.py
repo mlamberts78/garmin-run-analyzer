@@ -746,20 +746,23 @@ def calendar_html(
                 title=entry["name"],
             )
         )
+    alternative_links = []
     for item in local_workouts:
-        if item["state"] == "unselected":
-            continue
         workout = StructuredWorkout.model_validate(item["workout"])
+        details = href("/planner/local-workout", id=item["id"], date=selected, period=period)
+        link = f'<a href="{details}">{verbatim(workout.name)}</a>'
+        if item["state"] == "unselected":
+            alternative_links.append(f"<li>{link} · {display_date(local_day(item['day']))}</li>")
+            continue
         sport_label = workout_sport_label(workout.sport_type, workout.activity_type)
         if item["state"] == "planned":
             scheduled_sports.setdefault(item["day"], set()).add(workout.sport_type)
         status, label = local_status(item)
         activity_id = item["activity_id"]
-        details = href("/planner/local-workout", id=item["id"], date=selected, period=period)
         card_items.setdefault(item["day"], []).append(
             calendar_entry(
                 status,
-                f'<a href="{details}">{verbatim(workout.name)}</a>',
+                link,
                 label,
                 (actual_summary(activity_id) if activity_id is not None else "")
                 or planned_summary(workout_summary(workout)),
@@ -948,7 +951,7 @@ def calendar_html(
     header = f'<div class="planner-weekdays" aria-hidden="true">{weekdays}</div>' if compact else ""
     calendar_class = " planner-month" if compact else " planner-single-day" if days == 1 else ""
     return page(f"""{page_heading}{controls}{notice}{coaching_update_panel(update, service.zone, relation=relation)}{progress_summary(report)}
-<section class="panel{calendar_class}" aria-label="Agenda {text(period_name)}">{event_link}{header}<div class="planner-calendar">{"".join(active_days)}</div></section>{period_progress(report)}{comparisons(entries)}
+<section class="panel{calendar_class}" aria-label="Agenda {text(period_name)}">{event_link}{header}<div class="planner-calendar">{"".join(active_days)}</div></section>{period_progress(report, alternative_links)}{comparisons(entries)}
 <details class="panel"><summary>Publicatie en verzoeken</summary>{waiting}</details>""")
 
 
@@ -1037,7 +1040,7 @@ def dashboard_progress(service: WorkoutManager, period: str, anchor: date) -> st
     return progress_summary(report, title="Voortgang", link=link)
 
 
-def period_progress(report: dict[str, Any]) -> str:
+def period_progress(report: dict[str, Any], alternative_links: list[str]) -> str:
     planned, actual, rows = report["planned"], report["actual"], []
     amount = planned_amount
     for sport in SPORT_TARGETS:
@@ -1057,7 +1060,7 @@ def period_progress(report: dict[str, Any]) -> str:
                     amount(optional["duration_s"], duration) if optional else "—",
                 )
             )
-    if not rows:
+    if not rows and not alternative_links:
         return ""
     total = actual.get("total_duration_s") or {}
     total_text = f"<p>Totale duur · gepland {amount(planned['committed']['total_duration_s'], duration)} · uitgevoerd {duration(total.get('recorded_sum'))}</p>"
@@ -1090,6 +1093,11 @@ def period_progress(report: dict[str, Any]) -> str:
             rows,
         )
         + intensity_html
+        + (
+            f"<h3>Niet gekozen alternatieven</h3><ul>{''.join(alternative_links)}</ul>"
+            if alternative_links
+            else ""
+        )
         + "</details>"
     )
 
@@ -1573,8 +1581,13 @@ def handle_get(service: WorkoutManager, path: str, raw_query: str, csrf: str) ->
         actions = ""
         if entry["state"] == "planned":
             actions = f'<p><a href="{href("/planner/execution", id=entry["id"])}">Uitvoering en koppeling bekijken</a></p>'
-            if entry["activity_id"] is None:
-                actions += removal_form(csrf, entry["id"], entry["day"], query)
+        if (
+            entry["state"] in {"planned", "choice"}
+            and entry["day"] is not None
+            and entry["day"] >= service.today().isoformat()
+            and entry["activity_id"] is None
+        ):
+            actions += removal_form(csrf, entry["id"], entry["day"], query)
         return page(f"<h1>{label}</h1>{workout_view(workout)}{actions}")
     if path == "/planner/request":
         return request_html(service, query.get("id", [""])[0], csrf)

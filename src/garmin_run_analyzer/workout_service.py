@@ -1003,10 +1003,10 @@ class WorkoutManager:
             with self.exclusive(), open_store(self.cfg.data, write=True) as store, store.db:
                 updated = store.db.execute(
                     """UPDATE local_training_sessions SET state='cancelled'
-                       WHERE id=? AND day=? AND state='planned' AND NOT EXISTS (
+                       WHERE id=? AND day=? AND day>=? AND state IN ('planned','choice') AND NOT EXISTS (
                            SELECT 1 FROM training_local_associations WHERE session_id=?
                        )""",
-                    (occurrence_id, day, occurrence_id),
+                    (occurrence_id, day, self.today().isoformat(), occurrence_id),
                 )
                 if updated.rowcount != 1:
                     raise AppError("workout_occurrence_not_removable")
