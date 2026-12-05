@@ -573,12 +573,21 @@ def test_mcp_workout_preview_and_explicit_publication_share_the_same_definition(
         assert saved["routine"]["sunday"] == "Lange duurloop"
         _, preferences = await server.call_tool(
             "save_training_preferences",
-            {"preferences": {"sport_references": {"running": {"preferred_target": "pace"}}}},
+            {
+                "preferences": {
+                    "sport_references": {"running": {"preferred_target": "pace"}},
+                    "training_ambition": 4,
+                }
+            },
         )
         assert (
             preferences["preferences"]["sport_references"]["running"]["preferred_target"] == "pace"
         )
+        assert preferences["preferences"]["training_ambition"] == 4
+        _, preferences = await server.call_tool("get_training_preferences", {})
+        assert preferences["preferences"]["training_ambition"] == 4
         _, context = await server.call_tool("get_coaching_context", {})
+        assert context["preferences"]["preferences"]["training_ambition"] == 4
         assert context["preferences"]["legacy_routine"]["sunday"] == "Lange duurloop"
         assert context["watch_sync"] == "unknown"
         _, today = await server.call_tool(

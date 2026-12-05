@@ -16,6 +16,8 @@ Refresh the existing MCP integration's tools after the services have restarted. 
 - **Workoutbibliotheek** lets you find managed definitions by name, sport, classification or minimum volume. The external Garmin view uses the bounded library page returned by Garmin. Classification and volume filters rely on locally available structured definitions.
 - **Systeem → Garmin-agendacontrole** shows the last observed range, discrepancies, and incomplete operations. An explicit local acceptance verifies a move or deletion first. Original workout definitions and operation history remain available. An unresolved replacement can be retried with the same intended workout through the appropriate replacement tool.
 
+Set **Training ambition** under **Training preferences → General**. Levels run from 1 (Relaxed) to 5 (Performance-oriented), with 3 (Balanced) as the default. The dashboard and existing MCP preference tools share the same saved value. ChatGPT uses it as guidance and bases the actual training on recent execution, training history, recovery, health, available time, and Garmin event objectives. Meaningful departures can be explained in the period's coaching update.
+
 ## Sports and Garmin capabilities
 
 | Sport | Structured planning | Garmin Connect | Target units |

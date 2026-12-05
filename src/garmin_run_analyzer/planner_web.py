@@ -151,6 +151,16 @@ EXCEPTION_LABELS = {
     "available": "Beschikbaar",
     "modified": "Andere training",
 }
+AMBITION_LEVELS = (
+    ("Ontspannen", "Richt je op plezier, gezondheid en behoud van conditie."),
+    ("Behoedzaam", "Verbeter geleidelijk met ruime marges voor herstel."),
+    ("Gebalanceerd", "Breng prestatieverbetering, trainingsbelasting en herstel in balans."),
+    ("Ambitieus", "Train uitdagend en doelgericht met een geleidelijke opbouw."),
+    (
+        "Prestatiegericht",
+        "Streef naar maximale, duurzame prestatieverbetering binnen je beschikbare tijd en herstelvermogen.",
+    ),
+)
 
 
 def weekday_summary(day: str, rule: dict[str, Any], rest_days: list[str]) -> tuple[str, str]:
@@ -301,8 +311,21 @@ def preferences_page(service: WorkoutManager, csrf: str, exception_id: str = "")
         )
         + "</div></details>"
     )
+    ambition_levels = "".join(
+        f"<li><strong>{text(label)}</strong> {text(description)}</li>"
+        for label, description in AMBITION_LEVELS
+    )
     general = (
         control(csrf, {}, "preferences")
+        + options(
+            "training_ambition",
+            "Trainingsambitie",
+            {
+                str(level): f"{level}. {translate(label)}"
+                for level, (label, _) in enumerate(AMBITION_LEVELS, 1)
+            },
+            str(defaults["training_ambition"]),
+        )
         + options("primary_sport", "Hoofdsport", sport_options, defaults.get("primary_sport"))
         + options(
             "secondary_sports",
@@ -366,6 +389,8 @@ def preferences_page(service: WorkoutManager, csrf: str, exception_id: str = "")
             configured.get("quality_days"),
             multiple=True,
         )
+        + '<details class="settings-more"><summary>Wat betekenen de ambitieniveaus?</summary>'
+        + f'<ol class="muted">{ambition_levels}</ol></details>'
         + advanced
         + "<button>Algemene voorkeuren opslaan</button></form>"
     )
@@ -751,6 +776,8 @@ def handle_planner_form(service: WorkoutManager, path: str, form: dict[str, list
             "easy_time_percent": range_fields("easy_low", "easy_high", int),
             "sport_references": {"running": {"preferred_target": field("running_target") or None}},
         }
+        if "training_ambition" in form:
+            update["training_ambition"] = integer("training_ambition")
         service.save_preferences(parse_model(PlanningPreferences, update))
         return "/planner/preferences"
     if path == "/planner/weekday":

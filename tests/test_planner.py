@@ -96,6 +96,30 @@ def test_preferences_keep_legacy_routine_and_distinguish_weekday_options(tmp_pat
     assert profile["preferences"]["sport_references"]["running"]["preferred_target"] == "pace"
 
 
+def test_training_ambition_defaults_and_preserves_partial_updates(tmp_path):
+    service, _ = setup(tmp_path, authenticate=False)
+    assert service.preferences()["preferences"]["training_ambition"] == 3
+    legacy = service.save_preferences(PlanningPreferences(running_sessions=4))
+    assert legacy["preferences"]["training_ambition"] == 3
+    assert "training_ambition" not in legacy["configured"]
+
+    for level in range(1, 6):
+        service.save_preferences(PlanningPreferences(training_ambition=level))
+        assert service.preferences()["preferences"]["training_ambition"] == level
+
+    partial = service.save_preferences(PlanningPreferences(running_sessions=5))
+    assert partial["preferences"]["training_ambition"] == 5
+    reset = service.save_preferences(PlanningPreferences(training_ambition=None))
+    assert reset["preferences"]["training_ambition"] == 3
+    assert reset["configured"] == {"running_sessions": 5}
+
+
+@pytest.mark.parametrize("value", [0, 6, 2.5, "3", True])
+def test_training_ambition_rejects_values_outside_the_integer_scale(value):
+    with pytest.raises(ValidationError, match="training_ambition"):
+        PlanningPreferences.model_validate({"training_ambition": value})
+
+
 def test_date_exception_takes_precedence_and_rest_prevents_publication(tmp_path):
     service, fake = setup(tmp_path)
     service.save_preferences(
@@ -1130,6 +1154,35 @@ def test_preferences_page_summarizes_weekdays_and_keeps_saved_values(tmp_path, m
     assert '<option value="rowing" selected>' not in monday
     assert 'name="alternatives" value="rowing" checked' in page
     assert "3 december 2026" in page and "Niet beschikbaar" in page and ">unavailable<" not in page
+
+
+def test_training_ambition_form_saves_and_localizes_the_five_levels(tmp_path, monkeypatch):
+    service, _ = setup(tmp_path, authenticate=False)
+    path = "/planner/preferences"
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        initial = request(server, path)[2]
+        assert '<option value="3" selected>3. Gebalanceerd</option>' in initial
+        assert "Wat betekenen de ambitieniveaus?" in initial
+        body = {"csrf": server.csrf, "training_ambition": "4"}
+        assert request(server, path, body=body)[0] == 303
+        assert request(server, path, body=body | {"training_ambition": "6"})[0] == 400
+        assert request(server, path, body={"csrf": server.csrf})[0] == 303
+        assert service.preferences()["preferences"]["training_ambition"] == 4
+        english = request(server, f"{path}?lang=en")[2]
+
+    assert "What do the ambition levels mean?" in english
+    explanations = (
+        ("Relaxed", "Focus on enjoyment"),
+        ("Conservative", "Improve gradually"),
+        ("Balanced", "Balance performance improvement"),
+        ("Ambitious", "Choose challenging"),
+        ("Performance-oriented", "Maximize sustainable performance development"),
+    )
+    for level, (label, explanation) in enumerate(explanations, 1):
+        selected = " selected" if level == 4 else ""
+        assert f'<option value="{level}"{selected}>{level}. {label}</option>' in english
+        assert f"<strong>{label}</strong> {explanation}" in english
 
 
 def test_dashboard_keeps_rendering_when_todays_training_cannot_be_loaded(tmp_path, monkeypatch):

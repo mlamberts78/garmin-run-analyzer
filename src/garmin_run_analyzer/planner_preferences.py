@@ -32,6 +32,7 @@ WEEKDAYS: tuple[Weekday, ...] = (
     "sunday",
 )
 PREFERENCES_KEY = "workouts_planning_preferences"
+DEFAULT_TRAINING_AMBITION = 3
 ShortNote = Annotated[str, Field(max_length=400)]
 SessionCount = Annotated[int, Field(ge=0, le=21, strict=True)]
 SessionMinutes = Annotated[int, Field(ge=1, le=1440, strict=True)]
@@ -64,6 +65,21 @@ class SportReferences(Model):
 
 
 class PlanningPreferences(Model):
+    training_ambition: (
+        Annotated[
+            int,
+            Field(
+                ge=1,
+                le=5,
+                strict=True,
+                description=(
+                    "Coaching preference: 1 Relaxed, 2 Conservative, 3 Balanced (default), "
+                    "4 Ambitious, 5 Performance-oriented. Null restores the default."
+                ),
+            ),
+        ]
+        | None
+    ) = DEFAULT_TRAINING_AMBITION
     primary_sport: Sport | None = None
     secondary_sports: Annotated[list[Sport], Field(max_length=2)] | None = None
     running_distance_km: (
@@ -125,6 +141,7 @@ class AvailabilityException(Model):
 def configured_defaults(config: Config) -> dict[str, Any]:
     profile = config.athlete
     return {
+        "training_ambition": DEFAULT_TRAINING_AMBITION,
         "primary_sport": "running",
         "running_sessions": profile.weekly_runs,
         "running_distance_km": [profile.weekly_km] * 2 if profile.weekly_km else None,
