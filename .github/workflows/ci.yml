@@ -116,12 +116,19 @@ jobs:
                       async with ClientSession(read, write) as session:
                           await session.initialize()
                           tools = await session.list_tools()
-                          assert {tool.name for tool in tools.tools} == {
+                          expected_tools = {
                               "get_latest_run", "list_recent_runs", "list_recent_activities", "get_run",
+                              "get_performance_history",
                               "get_daily_health", "get_health_history", "get_recovery_status", "get_training_context",
                               "save_activity_analysis", "get_activity_analysis",
+                              "save_coaching_update", "get_coaching_updates",
                               "list_planned_workouts", "get_workout_management_status",
                           }
+                          actual_tools = {tool.name for tool in tools.tools}
+                          assert actual_tools == expected_tools, (
+                              f"MCP tool list mismatch: missing={sorted(expected_tools - actual_tools)}, "
+                              f"unexpected={sorted(actual_tools - expected_tools)}"
+                          )
                           result = await session.call_tool("list_recent_runs", {"limit": 1})
                           assert result.structuredContent["runs"][0]["partial"] is True
                           plan = await session.call_tool("list_planned_workouts", {})

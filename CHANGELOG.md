@@ -2,25 +2,35 @@
 
 ## Unreleased
 
-- Document first start, configuration, and provider-independent MCP connections, with separate OpenAI and Claude guides.
-- Add a saved training ambition preference and publish complete estimated workout distances to Garmin when available.
-- Add cycling and rowing development and personal records to the Performance page and MCP, with Garmin Connect records synchronised daily and best efforts calculated from stored minute data.
-- Base aerobic efficiency on one steady aerobic segment per run, compare runs with the period's median heart rate and pace, and show observation counts, a rolling median and a robust trend on the website and in the coaching context.
-- Show the coach update for the current training period, today's completed activities, the latest activity of any sport and multisport progress that keeps required workouts apart from optional and additional training. Use saved training preferences as weekly targets, group activity measurements, and simplify the period picker and health overview.
-- Filter activities and training periods by a sport from the stored history and show only the figures that apply to it.
-- Rename the application to Garmin Training Hub in the dashboard, MCP server and documentation.
-- Complete training analyses automatically for new and historical activities, including Garmin workouts without a local plan, and show their progress.
-- Label chart axes with week numbers, dates or months that fit the period and let charts open in an enlarged view.
-- Show today's training and the next Garmin event on the dashboard, add calendar statuses, metrics and weekly progress, and surface stored analyses.
-- Move the training calendar to a top-level Agenda menu item and highlight today.
-- Add on-demand sync, weekly totals, run charts, import retries and MCP report activity to the dashboard.
-- Remove the dashboard prompt editor and clarify MCP guidance for cached or incomplete reports.
-- Replace email delivery with authenticated MCP tools for on-demand coaching. Add OpenAI tunnel readiness, history imports, and activity filters to the dashboard.
-- Keep FIT input flowing to the Linux parser when pipe writes span multiple shutdown checks.
-- Process dashboard requests between Garmin polls and show outstanding imports and retry times.
-- Let the worker queue historical details from a durable dashboard request and expose safe dashboard error codes.
-- Preserve the request origin on same-origin dashboard form submissions.
-- Keep the private Compose file and persistent bind mount in the checkout, with automatic first-start bootstrap.
+### Dashboard and activities
+
+- Present Garmin Training Hub in English and Dutch, with a shared day, week, month, year, and rolling-period picker. Show today's plan, completed activities, upcoming events, and the applicable coaching update on the dashboard.
+- Import Garmin activities across sports and automatically enrich recent and historical summaries with available FIT data. Show sport-specific charts, laps, training effects, zone time, and data coverage. Add on-demand sync and retry controls with import status.
+- Compare volume, time, load, and health across periods. Keep running variants and other sports filterable, and show planned and completed training alongside optional sessions.
+
+### Performance and recovery
+
+- Compare training load with personal history and calculate a running distance range from prior weeks. Use threshold-based running zones and report the coverage behind intensity comparisons.
+- Show running, cycling, and rowing efficiency by environment, with observation counts and trend limitations. Include recorded cycling FTP, Garmin personal records through the optional Garmin Connect session, and best efforts calculated from stored activity data.
+- Browse daily and historical Garmin health data, including HRV, sleep, resting heart rate, stress, Body Battery, and body composition where available. Align weight, body fat, and muscle mass charts by date. Show which data was saved, missing, queued, or unavailable.
+
+### Workouts and calendar
+
+- Add a multisport planner, reusable workout library, Garmin events and race goals, and an optional published calendar feed. Publish structured running and cycling workouts via the optional Garmin Connect session and retain local plans for other supported sports.
+- Save weekly routines, availability exceptions, preferred workout targets, and a five-level training ambition with Balanced as the default. Reuse equivalent managed workouts and send a complete distance estimate when the steps and targets support one.
+- Remove specific agenda occurrences from their detail pages, including optional local workouts and alternatives. Delete managed definitions individually or in bulk after confirmation. Active or unresolved occurrences block library deletion. Completed activities, analyses, and publication history remain accessible.
+
+### MCP and coaching
+
+- Replace SMTP delivery and the dashboard prompt editor with an authenticated Streamable HTTP MCP server. Compatible clients can request a live check for the latest run, retrieve cached data with freshness indicators, and review activity, performance, health, and recovery context.
+- Let a connected assistant save an analysis on an imported activity and a coaching update for a calendar week or month. The optional workout tools support publishing and adjusting explicitly requested schedules. Permanent library deletion requires explicit confirmation.
+- Support an optional OpenAI Secure MCP Tunnel and document direct Streamable HTTP connections, including Claude Code. Client and authentication requirements are covered in the individual guides.
+
+### Installation and verification
+
+- Keep the private Compose file and persistent `data/` bind mount in the checkout. Bootstrap activity summaries automatically and offer a resumable import of available activity and health data for up to three years. Document dashboard-only installation, backups, and migration from the old named volume.
+- Use private network access or an authenticated reverse proxy for the dashboard. Preserve origin and CSRF validation for form submissions. Keep MCP ports unpublished in the example deployment.
+- Update the offline CI smoke test to require the exact MCP tool set and report missing and unexpected tools.
 
 ## 1.0.0
 
