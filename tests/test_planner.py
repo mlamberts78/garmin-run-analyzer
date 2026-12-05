@@ -539,6 +539,153 @@ def test_library_groups_legacy_copies_and_reuses_the_existing_calendar_occurrenc
         assert status == 200 and "Synthetic legacy note" in page
 
 
+def delete_workouts(server, *identifiers):
+    status, headers, _ = request(
+        server,
+        "/planner/delete-workouts",
+        body=[("csrf", server.csrf), *(("workout_id", identifier) for identifier in identifiers)],
+    )
+    assert status == 303
+    location = headers.split("Location: ", 1)[1].splitlines()[0]
+    return request(server, location, request_headers=(("Cookie", "gra_language=en"),))[2]
+
+
+def test_library_bulk_delete_reports_success_and_protects_active_and_external_workouts(
+    tmp_path, monkeypatch
+):
+    service, fake = setup(tmp_path)
+    idle = [
+        service.submit_workout("create", threshold().model_copy(update={"name": name}))[
+            "workout_id"
+        ]
+        for name in ("Unused intervals", "Unused recovery")
+    ]
+    active = service.submit_workout("create_schedule", threshold(DAY))["workout_id"]
+    external = 800
+    fake.library[external] = fake.library[active] | {
+        "workoutId": external,
+        "workoutName": "External Coach workout",
+        "description": "Owned by Garmin Coach",
+    }
+
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        _, _, page = request(server, "/planner/library?lang=en")
+        assert page.count('name="workout_id"') == 3
+        assert "Delete selected workouts" in page and "Permanently delete" in page
+        external_page = request(server, "/planner/library?ownership=external")[2]
+        assert "External Coach workout" in external_page
+        assert 'action="/planner/delete-workouts"' not in external_page
+        assert (
+            request(
+                server, "/planner/delete-workouts", body={"csrf": "wrong", "workout_id": idle[0]}
+            )[0]
+            == 403
+        )
+        assert "Select at least one managed workout." in delete_workouts(server)
+        outcome = delete_workouts(server, idle[0], active, external, idle[1], idle[0])
+        assert "Deleted from the workout library: 2." in outcome
+        assert "Still scheduled. Remove calendar occurrences first: 1." in outcome
+        assert "Unmanaged or changed in Garmin Connect: 1." in outcome
+        assert "Unused intervals" not in outcome and "Unused recovery" not in outcome
+        assert threshold().name in outcome
+    assert set(fake.library) == {active, external}
+    assert fake.calls.count("delete") == 2 and "unschedule" not in fake.calls
+    for identifier in idle:
+        assert service.owned(identifier, include_deleted=True)["state"] == "deleted"
+
+
+def test_library_delete_keeps_historical_completed_workout_and_analysis(tmp_path, monkeypatch):
+    service, fake = setup(tmp_path)
+    published = service.submit_workout("create_schedule", threshold(DAY))
+    identifier = published["workout_id"]
+    occurrence = published["occurrence_id"]
+    service.clock = lambda: NOW + timedelta(days=2)
+    started = datetime.fromisoformat(f"{DAY}T07:00:00+01:00")
+    with open_store(tmp_path, write=True) as store, store.db:
+        store.discover(Run(4800, "running", started, {"timer_s": 2600}), started.timestamp())
+        store.save_training_analysis(4800, started.timestamp(), {"workouts": []})
+    service.associate(occurrence, 4800)
+    reports = RunReports(service.cfg, clock=service.clock)
+    reports.save_activity_analysis(4800, "Synthetic completed workout analysis")
+    before = service.execution(occurrence)
+    assert before["status"] == "partially_completed"
+
+    details = f"/planner/workout?id={identifier}&occurrence={occurrence}"
+    with configure(tmp_path, monkeypatch, workouts=True) as server:
+        server.workouts = service
+        page = request(server, f"{details}&lang=en")[2]
+        assert "Delete workout" in page and 'action="/planner/delete-workouts"' in page
+        assert 'action="/planner/remove-occurrence"' not in page
+        assert "Deleted from the workout library: 1." in delete_workouts(server, identifier)
+        status, _, page = request(server, f"{details}&lang=en")
+        assert status == 200 and "Workout deleted from the library" in page
+        assert 'action="/planner/delete-workouts"' not in page and "Permanently delete" not in page
+        assert 'action="/planner/change"' not in page and threshold().name in page
+        assert request(server, f"/planner/execution?id={occurrence}")[0] == 200
+    assert not fake.library
+    assert service.execution(occurrence) == before
+    assert service.inspect_request(published["operation_id"])["result"] == published
+    assert reports.get_activity_analysis(4800)["markdown"] == "Synthetic completed workout analysis"
+    assert reconcile(service, DAY, DAY)["discrepancies"] == []
+
+
+@pytest.mark.parametrize("reason", ["past_unmatched", "pending", "remote", "observed_future"])
+def test_library_delete_blocks_unresolved_or_remote_occurrences(tmp_path, reason):
+    service, fake = setup(tmp_path)
+    if reason == "pending":
+        fake.schedule_error = TimeoutError("Synthetic failure")
+    if reason in {"past_unmatched", "pending"}:
+        result = service.submit_workout("create_schedule", threshold(DAY))
+    else:
+        result = service.submit_workout("create", threshold())
+    identifier = result["workout_id"]
+    if reason == "past_unmatched":
+        service.clock = lambda: NOW + timedelta(days=2)
+    elif reason == "remote":
+        fake.schedule_workout(identifier, DAY)
+    elif reason == "observed_future":
+        observed_day = (service.today() + timedelta(days=130)).isoformat()
+        fake.schedule_workout(identifier, observed_day)
+        reconcile(service, observed_day, observed_day)
+
+    result = service.delete_library_workout(identifier)
+    assert result["status"] == "failed"
+    assert result["error"] == (
+        "workout_calendar_unresolved"
+        if reason in {"past_unmatched", "pending"}
+        else "workout_remove_occurrences_first"
+    )
+    assert "delete" not in fake.calls and service.owned(identifier)["state"] == "verified"
+
+
+def test_library_delete_requires_garmin_readback_and_can_retry(tmp_path, monkeypatch):
+    service, fake = setup(tmp_path)
+    identifier = service.submit_workout("create", threshold())["workout_id"]
+    with monkeypatch.context() as patch:
+        patch.setattr(fake, "delete_workout", lambda _: None)
+        with configure(tmp_path, patch, workouts=True) as server:
+            server.workouts = service
+            page = delete_workouts(server, identifier)
+            assert "Garmin Connect could not confirm deletion: 1." in page
+            assert threshold().name in page
+    assert service.owned(identifier)["state"] == "verified"
+
+    get_workout = fake.get_workout_by_id
+    with monkeypatch.context() as patch:
+
+        def verify_unavailable_after_deletion(workout_id):
+            if workout_id not in fake.library:
+                raise AppError("workout_garmin_unavailable", status=503)
+            return get_workout(workout_id)
+
+        patch.setattr(fake, "get_workout_by_id", verify_unavailable_after_deletion)
+        assert service.delete_library_workout(identifier)["status"] == "failed"
+    assert service.owned(identifier)["state"] == "verified"
+    assert service.delete_library_workout(identifier)["verified"]
+    assert fake.calls.count("delete") == 1
+
+
 @pytest.mark.parametrize("remote_error", [None, 503])
 def test_calendar_keeps_managed_workout_when_removal_is_not_verified(
     tmp_path, monkeypatch, remote_error

@@ -6,7 +6,7 @@ from collections import Counter
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 
 from .config import AppError
 from .dashboard_language import language, translate
@@ -17,7 +17,9 @@ from .planner_review import review_period
 from .planner_web import (
     SPORT_LABELS,
     WORKOUT_ENVIRONMENTS,
+    WORKOUT_LIBRARY_LIMIT,
     control,
+    delete_workouts_button,
     event_facts,
     event_goal_label,
     events_page,
@@ -1272,14 +1274,23 @@ def removal_form(csrf: str, identifier: int | str, day: str, query: dict[str, li
 def workout_html(
     service: WorkoutManager, ident: int, csrf: str, query: dict[str, list[str]]
 ) -> str:
-    row = service.owned(ident)
+    row = service.owned(ident, include_deleted=True)
+    deleted = row["state"] == "deleted"
     workout = parse_model(StructuredWorkout, json.loads(row["definition"]))
     actions = (
         control(csrf, {"operation": "schedule", "workout_id": ident}, "change")
         + '<label>Datum <input type="date" name="date" required></label><button>Inplannen</button></form>'
         + f'<a href="{href("/planner/builder", duplicate=ident)}">Dupliceren</a> · <a href="{href("/planner/builder", edit=ident)}">Bewerken</a>'
-        + control(csrf, {"operation": "delete", "workout_id": ident}, "change")
-        + '<button class="secondary">Verwijdering beoordelen</button></form>'
+        + control(csrf, {"workout_id": ident}, "delete-workouts")
+        + delete_workouts_button("Workout verwijderen")
+        + "</form>"
+        if not deleted
+        else ""
+    )
+    status = (
+        "Workout verwijderd uit bibliotheek"
+        if deleted
+        else "Definitie geverifieerd bij publicatie."
     )
     requests = service.rows(
         """
@@ -1319,7 +1330,7 @@ def workout_html(
             )
             linked.append(comparison)
             item_actions = ""
-            if entry["state"] == "published":
+            if not deleted and entry["state"] == "published":
                 item_actions = (
                     control(
                         csrf, {"operation": "reschedule", "occurrence_id": entry["id"]}, "change"
@@ -1333,7 +1344,7 @@ def workout_html(
             occurrences.append((text(entry["day"]), STATES[comparison["status"]], item_actions))
     return page(
         f'<div class="heading"><h1>{verbatim(workout.name)}</h1><a href="/planner">Naar agenda</a></div>{workout_view(workout)}'
-        f'<section class="panel"><h2>Garmin-workout {ident}</h2><p>Definitie geverifieerd bij publicatie.</p>{actions}</section>'
+        f'<section class="panel"><h2>Garmin-workout {ident}</h2><p>{status}</p>{actions}</section>'
         f'<section class="panel"><h2>Agendavermeldingen</h2>{table(("Datum", "Status", "Acties"), occurrences)}</section>'
         f'{comparisons(linked)}<details class="panel"><summary>Actiegeschiedenis</summary>{table(("Actie", "Status", "Bron"), audit)}</details>'
     )
@@ -1557,7 +1568,7 @@ def handle_get(service: WorkoutManager, path: str, raw_query: str, csrf: str) ->
     if path == "/planner/reconcile":
         return reconciliation_page(service, csrf)
     if path == "/planner/library" or path == "/planner" and query.get("library") == ["1"]:
-        return library_page(service, query | {"live": ["1"]} if path == "/planner" else query)
+        return library_page(service, query | {"live": ["1"]} if path == "/planner" else query, csrf)
     if path == "/planner/execution":
         identifier = query.get("id", ["0"])[0]
         return execution_page(
@@ -1642,6 +1653,38 @@ def handle_post(service: WorkoutManager, path: str, form: dict[str, list[str]]) 
 
     service.enabled()
     ident = field("id")
+    if path == "/planner/delete-workouts":
+        selected_ids = list(dict.fromkeys(form.get("workout_id", ())))
+        if not 0 < len(selected_ids) <= WORKOUT_LIBRARY_LIMIT or any(
+            not value.isascii() or not value.isdecimal() or len(value) > 19
+            for value in selected_ids
+        ):
+            return "/planner/library?delete_selection=invalid"
+        ids = [positive_id(int(value)) for value in selected_ids]
+        if None in ids:
+            return "/planner/library?delete_selection=invalid"
+        outcomes: Counter[str] = Counter()
+        errors = {
+            "workout_remove_occurrences_first": "scheduled",
+            "workout_calendar_unresolved": "unresolved",
+            "workout_not_managed": "protected",
+            "workout_ownership_changed": "protected",
+            "workout_definition_changed_in_garmin": "protected",
+            "workout_preview_stale": "protected",
+        }
+        for workout_id in dict.fromkeys(ids):
+            assert workout_id is not None
+            try:
+                result = service.delete_library_workout(workout_id)
+            except AppError as error:
+                result = {"error": error.code}
+            status = (
+                "deleted"
+                if result.get("verified")
+                else errors.get(result.get("error", ""), "unconfirmed")
+            )
+            outcomes[status] += 1
+        return f"/planner/library?{urlencode(outcomes)}"
     if path == "/planner/remove-occurrence":
         selected = local_day(field("view_date"))
         period = field("period")

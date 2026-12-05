@@ -20,6 +20,7 @@ from .planner_preferences import (
     training_profile,
     update_preferences,
 )
+from .planner_reconciliation import reconciliation_status
 from .sports import SPORT_BY_TYPE
 from .store import open_store
 from .util import compact, process_lock, utcnow
@@ -567,9 +568,12 @@ class WorkoutManager:
             raise AppError("workout_invalid_garmin_response")
         return item
 
-    def owned(self, workout_id: int) -> sqlite3.Row:
+    def owned(self, workout_id: int, *, include_deleted: bool = False) -> sqlite3.Row:
         rows = self.rows(
-            "SELECT * FROM workout_library WHERE garmin_id=? AND state='verified'", workout_id
+            """SELECT * FROM workout_library WHERE garmin_id=?
+               AND (state='verified' OR (? AND state='deleted'))""",
+            workout_id,
+            include_deleted,
         )
         if not rows:
             raise AppError("workout_not_managed")
@@ -1020,6 +1024,12 @@ class WorkoutManager:
         if result["status"] != "succeeded" or not result.get("verified"):
             raise AppError(result.get("error", AMBIGUOUS))
 
+    def delete_library_workout(self, workout_id: int) -> dict[str, Any]:
+        preview = self.preview_mutation("delete", "website", workout_id=workout_id)
+        identifier = preview["preview_id"]
+        self.approve(identifier, self.confirmation({"operation": "delete", "body": preview}))
+        return self.publish(identifier, "delete")
+
     @staticmethod
     def confirmation(item: dict[str, Any]) -> str:
         if item["operation"] == "delete":
@@ -1351,11 +1361,11 @@ class WorkoutManager:
         self, client, workout_id: int, expected: str | None = None
     ) -> tuple[sqlite3.Row, dict[str, Any], dict[str, Any]]:
         owned = self.owned(workout_id)
+        if expected is not None and expected != owned["fingerprint"]:
+            raise AppError("workout_preview_stale")
         item = self.remote(client, workout_id)
         if not str(item.get("description", "")).endswith(owned["marker"]):
             raise AppError("workout_ownership_changed")
-        if expected is not None and expected != owned["fingerprint"]:
-            raise AppError("workout_preview_stale")
         definition = parse_model(StructuredWorkout, json.loads(owned["definition"]))
         payload = self.execute(lambda: garmin_payload(definition, owned["marker"]))
         if not self.verified(item, payload, owned["marker"]):
@@ -1499,10 +1509,91 @@ class WorkoutManager:
             entry.get("alternative_group") if entry else None,
         )
 
+    def check_library_deletion(self, client, workout_id: int) -> None:
+        today = self.today()
+        start = today.isoformat()
+        stop = (today + timedelta(days=89)).isoformat()
+        with open_store(self.cfg.data) as store:
+            occurrences = store.db.execute(
+                """SELECT DISTINCT day FROM workout_occurrences WHERE workout_id=?
+                   AND state='published' ORDER BY day DESC""",
+                (workout_id,),
+            ).fetchall()
+            if occurrences and occurrences[0]["day"] >= start:
+                raise AppError("workout_remove_occurrences_first")
+            if store.db.execute(
+                """SELECT 1 FROM workout_calendar_attempts
+                   WHERE workout_id=? AND state='pending'""",
+                (workout_id,),
+            ).fetchone():
+                raise AppError("workout_calendar_unresolved")
+            for entry in occurrences:
+                day = local_day(entry["day"])
+                if any(
+                    item["workout_id"] == workout_id
+                    and item["status"] not in {"cancelled", "completed", "partially_completed"}
+                    for item in compare_period(store, self.zone, day, day, self.clock())
+                ):
+                    raise AppError("workout_calendar_unresolved")
+        observed = reconciliation_status(self, include_calendar=True)
+        if any(
+            item["workout_id"] == workout_id
+            and item["kind"]
+            in {"duplicate_calendar_occurrence", "different_workout", "moved_externally"}
+            for item in observed.get("discrepancies", ())
+        ):
+            raise AppError("workout_calendar_unresolved")
+        if any(
+            item["workout_id"] == workout_id for item in self.calendar_read(client, start, stop)
+        ) or any(
+            item["workout_id"] == workout_id and item["date"] > stop
+            for item in observed["calendar"]
+        ):
+            raise AppError("workout_remove_occurrences_first")
+
+    def delete_workout_definition(self, client, workout_id: int, expected: str) -> dict[str, Any]:
+        try:
+            self.assert_owned(client, workout_id, expected)
+        except AppError as exc:
+            if exc.status != 404:
+                raise
+            already_absent = True
+        else:
+            already_absent = False
+        self.check_library_deletion(client, workout_id)
+        if not already_absent:
+            try:
+                self.execute(lambda: client.delete_workout(workout_id))
+            except AppError as exc:
+                if exc.status not in {0, 404}:
+                    raise
+            try:
+                self.remote(client, workout_id)
+            except AppError as exc:
+                if exc.status != 404:
+                    raise
+            else:
+                raise AppError(AMBIGUOUS)
+        self.write(
+            "UPDATE workout_library SET state='deleted',updated=? WHERE garmin_id=?",
+            self.now(),
+            workout_id,
+        )
+        self.success("publication")
+        return {
+            "status": "succeeded",
+            "verified": True,
+            "workout_id": workout_id,
+            "occurrence_id": None,
+            "date": None,
+        }
+
     def modify(
         self, client, operation: str, body: dict[str, Any], request_id: str
     ) -> dict[str, Any]:
         ident = body["workout_id"]
+        if operation == "delete":
+            return self.delete_workout_definition(client, ident, body["previous_fingerprint"])
         if operation == "unschedule":
             day_to_remove = local_day(body["original_date"])
             with open_store(self.cfg.data) as store:
@@ -1564,36 +1655,6 @@ class WorkoutManager:
                 "UPDATE workout_library SET definition=?,fingerprint=?,updated=? WHERE garmin_id=?",
                 compact(raw),
                 key,
-                self.now(),
-                ident,
-            )
-        elif operation == "delete":
-            if self.rows(
-                "SELECT 1 FROM workout_occurrences WHERE workout_id=? AND state='published'", ident
-            ):
-                raise AppError("workout_remove_occurrences_first")
-            today = self.today()
-            if any(
-                row["workout_id"] == ident
-                for row in self.calendar_read(
-                    client, today.isoformat(), (today + timedelta(days=89)).isoformat()
-                )
-            ):
-                raise AppError("workout_remove_occurrences_first")
-            try:
-                self.execute(lambda: client.delete_workout(ident))
-            except AppError as exc:
-                if exc.status not in {0, 404}:
-                    raise
-            try:
-                self.remote(client, ident)
-            except AppError as exc:
-                if exc.status != 404:
-                    raise
-            else:
-                raise AppError(AMBIGUOUS)
-            self.write(
-                "UPDATE workout_library SET state='deleted',updated=? WHERE garmin_id=?",
                 self.now(),
                 ident,
             )

@@ -311,7 +311,7 @@ def register_workout_tools(server: FastMCP, service: WorkoutManager) -> None:
 
     @server.tool(annotations=destructive)
     async def delete_workout(preview_id: PreviewId) -> dict[str, Any]:
-        """Delete the specifically confirmed managed workout after any scheduled uses have been cleared."""
+        """Permanently delete a managed workout only after the athlete explicitly asks to delete it and confirms the preview in the dashboard. Never use this for routine planning. Active or unresolved calendar occurrences block deletion."""
         return await result(service.publish, preview_id, "delete")
 
     @server.tool(annotations=read)

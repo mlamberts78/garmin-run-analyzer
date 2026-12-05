@@ -31,7 +31,10 @@ def reconcile(
                 if entry["occurrence_id"]:
                     by_id.setdefault(entry["occurrence_id"], []).append(entry)
             local = service.rows(
-                "SELECT id,day,workout_id FROM workout_occurrences WHERE state='published' AND day BETWEEN ? AND ? ORDER BY day,id",
+                """SELECT o.id,o.day,o.workout_id FROM workout_occurrences o
+                   JOIN workout_library l ON l.local_id=o.local_id
+                   WHERE o.state='published' AND l.state!='deleted' AND o.day BETWEEN ? AND ?
+                   ORDER BY o.day,o.id""",
                 start,
                 end,
             )

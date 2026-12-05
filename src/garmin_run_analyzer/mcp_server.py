@@ -434,6 +434,8 @@ def create_mcp_app(
             "the local planner from Garmin-verified workouts. Only selected alternatives become scheduled sessions. "
             "Reuse the library title when scheduling the same workout again. Put session-specific context in "
             "the workout's purpose and notes. "
+            "Never delete reusable workouts during routine planning. Only prepare library deletion when the athlete "
+            "explicitly requests permanent deletion of particular workouts, and require dashboard confirmation. "
             "Check the live calendar before planning a week or month or choosing today's workout. Treat an "
             "explicit request to make a weekly or monthly schedule or put a workout in Garmin as a publication request. "
             "Publish in this conversation and "

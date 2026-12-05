@@ -31,9 +31,15 @@ Use the **Activity variant** picker or `get_supported_workout_sports` for the av
 
 - Preview a workout in the builder or through MCP to check executable steps, repeats, targets, date, and estimated duration or distance. A preview is a proposal. An explicit request to publish a schedule can authorize the applicable MCP tools to write. A dashboard draft is published using its existing review flow.
 - Equivalent workouts reuse the same managed Garmin definition when the name, sport, activity variant, and executable steps match. Changing targets or executable steps can create a different workout. Occurrence-specific purpose and notes stay attached to the date.
-- The app checks managed workout ownership and verifies Garmin's returned definition and schedule. Replacing a managed occurrence verifies the new workout on the original date before removing the old entry. Both reusable definitions remain in the library. Standalone removal and workout deletion require confirmation. External workouts, connected completed activities, and Garmin events have separate protections.
+- The app checks managed workout ownership and verifies Garmin's returned definition and schedule. Replacing a managed occurrence verifies the new workout on the original date before removing the old entry. Both reusable definitions remain in the library. External workouts, linked activities, and Garmin events have separate protections.
 - A batch publishes in groups of up to three. Continue the same operation until every date has a result, and retry only unfinished entries. A successful library upload can still have an unverified calendar entry. Report local-only sessions, conflicts, and unknown outcomes accurately. A timed-out upload is reconciled against the remote ownership marker before any retry can create another copy.
 - When a complete distance is calculable, Garmin receives the exact distance or the midpoint of the estimate. The estimate includes executable warm-up, repeats, recovery and cool-down. Reusing an older managed workout can fill in missing distance on the same ID. The result uses `estimated_distance_m` for the intended value and `garmin_estimated_distance_m` for the value read back. A null Garmin value means no usable distance was returned.
+
+### Remove a calendar entry or delete a workout
+
+Use **Remove from calendar** on a scheduled workout to remove that occurrence and keep its reusable definition. Use **Delete workout** on a managed workout's detail page for permanent removal from the library and Garmin Connect. In **Workout library**, select one or more managed workouts and choose **Delete selected workouts**. Both library actions use a confirmation dialog.
+
+The app checks local scheduling and reconciliation records and reads the next 90 days of Garmin's calendar. Active or unresolved occurrences block deletion. Past completed workouts keep their stored definitions, activity links, analyses, and publication history. The library marks a workout as deleted only after Garmin confirms the definition is absent. External definitions remain protected. MCP deletion requires an explicit request and dashboard confirmation.
 
 ### Structured running example
 

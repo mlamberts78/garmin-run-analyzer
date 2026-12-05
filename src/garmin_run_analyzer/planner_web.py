@@ -37,6 +37,8 @@ from .workout_model import (
 )
 from .workout_service import WorkoutManager, positive_id
 
+WORKOUT_LIBRARY_LIMIT = 80
+
 SPORT_LABELS = {
     "running": "Hardlopen",
     "cycling": "Fietsen",
@@ -563,7 +565,15 @@ def events_page(service: WorkoutManager, query: dict[str, list[str]], csrf: str)
     )
 
 
-def library_page(service: WorkoutManager, query: dict[str, list[str]]) -> str:
+def delete_workouts_button(label: str) -> str:
+    return (
+        '<button class="secondary danger" type="submit" '
+        'data-confirm="Deze selectie definitief uit de bibliotheek en Garmin Connect verwijderen?">'
+        f"{label}</button>"
+    )
+
+
+def library_page(service: WorkoutManager, query: dict[str, list[str]], csrf: str) -> str:
     sport = query.get("sport", [""])[0]
     name = query.get("name", [""])[0].strip().casefold()
     classification = query.get("classification", [""])[0].strip()
@@ -596,9 +606,11 @@ def library_page(service: WorkoutManager, query: dict[str, list[str]]) -> str:
             if key in seen:
                 continue
             seen.add(key)
+            workout_id = row["garmin_id"]
             workouts.append(
                 (
-                    f'<a href="{href("/planner/workout", id=row["garmin_id"])}">{verbatim(workout.name)}</a>',
+                    f'<input type="checkbox" name="workout_id" value="{workout_id}" aria-label="Selecteer workout {text(workout.name)}">',
+                    f'<a href="{href("/planner/workout", id=workout_id)}">{verbatim(workout.name)}</a>',
                     workout_sport_label(workout.sport_type, workout.activity_type),
                     "Beheerd",
                 )
@@ -618,6 +630,7 @@ def library_page(service: WorkoutManager, query: dict[str, list[str]]) -> str:
                 continue
             workouts.append(
                 (
+                    "",
                     f'<a href="{href("/planner/workout", id=workout["workout_id"], live=1)}">{verbatim(workout["name"])}</a>',
                     text(SPORT_LABELS.get(workout["sport"], workout["sport"])),
                     "Extern",
@@ -673,14 +686,39 @@ def library_page(service: WorkoutManager, query: dict[str, list[str]]) -> str:
         )
         + "<button>Filter</button></form>"
     )
+    workouts = workouts[:WORKOUT_LIBRARY_LIMIT]
+    headers = ("Workout", "Sport", "Beheer")
+    if any(row[0] for row in workouts):
+        listing = (
+            '<form method="post" action="/planner/delete-workouts">'
+            f'<input type="hidden" name="csrf" value="{text(csrf)}"><div class="controls">'
+            + delete_workouts_button("Geselecteerde workouts verwijderen")
+            + "</div>"
+            + table(("Selecteren", *headers), workouts)
+            + "</form>"
+        )
+    elif workouts:
+        listing = table(headers, [row[1:] for row in workouts])
+    else:
+        listing = '<p class="muted">Geen workouts voor deze selectie.</p>'
+    outcomes = (
+        ("deleted", "Verwijderd uit de workoutbibliotheek: {0}."),
+        ("scheduled", "Nog ingepland, verwijder eerst de agendavermeldingen: {0}."),
+        ("unresolved", "Onbevestigde agendavermeldingen, controleer eerst de agenda: {0}."),
+        ("protected", "Niet meer in beheer of gewijzigd in Garmin Connect: {0}."),
+        ("unconfirmed", "Garmin Connect kon de verwijdering niet bevestigen: {0}."),
+    )
+    notices = [
+        text(message.format(count))
+        for key, message in outcomes
+        if (count := query.get(key, [""])[0]).isascii() and count.isdecimal() and len(count) <= 2
+    ]
+    if query.get("delete_selection") == ["invalid"]:
+        notices.append("Selecteer minstens één beheerde workout.")
+    feedback = "".join(f'<p class="message" role="status">{notice}</p>' for notice in notices)
     return page(
         f'<div class="heading"><h1>Workoutbibliotheek</h1><a class="button" href="/planner/builder">Workout maken</a></div><section class="panel">{filters}'
-        + (
-            table(("Workout", "Sport", "Beheer"), workouts[:80])
-            if workouts
-            else '<p class="muted">Geen workouts voor deze selectie.</p>'
-        )
-        + "</section>",
+        f"{feedback}{listing}</section>",
         "Workoutbibliotheek",
         active="/planner/library",
     )

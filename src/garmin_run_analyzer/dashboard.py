@@ -5261,6 +5261,7 @@ class Handler(BaseHTTPRequestHandler):
             "/planner/calendar-accept",
             "/planner/association",
             "/planner/remove-occurrence",
+            "/planner/delete-workouts",
         }
         if (
             self.path
@@ -5307,6 +5308,8 @@ class Handler(BaseHTTPRequestHandler):
                 strict_parsing=True,
                 max_num_fields=48
                 if self.path in {"/planner/preferences", "/planner/weekday"}
+                else workout_web.WORKOUT_LIBRARY_LIMIT + 1
+                if self.path == "/planner/delete-workouts"
                 else 12
                 if planner
                 else 4
