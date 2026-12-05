@@ -25,6 +25,7 @@ from .store import open_store
 from .util import compact, process_lock, utcnow
 from .workout_completion import compare_period, interval_execution, save_association
 from .workout_model import (
+    GARMIN_DISTANCE_FIELD,
     GARMIN_WORKOUT_SPORTS,
     MultisportPlan,
     StructuredWorkout,
@@ -69,6 +70,20 @@ def positive_id(value: object) -> int | None:
     if type(value) is int and 0 < value < 2**63:
         return value
     return None
+
+
+def distance_readback(item: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    if GARMIN_DISTANCE_FIELD not in payload:
+        return {}
+    value = item.get(GARMIN_DISTANCE_FIELD)
+    return {
+        "estimated_distance_m": payload[GARMIN_DISTANCE_FIELD],
+        "garmin_estimated_distance_m": value
+        if isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and 0 < value < float("inf")
+        else None,
+    }
 
 
 def safe_string(value: object, size: int = 160) -> str:
@@ -1201,6 +1216,27 @@ class WorkoutManager:
             and workout_structure(item) == workout_structure(payload)
         )
 
+    def backfill_distance(
+        self, client, ident: int, item: dict[str, Any], payload: dict[str, Any], marker: str
+    ) -> dict[str, Any]:
+        """Add missing distance metadata to a verified remote workout."""
+        distance = distance_readback(item, payload)
+        if not distance or distance["garmin_estimated_distance_m"] is not None:
+            return distance
+        try:
+            self.execute(
+                lambda: client.update_workout(
+                    ident, item | {GARMIN_DISTANCE_FIELD: payload[GARMIN_DISTANCE_FIELD]}
+                )
+            )
+        except AppError as exc:
+            if exc.status not in {0, 400, 422}:
+                raise
+        updated = self.remote(client, ident)
+        if not self.verified(updated, payload, marker):
+            raise AppError(AMBIGUOUS)
+        return distance_readback(updated, payload)
+
     def reusable_workout(
         self, workout: StructuredWorkout, *, preferred_ids: Collection[int] = ()
     ) -> sqlite3.Row | None:
@@ -1223,7 +1259,7 @@ class WorkoutManager:
 
     def create(
         self, client, workout: StructuredWorkout, source: str, existing: sqlite3.Row | None
-    ) -> tuple[int, str]:
+    ) -> tuple[int, str, dict[str, Any]]:
         local_id = existing["local_id"] if existing else token_hex(16)
         marker = existing["marker"] if existing else f"[GRA:{token_hex(12)}]"
         template = (
@@ -1291,9 +1327,14 @@ class WorkoutManager:
         try:
             item = self.remote(client, ident)
             if not self.verified(item, payload, marker):
-                return ident, "unverified"
+                return ident, "unverified", {}
         except AppError:
-            return ident, "unverified"
+            return ident, "unverified", {}
+        distance = (
+            self.backfill_distance(client, ident, item, payload, marker)
+            if creation == "reused"
+            else distance_readback(item, payload)
+        )
         self.write(
             "UPDATE workout_library SET garmin_id=?,state='verified',updated=? WHERE local_id=?",
             ident,
@@ -1301,9 +1342,14 @@ class WorkoutManager:
             local_id,
         )
         self.success("publication")
-        return ident, creation
+        return ident, creation, distance
 
     def assert_owned(self, client, workout_id: int, expected: str | None = None) -> sqlite3.Row:
+        return self.verified_workout(client, workout_id, expected)[0]
+
+    def verified_workout(
+        self, client, workout_id: int, expected: str | None = None
+    ) -> tuple[sqlite3.Row, dict[str, Any], dict[str, Any]]:
         owned = self.owned(workout_id)
         item = self.remote(client, workout_id)
         if not str(item.get("description", "")).endswith(owned["marker"]):
@@ -1314,7 +1360,7 @@ class WorkoutManager:
         payload = self.execute(lambda: garmin_payload(definition, owned["marker"]))
         if not self.verified(item, payload, owned["marker"]):
             raise AppError("workout_definition_changed_in_garmin")
-        return owned
+        return owned, item, payload
 
     def schedule(
         self,
@@ -1476,11 +1522,21 @@ class WorkoutManager:
                 "partially_completed",
             }:
                 raise AppError("workout_occurrence_not_removable")
-        owned = self.assert_owned(client, ident, body["previous_fingerprint"])
+        owned, item, original_payload = self.verified_workout(
+            client, ident, body["previous_fingerprint"]
+        )
         day = body["date"]
         if operation == "schedule":
+            distance = self.backfill_distance(
+                client, ident, item, original_payload, owned["marker"]
+            )
             outcome = self.schedule(client, owned, day, request_id)
-            return {"status": "succeeded" if outcome["verified"] else "partial", **outcome}
+            return {
+                "status": "succeeded" if outcome["verified"] else "partial",
+                **outcome,
+                **distance,
+            }
+        distance = {}
         if operation == "update":
             raw = body["workout"]
             if raw["sport_type"] != json.loads(owned["definition"])["sport_type"]:
@@ -1503,6 +1559,7 @@ class WorkoutManager:
             updated = self.remote(client, ident)
             if not self.verified(updated, payload, owned["marker"]):
                 raise AppError(AMBIGUOUS)
+            distance = distance_readback(updated, payload)
             self.write(
                 "UPDATE workout_library SET definition=?,fingerprint=?,updated=? WHERE garmin_id=?",
                 compact(raw),
@@ -1596,6 +1653,7 @@ class WorkoutManager:
             "workout_id": ident,
             "occurrence_id": body["occurrence_id"],
             "date": day,
+            **distance,
         }
 
     def replace_on_day(
@@ -1637,7 +1695,9 @@ class WorkoutManager:
         if not original and not replacement:
             raise AppError("workout_occurrence_changed")
         if not original and replacement:
-            self.assert_owned(client, replacement[0]["workout_id"])
+            ident = replacement[0]["workout_id"]
+            owned, item, payload = self.verified_workout(client, ident)
+            distance = self.backfill_distance(client, ident, item, payload, owned["marker"])
             self.write(
                 "UPDATE workout_occurrences SET state='cancelled',verified=? WHERE id=?",
                 self.now(),
@@ -1648,14 +1708,17 @@ class WorkoutManager:
                 **replacement[0],
                 "previous_occurrence_id": old_id,
                 "replacement": "already_replaced",
+                **distance,
             }
-        old = self.assert_owned(client, old_workout)
+        old, item, payload = self.verified_workout(client, old_workout)
         if old_workout == new_workout:
+            distance = self.backfill_distance(client, old_workout, item, payload, old["marker"])
             return {
                 "status": "succeeded",
                 **original[0],
                 "previous_occurrence_id": old_id,
                 "replacement": "unchanged",
+                **distance,
             }
 
         result: dict[str, Any] = {
@@ -1664,9 +1727,12 @@ class WorkoutManager:
             "previous_occurrence_id": old_id,
         }
         try:
-            ident, created = self.create(client, workout, source, known)
+            ident, created, distance = self.create(client, workout, source, known)
             result.update(
-                workout_id=ident, creation=created, creation_verified=created != "unverified"
+                workout_id=ident,
+                creation=created,
+                creation_verified=created != "unverified",
+                **distance,
             )
             if created == "unverified":
                 raise AppError("workout_verification_incomplete")
@@ -1825,12 +1891,13 @@ class WorkoutManager:
                             date_value,
                             scheduled_sessions=len(occupied) + self.local_count(date_value),
                         )
-                ident, created = self.create(client, workout, source, known)
+                ident, created, distance = self.create(client, workout, source, known)
                 result.update(
                     workout_id=ident,
                     creation=created,
                     verified=created != "unverified",
                     creation_verified=created != "unverified",
+                    **distance,
                 )
                 if created == "unverified":
                     raise AppError("workout_verification_incomplete")

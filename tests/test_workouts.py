@@ -152,12 +152,52 @@ def test_threshold_does_not_add_final_recovery_and_converts_pace_to_speed():
     workout = threshold()
     assert workout_summary(workout)["exact_duration_s"] == 49 * 60
     data = garmin_payload(workout, "[GRA:synthetic]")
+    assert data["estimatedDistanceInMeters"] == 9177
     repeat = data["workoutSegments"][0]["workoutSteps"][1]
     assert repeat["numberOfIterations"] == 3 and repeat["skipLastRestStep"] is True
     main = repeat["workoutSteps"][0]
     assert main["targetValueOne"] == pytest.approx(1000 / 285)
     assert main["targetValueTwo"] == pytest.approx(1000 / 275)
     assert main["targetType"]["workoutTargetTypeKey"] == "pace.zone"
+
+
+@pytest.mark.parametrize(
+    ("steps", "metres"),
+    [
+        ([step("run", value=600, target={"type": "pace", "low": "5:00", "high": "6:00"})], 1833.5),
+        (
+            [
+                step("warmup", "distance", 800),
+                step("run", "distance", 5000),
+                step("cooldown", "distance", 1200),
+            ],
+            7000,
+        ),
+        (
+            [
+                step("warmup", "distance", 1200),
+                step("run", target={"type": "pace", "low": "5:00", "high": "6:00"}),
+            ],
+            2116.5,
+        ),
+        (
+            [
+                step("warmup", "distance", 1200),
+                step("run", target={"type": "heart_rate", "low": 140, "high": 150}),
+            ],
+            None,
+        ),
+        ([step("run", "distance", 5000), step("cooldown", "lap_button", None)], None),
+    ],
+    ids=["time", "distance", "mixed", "unknown-pace", "open-step"],
+)
+def test_garmin_payload_uses_only_complete_workout_distance(steps, metres):
+    workout = RunningWorkout.model_validate({"name": "Synthetic workout", "steps": steps})
+    payload = garmin_payload(workout, "[GRA:synthetic]")
+    if metres is None:
+        assert "estimatedDistanceInMeters" not in payload
+    else:
+        assert payload["estimatedDistanceInMeters"] == metres
 
 
 @pytest.mark.parametrize(
@@ -298,6 +338,69 @@ def test_scheduling_reuses_the_program_and_keeps_each_occurrences_notes(tmp_path
     assert third["workout_id"] != first["workout_id"]
 
 
+@pytest.mark.parametrize("operation", ["create_schedule", "schedule"])
+def test_scheduling_backfills_legacy_distance_without_creating_a_workout(tmp_path, operation):
+    manager, fake = setup(tmp_path)
+    original = manager.submit_workout("create_schedule", threshold(DAY))
+    ident = original["workout_id"]
+    fake.library[ident].pop("estimatedDistanceInMeters")
+    before = copy.deepcopy(fake.library[ident])
+    next_day = "2026-12-04"
+
+    if operation == "schedule":
+        preview = manager.preview_mutation(operation, "mcp", workout_id=ident, day=next_day)
+        result = manager.publish(approved(manager, preview), operation)
+    else:
+        result = manager.submit_workout(operation, threshold(next_day))
+        assert result["creation"] == "reused"
+
+    assert result["status"] == "succeeded" and result["workout_id"] == ident
+    assert result["garmin_estimated_distance_m"] == 9177
+    assert fake.calls == ["create", "schedule", "update", "schedule"]
+    assert fake.library == {ident: before | {"estimatedDistanceInMeters": 9177}}
+
+
+@pytest.mark.parametrize("reported", [None, 9200])
+def test_publication_reports_distance_returned_by_garmin(tmp_path, monkeypatch, reported):
+    manager, fake = setup(tmp_path)
+    upload = fake.upload_workout
+
+    def upload_with_server_distance(payload):
+        assert payload["estimatedDistanceInMeters"] == 9177
+        response = upload(payload)
+        item = fake.library[response["workoutId"]]
+        if reported is None:
+            item.pop("estimatedDistanceInMeters")
+        else:
+            item["estimatedDistanceInMeters"] = reported
+        return response
+
+    monkeypatch.setattr(fake, "upload_workout", upload_with_server_distance)
+    result = manager.submit_workout("create_schedule", threshold(DAY))
+    assert result["status"] == "succeeded"
+    assert result["estimated_distance_m"] == 9177
+    assert result["garmin_estimated_distance_m"] == reported
+    assert fake.calls == ["create", "schedule"]
+
+
+def test_scheduling_preserves_verified_workout_if_garmin_refuses_distance(tmp_path, monkeypatch):
+    manager, fake = setup(tmp_path)
+    original = manager.submit_workout("create_schedule", threshold(DAY))
+    ident = original["workout_id"]
+    fake.library[ident].pop("estimatedDistanceInMeters")
+
+    def reject_metadata(workout_id, payload):
+        assert workout_id == ident and payload["estimatedDistanceInMeters"] == 9177
+        fake.calls.append("update")
+        raise AppError("workout_garmin_http_400", status=400)
+
+    monkeypatch.setattr(fake, "update_workout", reject_metadata)
+    result = manager.submit_workout("create_schedule", threshold("2026-12-04"))
+    assert result["status"] == "succeeded" and result["workout_id"] == ident
+    assert result["garmin_estimated_distance_m"] is None
+    assert fake.calls == ["create", "schedule", "update", "schedule"]
+
+
 def test_only_owned_occurrences_can_move_or_be_removed(tmp_path):
     manager, fake = setup(tmp_path)
     created = manager.publish(
@@ -323,9 +426,11 @@ def test_update_verifies_in_place_and_refuses_a_changed_external_definition(tmp_
     manager, fake = setup(tmp_path)
     original = approved(manager, manager.preview(threshold(), "mcp"))
     assert manager.publish(original, "create")["workout_id"] == 100
+    fake.library[100].pop("estimatedDistanceInMeters")
     update = threshold().model_copy(update={"name": "Adjusted threshold"})
     preview = manager.preview_mutation("update", "website", workout_id=100, workout=update)
-    assert manager.publish(approved(manager, preview), "update")["verified"]
+    result = manager.publish(approved(manager, preview), "update")
+    assert result["verified"] and result["garmin_estimated_distance_m"] == 9177
     assert manager.details(100)["definition"]["name"] == "Adjusted threshold"
     assert fake.calls == ["create", "update"]
     fake.library[100]["workoutName"] = "Externally edited"
@@ -354,6 +459,7 @@ def test_plan_continues_exact_approved_entries_and_records_partial_results(tmp_p
     fake.schedule_error = AppError("workout_garmin_http_400", status=400)
     final = manager.continue_plan(identifier)
     assert final["status"] == "partial" and len(final["entries"]) == 4
+    assert all(entry["garmin_estimated_distance_m"] == 9177 for entry in final["entries"])
     retry = manager.retry_plan(identifier, "mcp")
     assert [entry["date"] for entry in retry["entries"]] == ["2026-12-06"]
     assert fake.calls.count("create") == 1
@@ -539,6 +645,7 @@ def test_replacement_verifies_new_occurrence_before_removing_the_old_one(tmp_pat
     fake.schedule_error = None
     result = manager.submit_replacement(old_id, alternative)
     assert result["replacement"] == "replaced"
+    assert result["garmin_estimated_distance_m"] == 9177
     assert old_id not in fake.calendar and len(fake.calendar) == 1
     assert set(fake.library) == {original["workout_id"], result["workout_id"]}
     replay = manager.submit_replacement(old_id, alternative)

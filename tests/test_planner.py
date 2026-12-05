@@ -126,6 +126,7 @@ def test_cycling_uses_its_own_sport_payload_and_rowing_is_local_without_credenti
     bike = indoor("cycling")
     payload = garmin_payload(bike, "synthetic-marker")
     assert payload["sportType"]["sportTypeId"] == 2
+    assert payload["estimatedDistanceInMeters"] == 12000
     bike_step = payload["workoutSegments"][0]["workoutSteps"][0]
     assert bike_step["targetValueOne"] == pytest.approx(24 / 3.6)
     assert bike_step["targetType"]["workoutTargetTypeKey"] == "speed.zone"

@@ -49,6 +49,8 @@ Plans publish in groups of up to three workouts. ChatGPT continues the same oper
 
 Garmin Compose session status and planner progress are local. Successful remote reads verify Garmin Connect state at the recorded time. The server reports watch synchronization as unknown. Garmin Coach and Daily Suggested Workout visibility depends on what the Garmin calendar returns.
 
+When the full workout distance can be determined from the steps and their targets, publication sends that distance to Garmin. Scheduling a managed workout again can also fill in missing distance metadata on the existing Garmin workout. The publication result includes `estimated_distance_m` and `garmin_estimated_distance_m` for these workouts. A null Garmin value means Garmin returned no usable distance during verification.
+
 ## MCP tools
 
 - `get_workout_management_status` reports local session, dependency, and operation status. It is also available when the feature is disabled.

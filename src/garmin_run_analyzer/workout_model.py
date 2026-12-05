@@ -43,6 +43,7 @@ SPORT_SUBTYPES = {
     "strength_training": set(),
 }
 GARMIN_WORKOUT_SPORTS = frozenset({"running", "cycling"})
+GARMIN_DISTANCE_FIELD = "estimatedDistanceInMeters"
 
 
 def local_day(value: str) -> date:
@@ -617,7 +618,9 @@ def garmin_payload(workout: StructuredWorkout, marker: str) -> dict[str, Any]:
     summary = workout_summary(workout)
     estimate = summary["estimated_duration_s"]
     seconds = summary["exact_duration_s"] or (round(sum(estimate) / 2) if estimate else 0)
-    return workout_factory(
+    distance_range = summary["estimated_distance_m"]
+    metres = summary["exact_distance_m"] or (sum(distance_range) / 2 if distance_range else None)
+    payload = workout_factory(
         workoutName=workout.name,
         estimatedDurationInSecs=seconds,
         description=f"{workout.description}\n\n{marker}".strip(),
@@ -633,3 +636,6 @@ def garmin_payload(workout: StructuredWorkout, marker: str) -> dict[str, Any]:
             )
         ],
     ).to_dict()
+    if metres:
+        payload[GARMIN_DISTANCE_FIELD] = metres
+    return payload
